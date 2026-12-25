@@ -1,0 +1,132 @@
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Visual theme mode following Vercel / Geist Design System tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeMode {
+    /// Default pure black (`#000000`) high-contrast monochrome dark mode.
+    #[default]
+    Dark,
+    /// Pure white (`#FFFFFF`) monochrome light mode.
+    Light,
+}
+
+/// Two-stage hybrid tab suspension thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspensionPolicy {
+    /// Stage 1: Native WebView2 `TrySuspend` threshold in seconds (default: 5 min).
+    pub soft_suspend_after_secs: u64,
+    /// Stage 2: Full WebView2 teardown / discard threshold in seconds (default: 20 min).
+    pub discard_after_secs: u64,
+}
+
+impl Default for SuspensionPolicy {
+    fn default() -> Self {
+        Self {
+            soft_suspend_after_secs: 5 * 60,
+            discard_after_secs: 20 * 60,
+        }
+    }
+}
+
+impl SuspensionPolicy {
+    #[must_use]
+    pub const fn soft_suspend_duration(&self) -> Duration {
+        Duration::from_secs(self.soft_suspend_after_secs)
+    }
+
+    #[must_use]
+    pub const fn discard_duration(&self) -> Duration {
+        Duration::from_secs(self.discard_after_secs)
+    }
+}
+
+/// Configured default search engine for non-URL omnibox queries.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SearchEngine {
+    #[default]
+    Google,
+    DuckDuckGo,
+    Kagi,
+    Custom(String),
+}
+
+impl SearchEngine {
+    #[must_use]
+    pub fn search_url(&self, query: &str) -> String {
+        let encoded = url_encode_query(query);
+        match self {
+            Self::Google => format!("https://www.google.com/search?q={encoded}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+            Self::Kagi => format!("https://kagi.com/search?q={encoded}"),
+            Self::Custom(template) => template.replace("{q}", &encoded),
+        }
+    }
+}
+
+/// Minimal percent-encoding for omnibox search queries.
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Top-level browser configuration persisted under `%LOCALAPPDATA%\Velo\`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub theme: ThemeMode,
+    pub homepage: String,
+    pub adblock_enabled: bool,
+    pub show_metrics_badge: bool,
+    #[serde(default = "default_renderer_process_limit")]
+    pub renderer_process_limit: u32,
+    pub suspension: SuspensionPolicy,
+    pub search_engine: SearchEngine,
+}
+
+const fn default_renderer_process_limit() -> u32 {
+    3
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            homepage: String::from("velo://newtab"),
+            adblock_enabled: true,
+            show_metrics_badge: true,
+            renderer_process_limit: default_renderer_process_limit(),
+            suspension: SuspensionPolicy::default(),
+            search_engine: SearchEngine::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_search_queries() {
+        let url = SearchEngine::Google.search_url("rust webview2 & dwm");
+        assert_eq!(url, "https://www.google.com/search?q=rust+webview2+%26+dwm");
+    }
+
+    #[test]
+    fn default_suspension_thresholds_match_spec() {
+        let policy = SuspensionPolicy::default();
+        assert_eq!(policy.soft_suspend_after_secs, 300);
+        assert_eq!(policy.discard_after_secs, 1200);
+    }
+}

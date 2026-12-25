@@ -1,0 +1,849 @@
+//! Windows-native Microsoft Edge WebView2 backend built on `wry` + `webview2-com`.
+//!
+//! Features:
+//! - Pixel-exact child-HWND positioning (`SetWindowPos(WRY_WEBVIEW)` + `controller.SetBounds(0,0,w,h)`)
+//! - Low-RAM Chromium/Edge flags (`--process-per-site`, `--renderer-process-limit=2`, 32MB cache cap, V8 heap cap)
+//! - Native `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW / NORMAL)` for instant background RAM shrink
+//! - Direct `adblock-rust` hook into `ICoreWebView2::add_WebResourceRequested` (cancels ads before network)
+//! - Live `ICoreWebView2_4::add_DownloadStarting` progress stream for the minimalist Downloads Popover
+
+use crate::traits::{
+    BrowserShortcut, DownloadStatus, DownloadUpdate, EngineConfig, EngineError, EngineEvent,
+    EngineEventCallback, EngineResult, RenderEngine, ViewportBounds,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use std::num::NonZeroIsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::{debug, info};
+use velo_adblock::{AdblockEngine, BlockDecision};
+use velo_core::ThemeMode;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_3,
+    ICoreWebView2_4, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2DownloadOperation,
+    ICoreWebView2Environment, ICoreWebView2Settings4, ICoreWebView2Settings5,
+    ICoreWebView2Settings6,
+};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    DownloadStartingEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
+};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_D, VK_F5, VK_K, VK_L, VK_LEFT, VK_MENU, VK_R, VK_RIGHT, VK_SHIFT,
+    VK_T, VK_TAB, VK_W,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+};
+use windows_core::{Interface, PWSTR, w};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
+use wry::{
+    PageLoadEvent, Rect, Theme as WryTheme, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
+};
+
+static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Builds the low-memory Chromium/Edge WebView2 command-line argument string with
+/// configurable `--renderer-process-limit`.
+fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
+    let limit = renderer_process_limit.clamp(1, 8);
+    format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication \
+         --process-per-site \
+         --renderer-process-limit={limit} \
+         --disk-cache-size=33554432 \
+         --js-flags=--max-old-space-size=256 \
+         --disable-background-networking \
+         --disable-component-update \
+         --disable-default-apps \
+         --disable-extensions \
+         --disable-component-extensions-with-background-pages \
+         --disable-sync \
+         --disable-translate \
+         --disable-domain-reliability \
+         --disable-breakpad \
+         --disable-print-preview \
+         --disable-speech-api \
+         --no-first-run"
+    )
+}
+
+/// Safe `raw-window-handle` adapter wrapping a validated Win32 `HWND`.
+#[derive(Debug, Clone, Copy)]
+pub struct HwndWindowHandle {
+    hwnd: NonZeroIsize,
+}
+
+impl HwndWindowHandle {
+    /// Wraps a raw Win32 `HWND`, failing if it is null.
+    pub fn from_hwnd(hwnd: HWND) -> EngineResult<Self> {
+        let raw = hwnd.0 as isize;
+        NonZeroIsize::new(raw)
+            .map(|nz| Self { hwnd: nz })
+            .ok_or(EngineError::InvalidParentHwnd)
+    }
+
+    #[must_use]
+    pub const fn as_hwnd(self) -> HWND {
+        HWND(self.hwnd.get() as *mut core::ffi::c_void)
+    }
+}
+
+impl HasWindowHandle for HwndWindowHandle {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, raw_window_handle::HandleError> {
+        let handle = Win32WindowHandle::new(self.hwnd);
+        // SAFETY: `self.hwnd` is a valid non-null Win32 HWND owned by the application window
+        // for the lifetime of this handle borrow.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
+}
+
+/// Concrete Microsoft Edge WebView2 instance attached as a child `HWND`.
+pub struct WebView2Engine {
+    webview: WebView,
+    // Keep `WebContext` alive for the lifetime of the WebView2 instance.
+    _context: WebContext,
+}
+
+impl WebView2Engine {
+    /// Creates and attaches a WebView2 child instance directly inside `parent_hwnd`,
+    /// optionally reusing a shared `ICoreWebView2Environment` across multiple tabs.
+    pub fn attach_child(
+        parent_hwnd: HWND,
+        config: &EngineConfig,
+        shared_env: Option<ICoreWebView2Environment>,
+    ) -> EngineResult<Self> {
+        let parent = HwndWindowHandle::from_hwnd(parent_hwnd)?;
+        let mut context = WebContext::new(Some(config.user_data_dir.clone()));
+
+        let bg_rgba = match config.theme {
+            ThemeMode::Dark => (0, 0, 0, 255),
+            ThemeMode::Light => (255, 255, 255, 255),
+        };
+        let wry_theme = match config.theme {
+            ThemeMode::Dark => WryTheme::Dark,
+            ThemeMode::Light => WryTheme::Light,
+        };
+
+        let initial_rect = Rect {
+            position: PhysicalPosition::new(config.bounds.x, config.bounds.y).into(),
+            size: PhysicalSize::new(config.bounds.width, config.bounds.height).into(),
+        };
+
+        info!(
+            url = %config.initial_url,
+            reused_env = shared_env.is_some(),
+            bounds = ?config.bounds,
+            "Initializing low-RAM WebView2 child HWND instance"
+        );
+
+        let browser_args = build_low_ram_browser_args(config.renderer_process_limit);
+
+        let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(&config.initial_url)
+            .with_bounds(initial_rect)
+            .with_visible(config.initially_visible)
+            .with_background_color(bg_rgba)
+            .with_theme(wry_theme)
+            .with_devtools(config.devtools_enabled)
+            .with_additional_browser_args(browser_args)
+            .with_browser_accelerator_keys(false)
+            .with_focused(false);
+
+        if let Some(env) = shared_env {
+            builder = builder.with_environment(env);
+        }
+
+        if let Some(cb) = config.on_event.clone() {
+            let title_cb = Arc::clone(&cb);
+            builder = builder.with_document_title_changed_handler(move |title| {
+                title_cb(EngineEvent::TitleChanged(title));
+            });
+
+            let nav_cb = Arc::clone(&cb);
+            builder = builder.with_navigation_handler(move |url| {
+                if !url.is_empty() && url != "about:blank" {
+                    nav_cb(EngineEvent::UrlChanged(url));
+                }
+                true
+            });
+
+            let load_cb = Arc::clone(&cb);
+            builder = builder.with_on_page_load_handler(move |event, url| {
+                if url != "about:blank" {
+                    match event {
+                        PageLoadEvent::Started => load_cb(EngineEvent::LoadStarted),
+                        PageLoadEvent::Finished => load_cb(EngineEvent::LoadFinished),
+                    }
+                }
+            });
+        }
+
+        let webview = builder
+            .build_as_child(&parent)
+            .map_err(|err| EngineError::InitFailed(err.to_string()))?;
+
+        let engine = Self {
+            webview,
+            _context: context,
+        };
+        engine.configure_minimal_settings(config.devtools_enabled);
+        engine.set_bounds(config.bounds)?;
+
+        if let Some(adblock) = &config.adblock {
+            engine.install_adblock_handler(Arc::clone(adblock));
+        }
+
+        if let Some(cb) = &config.on_event {
+            engine.install_com_event_handlers(Arc::clone(cb));
+            engine.install_download_handler(Arc::clone(cb));
+        }
+
+        Ok(engine)
+    }
+
+    /// Direct handle to the underlying COM `ICoreWebView2Controller` (UI thread only).
+    #[must_use]
+    pub fn controller(&self) -> ICoreWebView2Controller {
+        self.webview.controller()
+    }
+
+    /// Direct handle to the shared `ICoreWebView2Environment` for multi-tab reuse.
+    #[must_use]
+    pub fn environment(&self) -> ICoreWebView2Environment {
+        self.webview.environment()
+    }
+
+    /// Direct handle to the underlying COM `ICoreWebView2` (UI thread only).
+    #[must_use]
+    pub fn core_webview2(&self) -> ICoreWebView2 {
+        self.webview.webview()
+    }
+
+    /// Brings this tab's `WRY_WEBVIEW` child container to top of Z-order, applies exact
+    /// physical viewport bounds, shows it, switches memory target to NORMAL, and notifies WebView2.
+    pub fn show_at_bounds(&self, bounds: ViewportBounds) -> EngineResult<()> {
+        let rect = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.x.saturating_add(bounds.width as i32),
+            bottom: bounds.y.saturating_add(bounds.height as i32),
+        };
+        let controller = self.controller();
+        Self::apply_controller_viewport(&controller, rect, true);
+        let _ = self.set_low_memory_mode(false);
+        self.set_visible(true)?;
+        Self::notify_parent_moved(&controller);
+        Ok(())
+    }
+
+    /// Synchronously resizes BOTH `wry`'s intermediate `WRY_WEBVIEW` child `HWND` to `rect`
+    /// (relative to the main window) AND `ICoreWebView2Controller` to `(0, 0, width, height)`
+    /// inside that container. Eliminates double-offset and clipped edge gaps completely.
+    pub fn apply_controller_viewport(
+        controller: &ICoreWebView2Controller,
+        rect: RECT,
+        bring_to_top: bool,
+    ) {
+        let width = (rect.right - rect.left).max(0);
+        let height = (rect.bottom - rect.top).max(0);
+
+        // SAFETY: Called on the UI thread with a valid ref-counted `ICoreWebView2Controller`.
+        unsafe {
+            let mut container_hwnd = HWND::default();
+            if controller.ParentWindow(&raw mut container_hwnd).is_ok()
+                && !container_hwnd.is_invalid()
+            {
+                let (insert_after, flags) = if bring_to_top {
+                    (
+                        Some(HWND_TOP),
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+                    )
+                } else {
+                    (None, SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS)
+                };
+                let _ = SetWindowPos(
+                    container_hwnd,
+                    insert_after,
+                    rect.left,
+                    rect.top,
+                    width,
+                    height,
+                    flags,
+                );
+            }
+
+            let inner_rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            if let Err(err) = controller.SetBounds(inner_rect) {
+                debug!(?err, "ICoreWebView2Controller::SetBounds failed");
+            }
+        }
+    }
+
+    /// Notifies WebView2 that the parent window moved so popups/dropdowns stay aligned.
+    pub fn notify_parent_moved(controller: &ICoreWebView2Controller) {
+        // SAFETY: Valid COM controller pointer on the UI thread.
+        unsafe {
+            let _ = controller.NotifyParentWindowPositionChanged();
+        }
+    }
+
+    /// Disables unused WebView2 features (`StatusBar`, `Autofill`, `PasswordAutosave`,
+    /// `PinchZoom`, `SwipeNavigation`, and release `DevTools`) to reduce overhead.
+    fn configure_minimal_settings(&self, devtools_enabled: bool) {
+        let core = self.core_webview2();
+        // SAFETY: Valid COM `ICoreWebView2` pointer on the UI thread.
+        unsafe {
+            let Ok(settings) = core.Settings() else {
+                return;
+            };
+            let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetAreDevToolsEnabled(devtools_enabled);
+
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            }
+            if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
+            }
+        }
+    }
+
+    /// Connects `adblock-rust` directly to WebView2 `WebResourceRequested` so ads and
+    /// trackers are cancelled with an empty HTTP 403 before touching the network.
+    fn install_adblock_handler(&self, adblock: Arc<AdblockEngine>) {
+        let core = self.core_webview2();
+        let env = self.environment();
+
+        // SAFETY: Valid COM pointer on UI thread; filter intercepts all resource requests.
+        if let Err(err) = unsafe {
+            core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+        } {
+            debug!(?err, "AddWebResourceRequestedFilter failed");
+            return;
+        }
+
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |webview, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+
+            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+            // SAFETY: Valid COM event args pointer.
+            if unsafe { args.ResourceContext(&raw mut context) }.is_err() {
+                return Ok(());
+            }
+
+            // Never intercept top-level document navigations.
+            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                return Ok(());
+            }
+
+            let request = match unsafe { args.Request() } {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
+            };
+
+            let mut uri_pwstr = PWSTR::null();
+            if unsafe { request.Uri(&raw mut uri_pwstr) }.is_err() {
+                return Ok(());
+            }
+            let req_url = take_pwstr(uri_pwstr);
+
+            let source_url = webview
+                .and_then(|wv| {
+                    let mut src_pwstr = PWSTR::null();
+                    // SAFETY: Valid `ICoreWebView2` pointer.
+                    unsafe { wv.Source(&raw mut src_pwstr) }
+                        .ok()
+                        .map(|()| take_pwstr(src_pwstr))
+                })
+                .unwrap_or_default();
+
+            let resource_type = map_resource_context(context);
+
+            if adblock.check_request(&req_url, &source_url, resource_type) == BlockDecision::Block {
+                // Cancel the request cleanly before it leaves the process.
+                // SAFETY: Valid `ICoreWebView2Environment` and `args` COM pointers.
+                unsafe {
+                    if let Ok(resp) = env.CreateWebResourceResponse(
+                        None,
+                        403,
+                        w!("Blocked by Velo"),
+                        w!("Content-Type: text/plain"),
+                    ) {
+                        let _ = args.SetResponse(&resp);
+                    }
+                }
+            }
+
+            Ok(())
+        }));
+
+        let mut token = 0_i64;
+        // SAFETY: Valid COM pointer on UI thread.
+        if let Err(err) = unsafe { core.add_WebResourceRequested(&handler, &raw mut token) } {
+            debug!(?err, "add_WebResourceRequested failed");
+        }
+    }
+
+    /// Hooks `ICoreWebView2_4::add_DownloadStarting` to suppress Edge's default popup
+    /// and stream real-time download progress to Velo's minimalist Downloads Popover.
+    fn install_download_handler(&self, on_event: EngineEventCallback) {
+        let Ok(core4): Result<ICoreWebView2_4, _> = self.core_webview2().cast() else {
+            return;
+        };
+
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_webview, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+
+            // Hide Microsoft Edge's default download flyout so Velo renders its own popover.
+            // SAFETY: Valid COM args pointer.
+            unsafe {
+                let _ = args.SetHandled(true);
+            }
+
+            let Ok(operation) = (unsafe { args.DownloadOperation() }) else {
+                return Ok(());
+            };
+
+            let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+            let url = read_download_uri(&operation);
+            let file_path = read_download_path(&operation);
+            let total_bytes = read_download_total(&operation);
+            let received_bytes = read_download_received(&operation);
+
+            on_event(EngineEvent::Download(DownloadUpdate {
+                download_id,
+                url: url.clone(),
+                file_path: file_path.clone(),
+                received_bytes,
+                total_bytes,
+                status: DownloadStatus::InProgress,
+            }));
+
+            // Track live bytes received updates.
+            let bytes_cb = Arc::clone(&on_event);
+            let bytes_url = url.clone();
+            let bytes_path = file_path.clone();
+            let bytes_handler =
+                BytesReceivedChangedEventHandler::create(Box::new(move |op, _unk| {
+                    if let Some(op) = op {
+                        bytes_cb(EngineEvent::Download(DownloadUpdate {
+                            download_id,
+                            url: bytes_url.clone(),
+                            file_path: bytes_path.clone(),
+                            received_bytes: read_download_received(&op),
+                            total_bytes: read_download_total(&op),
+                            status: read_download_status(&op),
+                        }));
+                    }
+                    Ok(())
+                }));
+
+            // Track completion / interruption transitions.
+            let state_cb = Arc::clone(&on_event);
+            let state_handler = StateChangedEventHandler::create(Box::new(move |op, _unk| {
+                if let Some(op) = op {
+                    state_cb(EngineEvent::Download(DownloadUpdate {
+                        download_id,
+                        url: url.clone(),
+                        file_path: file_path.clone(),
+                        received_bytes: read_download_received(&op),
+                        total_bytes: read_download_total(&op),
+                        status: read_download_status(&op),
+                    }));
+                }
+                Ok(())
+            }));
+
+            let mut t1 = 0_i64;
+            let mut t2 = 0_i64;
+            // SAFETY: Valid `ICoreWebView2DownloadOperation` pointer.
+            unsafe {
+                let _ = operation.add_BytesReceivedChanged(&bytes_handler, &raw mut t1);
+                let _ = operation.add_StateChanged(&state_handler, &raw mut t2);
+            }
+
+            Ok(())
+        }));
+
+        let mut token = 0_i64;
+        // SAFETY: Valid `ICoreWebView2_4` pointer.
+        if let Err(err) = unsafe { core4.add_DownloadStarting(&handler, &raw mut token) } {
+            debug!(?err, "add_DownloadStarting failed");
+        }
+    }
+
+    /// Hooks `SourceChanged` (SPA URL tracking) and `AcceleratorKeyPressed` (global shortcuts).
+    fn install_com_event_handlers(&self, on_event: EngineEventCallback) {
+        let source_cb = Arc::clone(&on_event);
+        let source_handler = SourceChangedEventHandler::create(Box::new(move |webview, _args| {
+            if let Some(wv) = webview {
+                let mut pwstr = PWSTR::null();
+                // SAFETY: Valid `ICoreWebView2` pointer and out-parameter; `take_pwstr` frees the COM string.
+                if unsafe { wv.Source(&raw mut pwstr) }.is_ok() {
+                    let url = take_pwstr(pwstr);
+                    if !url.is_empty() && url != "about:blank" {
+                        source_cb(EngineEvent::UrlChanged(url));
+                    }
+                }
+            }
+            Ok(())
+        }));
+
+        let mut source_token = 0_i64;
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer on UI thread.
+        if let Err(err) = unsafe { core.add_SourceChanged(&source_handler, &raw mut source_token) }
+        {
+            debug!(?err, "Failed to register WebView2 SourceChanged handler");
+        }
+
+        let accel_cb = on_event;
+        let accel_handler =
+            AcceleratorKeyPressedEventHandler::create(Box::new(move |_controller, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let mut vk = 0_u32;
+                // SAFETY: Valid COM event args pointer on UI thread.
+                unsafe {
+                    if args.KeyEventKind(&raw mut kind).is_err()
+                        || args.VirtualKey(&raw mut vk).is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+
+                if let Some(shortcut) = match_accelerator_key(vk) {
+                    // SAFETY: Valid COM event args pointer.
+                    let _ = unsafe { args.SetHandled(true) };
+                    accel_cb(EngineEvent::Shortcut(shortcut));
+                }
+
+                Ok(())
+            }));
+
+        let mut accel_token = 0_i64;
+        let controller = self.controller();
+        // SAFETY: Valid COM pointer on UI thread.
+        if let Err(err) =
+            unsafe { controller.add_AcceleratorKeyPressed(&accel_handler, &raw mut accel_token) }
+        {
+            debug!(
+                ?err,
+                "Failed to register WebView2 AcceleratorKeyPressed handler"
+            );
+        }
+    }
+}
+
+fn map_resource_context(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT {
+        "script"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
+        "image"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET {
+        "stylesheet"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+        || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+    {
+        "xmlhttprequest"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT {
+        "font"
+    } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA {
+        "media"
+    } else {
+        "other"
+    }
+}
+
+fn read_download_uri(op: &ICoreWebView2DownloadOperation) -> String {
+    let mut pwstr = PWSTR::null();
+    // SAFETY: Valid COM download operation pointer.
+    if unsafe { op.Uri(&raw mut pwstr) }.is_ok() {
+        take_pwstr(pwstr)
+    } else {
+        String::new()
+    }
+}
+
+fn read_download_path(op: &ICoreWebView2DownloadOperation) -> PathBuf {
+    let mut pwstr = PWSTR::null();
+    // SAFETY: Valid COM download operation pointer.
+    if unsafe { op.ResultFilePath(&raw mut pwstr) }.is_ok() {
+        PathBuf::from(take_pwstr(pwstr))
+    } else {
+        PathBuf::new()
+    }
+}
+
+fn read_download_received(op: &ICoreWebView2DownloadOperation) -> u64 {
+    let mut received = 0_i64;
+    // SAFETY: Valid COM download operation pointer.
+    if unsafe { op.BytesReceived(&raw mut received) }.is_ok() && received > 0 {
+        received as u64
+    } else {
+        0
+    }
+}
+
+fn read_download_total(op: &ICoreWebView2DownloadOperation) -> Option<u64> {
+    let mut total = 0_i64;
+    // SAFETY: Valid COM download operation pointer.
+    if unsafe { op.TotalBytesToReceive(&raw mut total) }.is_ok() && total > 0 {
+        Some(total as u64)
+    } else {
+        None
+    }
+}
+
+fn read_download_status(op: &ICoreWebView2DownloadOperation) -> DownloadStatus {
+    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+    // SAFETY: Valid COM download operation pointer.
+    if unsafe { op.State(&raw mut state) }.is_ok() {
+        if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+            return DownloadStatus::Completed;
+        }
+        if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+            return DownloadStatus::Interrupted;
+        }
+    }
+    DownloadStatus::InProgress
+}
+
+fn key_is_down(vk: u16) -> bool {
+    // SAFETY: `GetKeyState` is safe to invoke on the UI thread for any virtual-key code.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
+    let ctrl = key_is_down(VK_CONTROL.0);
+    let alt = key_is_down(VK_MENU.0);
+    let shift = key_is_down(VK_SHIFT.0);
+
+    if vk == u32::from(VK_F5.0) && !alt {
+        return Some(BrowserShortcut::Reload);
+    }
+    if ctrl && !alt && shift {
+        if vk == u32::from(VK_T.0) {
+            return Some(BrowserShortcut::ReopenClosedTab);
+        }
+        if vk == u32::from(VK_TAB.0) {
+            return Some(BrowserShortcut::PrevTab);
+        }
+    }
+    if ctrl && !alt && !shift {
+        if vk == u32::from(VK_L.0) {
+            return Some(BrowserShortcut::FocusAddressBar);
+        }
+        if vk == u32::from(VK_K.0) {
+            return Some(BrowserShortcut::TogglePalette);
+        }
+        if vk == u32::from(VK_T.0) {
+            return Some(BrowserShortcut::NewTab);
+        }
+        if vk == u32::from(VK_W.0) {
+            return Some(BrowserShortcut::CloseTab);
+        }
+        if vk == u32::from(VK_R.0) {
+            return Some(BrowserShortcut::Reload);
+        }
+        if vk == u32::from(VK_D.0) {
+            return Some(BrowserShortcut::BookmarkPage);
+        }
+        if vk == u32::from(VK_TAB.0) {
+            return Some(BrowserShortcut::NextTab);
+        }
+    }
+    if alt && !ctrl && !shift {
+        if vk == u32::from(VK_LEFT.0) {
+            return Some(BrowserShortcut::GoBack);
+        }
+        if vk == u32::from(VK_RIGHT.0) {
+            return Some(BrowserShortcut::GoForward);
+        }
+    }
+
+    None
+}
+
+impl RenderEngine for WebView2Engine {
+    fn navigate(&self, url: &str) -> EngineResult<()> {
+        self.webview
+            .load_url(url)
+            .map_err(|err| EngineError::NavigationFailed {
+                url: url.to_owned(),
+                reason: err.to_string(),
+            })
+    }
+
+    fn reload(&self) -> EngineResult<()> {
+        self.webview
+            .reload()
+            .map_err(|err| EngineError::NavigationFailed {
+                url: self.current_url().unwrap_or_default(),
+                reason: err.to_string(),
+            })
+    }
+
+    fn go_back(&self) -> EngineResult<()> {
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer on UI thread.
+        unsafe {
+            core.GoBack().map_err(|source| EngineError::ComError {
+                operation: "ICoreWebView2::GoBack",
+                source,
+            })
+        }
+    }
+
+    fn go_forward(&self) -> EngineResult<()> {
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer on UI thread.
+        unsafe {
+            core.GoForward().map_err(|source| EngineError::ComError {
+                operation: "ICoreWebView2::GoForward",
+                source,
+            })
+        }
+    }
+
+    fn set_bounds(&self, bounds: ViewportBounds) -> EngineResult<()> {
+        let rect = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.x.saturating_add(bounds.width as i32),
+            bottom: bounds.y.saturating_add(bounds.height as i32),
+        };
+        let controller = self.controller();
+        Self::apply_controller_viewport(&controller, rect, false);
+        Ok(())
+    }
+
+    fn set_visible(&self, visible: bool) -> EngineResult<()> {
+        self.webview
+            .set_visible(visible)
+            .map_err(|err| EngineError::BoundsFailed(err.to_string()))
+    }
+
+    fn set_theme(&self, theme: ThemeMode) -> EngineResult<()> {
+        let wry_theme = match theme {
+            ThemeMode::Dark => WryTheme::Dark,
+            ThemeMode::Light => WryTheme::Light,
+        };
+        self.webview
+            .set_theme(wry_theme)
+            .map_err(|err| EngineError::ThemeFailed(err.to_string()))
+    }
+
+    fn set_low_memory_mode(&self, low_memory: bool) -> EngineResult<()> {
+        let Ok(core19): Result<ICoreWebView2_19, _> = self.core_webview2().cast() else {
+            return Ok(());
+        };
+        let level = if low_memory {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        // SAFETY: Valid `ICoreWebView2_19` pointer on UI thread.
+        unsafe {
+            core19
+                .SetMemoryUsageTargetLevel(level)
+                .map_err(|source| EngineError::ComError {
+                    operation: "ICoreWebView2_19::SetMemoryUsageTargetLevel",
+                    source,
+                })
+        }
+    }
+
+    fn try_suspend(&self) -> EngineResult<()> {
+        let _ = self.set_low_memory_mode(true);
+        let core3: ICoreWebView2_3 =
+            self.core_webview2()
+                .cast()
+                .map_err(|source| EngineError::ComError {
+                    operation: "QueryInterface<ICoreWebView2_3>",
+                    source,
+                })?;
+
+        let handler = TrySuspendCompletedHandler::create(Box::new(|hr, is_successful| {
+            debug!(?hr, is_successful, "WebView2 TrySuspend completed");
+            Ok(())
+        }));
+
+        // SAFETY: Valid `ICoreWebView2_3` pointer and COM callback handler on UI thread.
+        unsafe {
+            core3
+                .TrySuspend(&handler)
+                .map_err(|source| EngineError::ComError {
+                    operation: "ICoreWebView2_3::TrySuspend",
+                    source,
+                })
+        }
+    }
+
+    fn resume(&self) -> EngineResult<()> {
+        let core3: ICoreWebView2_3 =
+            self.core_webview2()
+                .cast()
+                .map_err(|source| EngineError::ComError {
+                    operation: "QueryInterface<ICoreWebView2_3>",
+                    source,
+                })?;
+
+        // SAFETY: Valid `ICoreWebView2_3` pointer on UI thread.
+        unsafe {
+            core3.Resume().map_err(|source| EngineError::ComError {
+                operation: "ICoreWebView2_3::Resume",
+                source,
+            })?;
+        }
+        let _ = self.set_low_memory_mode(false);
+        Ok(())
+    }
+
+    fn browser_process_id(&self) -> Option<u32> {
+        let core = self.core_webview2();
+        let mut pid = 0_u32;
+        // SAFETY: Valid COM pointer and out-pointer on UI thread.
+        unsafe { core.BrowserProcessId(&raw mut pid).ok().map(|()| pid) }
+    }
+
+    fn current_url(&self) -> Option<String> {
+        self.webview.url().ok()
+    }
+}

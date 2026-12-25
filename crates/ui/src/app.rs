@@ -1,0 +1,1616 @@
+//! Main application state machine (`BrowserApp`):
+//! - Zero-idle-CPU on-demand `window::frames()` micro-animations (`anim.rs`)
+//! - Off-thread non-blocking Windows Working Set RAM telemetry (`Task::perform`)
+//! - Shared-environment lazy `WebView2Pool` + `TabMemoryState` (`Active` / `SoftSleep` / `Discarded`)
+//! - `adblock-rust` (`WebResourceRequested`), SQLite WAL storage, and Downloads Popover
+
+use crate::anim::UiAnimations;
+use crate::downloads::{self, DownloadItem};
+use crate::pages::settings::SettingsSection;
+use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
+use crate::palette::{self, PALETTE_INPUT_ID, PaletteCommand, PaletteItem, PaletteState};
+use crate::theme::{GeistPalette, box_style};
+use crate::topbar::{self, ADDRESS_BAR_ID, CHROME_HEIGHT, TopbarLayout, TopbarProps};
+use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use iced::futures::channel::oneshot;
+use iced::futures::{SinkExt, Stream, StreamExt};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::{Id, Space, column, container, operation};
+use iced::{Element, Length, Subscription, Task, Theme, stream, time, window};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+use velo_adblock::AdblockEngine;
+use velo_core::{
+    AppConfig, Bookmark, HistoryEntry, InternalPage, PageTarget, SearchEngine, SuspensionAction,
+    TabId, TabMemoryState, TabMeta, ThemeMode, evaluate_suspension, resolve_input,
+};
+use velo_engine::{
+    BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
+    ViewportBounds, WebView2Controller, WebView2Engine, WebView2Pool,
+};
+use velo_storage::{StoragePaths, VeloDatabase};
+use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, set_dwm_theme};
+use velo_win_platform::frameless::{
+    client_geometry, close_window, focus_window, install_frameless_subclass, minimize_window,
+    set_move_callback, set_resize_callback, toggle_maximize_window, update_titlebar_metrics,
+};
+use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
+use velo_win_platform::reveal_in_explorer;
+use windows::Win32::Foundation::HWND;
+
+const BLUR_TARGET_ID: &str = "__velo_blur_sink";
+const MAX_CLOSED_TAB_HISTORY: usize = 25;
+/// Calm background maintenance interval (off-thread RAM sample + suspension sweep).
+const MAINTENANCE_INTERVAL_SECS: u64 = 15;
+
+/// Process-wide channel bridging WebView2 COM callbacks into the `iced` subscription loop.
+static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    WindowReady(Option<u64>),
+    WindowResized(f32),
+    EngineEvent(TabEngineEvent),
+    AnimFrame(Instant),
+    MaintenanceTick,
+    MemorySampled(MemorySnapshot),
+
+    // Window controls
+    Minimize,
+    ToggleMaximize,
+    Close,
+
+    // Tab management & hover
+    NewTab,
+    SelectTab(TabId),
+    CloseTab(TabId),
+    CloseActiveTab,
+    ReopenClosedTab,
+    NextTab,
+    PrevTab,
+    TabHovered(Option<TabId>),
+
+    // Hybrid suspension, memory trimming & telemetry
+    SuspendInactiveTabs,
+    DiscardInactiveTabs,
+    TrimMemoryNow,
+    ToggleRamBadge,
+    SetSoftSuspendMins(u64),
+    SetDiscardMins(u64),
+    SetRendererProcessLimit(u32),
+
+    // Adblock & Bookmarks & Storage
+    ToggleAdblockGlobal,
+    ToggleAdblockForCurrentSite,
+    ToggleAdblockForHost(String),
+    ToggleBookmarkActive,
+    ClearHistory,
+
+    // Downloads Popover
+    ToggleDownloadsPopover,
+    RevealDownloadInFolder(PathBuf),
+
+    // Topbar navigation & address bar
+    GoBack,
+    GoForward,
+    Reload,
+    AddressChanged(String),
+    AddressSubmitted,
+    NavigateCurrent(String),
+
+    // New Tab page input
+    NewTabQueryChanged(String),
+    NewTabQuerySubmitted,
+
+    // Command Palette (`Ctrl+K`)
+    TogglePalette,
+    PaletteQueryChanged(String),
+    PaletteMoveUp,
+    PaletteMoveDown,
+    PaletteSubmit,
+    PaletteExecuteIndex(usize),
+
+    // Settings (`velo://settings`)
+    SelectSettingsSection(SettingsSection),
+    SetTheme(ThemeMode),
+    SetSearchEngine(SearchEngine),
+    HomepageDraftChanged(String),
+    ApplyHomepage,
+
+    // Keyboard shortcuts
+    FocusAddressBar,
+    EscapePressed,
+}
+
+pub struct BrowserApp {
+    started_at: Instant,
+    config: AppConfig,
+    settings_section: SettingsSection,
+    storage: Option<StoragePaths>,
+    db: Option<VeloDatabase>,
+    db_path_display: String,
+    adblock: Arc<AdblockEngine>,
+
+    hwnd: Option<HWND>,
+    window_width_logical: f32,
+    pool: Option<WebView2Pool>,
+    active_controller: Rc<RefCell<Option<WebView2Controller>>>,
+    event_tx: UnboundedSender<TabEngineEvent>,
+
+    tabs: Vec<TabMeta>,
+    active_index: usize,
+    hovered_tab_id: Option<TabId>,
+    closed_tabs: Vec<TabMeta>,
+
+    downloads: Vec<DownloadItem>,
+    downloads_open: bool,
+
+    bookmarks_cache: Vec<Bookmark>,
+    top_sites_cache: Vec<HistoryEntry>,
+    palette_bookmarks: Vec<Bookmark>,
+    palette_history: Vec<HistoryEntry>,
+    allowlisted_hosts_cache: Vec<String>,
+    active_url_bookmarked: bool,
+
+    memory: MemorySnapshot,
+    address_input: String,
+    address_focused: bool,
+    newtab_query: String,
+    homepage_draft: String,
+    palette: PaletteState,
+    anim: UiAnimations,
+}
+
+impl BrowserApp {
+    pub fn boot() -> (Self, Task<Message>) {
+        let storage = match StoragePaths::initialize() {
+            Ok(paths) => Some(paths),
+            Err(err) => {
+                error!(?err, "Failed to initialize %LOCALAPPDATA%\\Velo storage");
+                None
+            }
+        };
+
+        let db_path_display = storage
+            .as_ref()
+            .map_or_else(|| String::from("in-memory"), |p| p.database_file.display().to_string());
+
+        let db = storage
+            .as_ref()
+            .and_then(|paths| match VeloDatabase::open(&paths.database_file) {
+                Ok(db) => Some(db),
+                Err(err) => {
+                    error!(?err, "Failed to open SQLite WAL database");
+                    None
+                }
+            });
+
+        let config = db
+            .as_ref()
+            .and_then(|d| d.load_config().ok().flatten())
+            .unwrap_or_default();
+
+        let allowlist = db
+            .as_ref()
+            .map(|d| d.load_adblock_allowlist().unwrap_or_default())
+            .unwrap_or_default();
+
+        let custom_filters = storage.as_ref().map(|p| p.custom_filters_file.as_path());
+        let adblock = Arc::new(AdblockEngine::initialize(
+            config.adblock_enabled,
+            custom_filters,
+            allowlist,
+        ));
+        let allowlisted_hosts_cache = adblock.allowlisted_hosts();
+
+        let (tabs, active_index) = db
+            .as_ref()
+            .and_then(|d| d.load_session(&config.search_engine).ok().flatten())
+            .unwrap_or_else(|| {
+                let initial_target = resolve_input(&config.homepage, &config.search_engine);
+                (vec![TabMeta::from_target(initial_target)], 0)
+            });
+
+        let bookmarks_cache = db
+            .as_ref()
+            .and_then(|d| d.list_bookmarks().ok())
+            .unwrap_or_default();
+        let top_sites_cache = db
+            .as_ref()
+            .and_then(|d| d.top_sites(6).ok())
+            .unwrap_or_default();
+
+        let active_url = tabs[active_index].display_url().to_owned();
+        let active_url_bookmarked = db
+            .as_ref()
+            .and_then(|d| d.is_bookmarked(&active_url).ok())
+            .unwrap_or(false);
+
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let _ = ENGINE_EVENT_RX.set(Mutex::new(Some(event_rx)));
+
+        let homepage_draft = config.homepage.clone();
+
+        let app = Self {
+            started_at: Instant::now(),
+            config,
+            settings_section: SettingsSection::default(),
+            storage,
+            db,
+            db_path_display,
+            adblock,
+            hwnd: None,
+            window_width_logical: 1320.0,
+            pool: None,
+            active_controller: Rc::new(RefCell::new(None)),
+            event_tx,
+            tabs,
+            active_index,
+            hovered_tab_id: None,
+            closed_tabs: Vec::new(),
+            downloads: Vec::new(),
+            downloads_open: false,
+            bookmarks_cache,
+            top_sites_cache,
+            palette_bookmarks: Vec::new(),
+            palette_history: Vec::new(),
+            allowlisted_hosts_cache,
+            active_url_bookmarked,
+            memory: MemorySnapshot::default(),
+            address_input: active_url,
+            address_focused: false,
+            newtab_query: String::new(),
+            homepage_draft,
+            palette: PaletteState::default(),
+            anim: UiAnimations::default(),
+        };
+
+        let init_task = Task::batch([
+            window::oldest()
+                .and_then(window::raw_id::<Message>)
+                .map(|raw_id| Message::WindowReady(Some(raw_id))),
+            sample_memory_async(None),
+        ]);
+
+        (app, init_task)
+    }
+
+    pub fn title(&self) -> String {
+        let active = self.active_tab();
+        format!("{} — Velo", active.title)
+    }
+
+    pub fn theme(&self) -> Theme {
+        GeistPalette::iced_theme(self.config.theme)
+    }
+
+    /// Zero-idle-CPU subscription strategy:
+    /// - `window::frames()` is ONLY attached while a micro-animation or loading bar is active!
+    /// - Maintenance timer ONLY runs when WebView2 instances exist or the RAM badge is enabled.
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::with_capacity(5);
+
+        subs.push(keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                map_iced_key_event(&key, modifiers)
+            }
+            _ => None,
+        }));
+
+        subs.push(
+            window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
+        );
+        subs.push(Subscription::run(engine_event_stream).map(Message::EngineEvent));
+
+        if self.anim.is_active() {
+            subs.push(window::frames().map(Message::AnimFrame));
+        }
+
+        let needs_maintenance = self.config.show_metrics_badge
+            || self.pool.as_ref().is_some_and(|p| p.live_count() > 0);
+        if needs_maintenance {
+            subs.push(
+                time::every(Duration::from_secs(MAINTENANCE_INTERVAL_SECS))
+                    .map(|_| Message::MaintenanceTick),
+            );
+        }
+
+        Subscription::batch(subs)
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowReady(Some(raw_hwnd)) => {
+                self.attach_native_window_and_pool(raw_hwnd);
+                if self.active_tab().target == PageTarget::Internal(InternalPage::NewTab) {
+                    return operation::focus(Id::new(NEWTAB_INPUT_ID));
+                }
+            }
+            Message::WindowReady(None) => {
+                error!("Main window raw HWND was unavailable during startup");
+            }
+            Message::WindowResized(width) => {
+                self.window_width_logical = width.max(720.0);
+                self.sync_titlebar_hit_test();
+            }
+
+            Message::AnimFrame(now) => {
+                self.anim.tick(now);
+            }
+            Message::EngineEvent(tab_event) => return self.handle_engine_event(tab_event),
+            Message::MaintenanceTick => return self.on_maintenance_tick(),
+            Message::MemorySampled(snapshot) => {
+                self.memory = snapshot;
+            }
+
+            Message::Minimize => {
+                let task = self.trim_memory_async();
+                if let Some(hwnd) = self.hwnd {
+                    minimize_window(hwnd);
+                }
+                return task;
+            }
+            Message::ToggleMaximize => {
+                if let Some(hwnd) = self.hwnd {
+                    toggle_maximize_window(hwnd);
+                }
+            }
+            Message::Close => {
+                self.persist_session();
+                if let Some(hwnd) = self.hwnd {
+                    close_window(hwnd);
+                }
+            }
+
+            Message::NewTab => {
+                return self.open_new_tab(PageTarget::Internal(InternalPage::NewTab));
+            }
+            Message::SelectTab(tab_id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.activate_tab_index(idx);
+                }
+            }
+            Message::CloseTab(tab_id) => return self.close_tab(tab_id),
+            Message::CloseActiveTab => {
+                let id = self.active_tab().id;
+                return self.close_tab(id);
+            }
+            Message::ReopenClosedTab => return self.reopen_last_closed_tab(),
+            Message::NextTab => {
+                if self.tabs.len() > 1 {
+                    let next = (self.active_index + 1) % self.tabs.len();
+                    self.activate_tab_index(next);
+                }
+            }
+            Message::PrevTab => {
+                if self.tabs.len() > 1 {
+                    let prev = if self.active_index == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        self.active_index - 1
+                    };
+                    self.activate_tab_index(prev);
+                }
+            }
+            Message::TabHovered(tab_id) => {
+                self.hovered_tab_id = tab_id;
+            }
+
+            Message::SuspendInactiveTabs => {
+                self.suspend_all_inactive_tabs();
+                return self.trim_memory_async();
+            }
+            Message::DiscardInactiveTabs => {
+                self.discard_all_inactive_tabs();
+                return self.trim_memory_async();
+            }
+            Message::TrimMemoryNow => return self.trim_memory_async(),
+            Message::ToggleRamBadge => {
+                self.config.show_metrics_badge = !self.config.show_metrics_badge;
+                self.persist_config();
+                self.sync_titlebar_hit_test();
+                if self.config.show_metrics_badge {
+                    return sample_memory_async(self.webview_pid());
+                }
+            }
+            Message::SetSoftSuspendMins(mins) => {
+                let secs = mins * 60;
+                self.config.suspension.soft_suspend_after_secs = secs;
+                if self.config.suspension.discard_after_secs < secs {
+                    self.config.suspension.discard_after_secs = secs;
+                }
+                self.persist_config();
+            }
+            Message::SetDiscardMins(mins) => {
+                let secs = mins * 60;
+                self.config.suspension.discard_after_secs = secs;
+                if self.config.suspension.soft_suspend_after_secs > secs {
+                    self.config.suspension.soft_suspend_after_secs = secs;
+                }
+                self.persist_config();
+            }
+            Message::SetRendererProcessLimit(limit) => {
+                self.config.renderer_process_limit = limit.clamp(1, 8);
+                self.persist_config();
+            }
+
+            Message::ToggleAdblockGlobal => {
+                self.config.adblock_enabled = !self.config.adblock_enabled;
+                self.adblock.set_enabled(self.config.adblock_enabled);
+                self.persist_config();
+            }
+            Message::ToggleAdblockForCurrentSite => {
+                let active_url = self.active_tab().display_url().to_owned();
+                if self.active_tab().target.is_web() {
+                    if self.adblock.toggle_site_allowlist(&active_url).is_some() {
+                        self.sync_adblock_allowlist_persistence();
+                        self.reload_active_web_tab();
+                    }
+                } else {
+                    self.config.adblock_enabled = !self.config.adblock_enabled;
+                    self.adblock.set_enabled(self.config.adblock_enabled);
+                    self.persist_config();
+                }
+            }
+            Message::ToggleAdblockForHost(host) => {
+                if self.adblock.toggle_site_allowlist(&host).is_some() {
+                    self.sync_adblock_allowlist_persistence();
+                }
+            }
+            Message::ToggleBookmarkActive => self.toggle_bookmark_active(),
+            Message::ClearHistory => {
+                if let Some(db) = &self.db
+                    && let Err(err) = db.clear_history()
+                {
+                    warn!(?err, "Failed to clear browsing history");
+                }
+                self.top_sites_cache.clear();
+                self.palette_history.clear();
+            }
+
+            Message::ToggleDownloadsPopover => {
+                self.downloads_open = !self.downloads_open;
+                if self.downloads_open {
+                    self.palette.close();
+                    self.unfocus_address_bar();
+                    if let Some(hwnd) = self.hwnd {
+                        focus_window(hwnd);
+                    }
+                }
+                self.sync_active_webview();
+            }
+            Message::RevealDownloadInFolder(path) => {
+                if let Err(err) = reveal_in_explorer(&path) {
+                    warn!(?err, ?path, "Failed to reveal download in Explorer");
+                }
+            }
+
+            Message::GoBack => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+                    && let Err(err) = engine.go_back()
+                {
+                    warn!(?err, "WebView2 go_back failed");
+                }
+            }
+            Message::GoForward => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+                    && let Err(err) = engine.go_forward()
+                {
+                    warn!(?err, "WebView2 go_forward failed");
+                }
+            }
+            Message::Reload => self.reload_active_web_tab(),
+
+            Message::AddressChanged(value) => {
+                self.address_input = value;
+            }
+            Message::AddressSubmitted => {
+                self.unfocus_address_bar();
+                let raw = self.address_input.clone();
+                let target = resolve_input(&raw, &self.config.search_engine);
+                return self.navigate_active_tab(target);
+            }
+            Message::NavigateCurrent(raw) => {
+                self.unfocus_address_bar();
+                let target = resolve_input(&raw, &self.config.search_engine);
+                return self.navigate_active_tab(target);
+            }
+
+            Message::NewTabQueryChanged(value) => {
+                self.newtab_query = value;
+            }
+            Message::NewTabQuerySubmitted => {
+                let raw = std::mem::take(&mut self.newtab_query);
+                let target = resolve_input(&raw, &self.config.search_engine);
+                return self.navigate_active_tab(target);
+            }
+
+            Message::TogglePalette => return self.toggle_palette(),
+            Message::PaletteQueryChanged(query) => {
+                self.palette.set_query(query);
+                self.refresh_palette_db_hits();
+            }
+            Message::PaletteMoveUp => {
+                if self.palette.is_open {
+                    let count = self.current_palette_items().len();
+                    self.palette.move_up(count);
+                }
+            }
+            Message::PaletteMoveDown => {
+                if self.palette.is_open {
+                    let count = self.current_palette_items().len();
+                    self.palette.move_down(count);
+                }
+            }
+            Message::PaletteSubmit => {
+                let idx = self.palette.selected_index;
+                return self.execute_palette_index(idx);
+            }
+            Message::PaletteExecuteIndex(idx) => {
+                return self.execute_palette_index(idx);
+            }
+
+            Message::SelectSettingsSection(section) => {
+                self.settings_section = section;
+            }
+            Message::SetTheme(mode) => {
+                self.apply_theme(mode);
+                self.persist_config();
+            }
+            Message::SetSearchEngine(engine) => {
+                self.config.search_engine = engine;
+                self.persist_config();
+            }
+            Message::HomepageDraftChanged(value) => {
+                self.homepage_draft = value;
+            }
+            Message::ApplyHomepage => {
+                let trimmed = self.homepage_draft.trim();
+                if !trimmed.is_empty() {
+                    self.config.homepage = trimmed.to_owned();
+                    self.persist_config();
+                }
+            }
+
+            Message::FocusAddressBar => {
+                self.downloads_open = false;
+                if self.palette.is_open {
+                    self.palette.close();
+                    self.sync_active_webview();
+                }
+                self.address_focused = true;
+                self.address_input = self.active_tab().display_url().to_owned();
+                self.anim.set_address_focused(true, Instant::now());
+                if let Some(hwnd) = self.hwnd {
+                    focus_window(hwnd);
+                }
+                return Task::batch([
+                    operation::focus(Id::new(ADDRESS_BAR_ID)),
+                    operation::select_all(Id::new(ADDRESS_BAR_ID)),
+                ]);
+            }
+            Message::EscapePressed => {
+                if self.palette.is_open {
+                    self.palette.close();
+                    self.anim.close_palette(Instant::now());
+                    self.sync_active_webview();
+                } else if self.downloads_open {
+                    self.downloads_open = false;
+                    self.sync_active_webview();
+                } else if self.address_focused {
+                    self.unfocus_address_bar();
+                    self.address_input = self.active_tab().display_url().to_owned();
+                    return operation::focus(Id::new(BLUR_TARGET_ID));
+                }
+            }
+        }
+
+        Task::none()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let palette = GeistPalette::from_mode(self.config.theme);
+        let active = self.active_tab();
+        let active_downloads = self
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::InProgress)
+            .count();
+        let show_downloads_btn = !self.downloads.is_empty() || self.downloads_open;
+
+        let layout = TopbarLayout::compute(
+            self.window_width_logical,
+            &self.tabs,
+            self.config.show_metrics_badge,
+            show_downloads_btn,
+        );
+
+        let adblock_active_here = self.adblock.is_enabled()
+            && !self.adblock.is_site_allowlisted(active.display_url());
+
+        let top_bar = topbar::view(TopbarProps {
+            palette,
+            layout,
+            tabs: &self.tabs,
+            active_tab_id: Some(active.id),
+            hovered_tab_id: self.hovered_tab_id,
+            address_value: &self.address_input,
+            address_focused: self.address_focused,
+            anim: &self.anim,
+            can_navigate_web: active.target.is_web(),
+            is_bookmarked: self.active_url_bookmarked,
+            adblock_active_here,
+            blocked_count: self.adblock.blocked_count(),
+            active_downloads,
+            total_ram_mb: self.memory.total_megabytes(),
+        });
+        let progress_bar = topbar::progress_hairline(palette, &self.anim.loading);
+
+        let body: Element<'_, Message> = if self.palette.is_open {
+            palette::view(
+                &self.palette,
+                palette,
+                self.anim.palette.value(),
+                &self.tabs,
+                Some(active.id),
+                &self.config.search_engine,
+                &self.palette_bookmarks,
+                &self.palette_history,
+            )
+        } else if self.downloads_open {
+            downloads::view(&self.downloads, palette)
+        } else {
+            match active.target {
+                PageTarget::Internal(page) => {
+                    let live_webviews = self.pool.as_ref().map_or(0, WebView2Pool::live_count);
+                    let ctx = InternalPageContext {
+                        palette,
+                        config: &self.config,
+                        settings_section: self.settings_section,
+                        newtab_query: &self.newtab_query,
+                        homepage_draft: &self.homepage_draft,
+                        bookmarks: &self.bookmarks_cache,
+                        top_sites: &self.top_sites_cache,
+                        allowlisted_hosts: &self.allowlisted_hosts_cache,
+                        blocked_count: self.adblock.blocked_count(),
+                        db_path_display: &self.db_path_display,
+                        memory: self.memory,
+                        live_webviews,
+                        total_tabs: self.tabs.len(),
+                    };
+                    pages::view(page, &ctx)
+                }
+                PageTarget::Web(_) => {
+                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
+                        .into()
+                }
+            }
+        };
+
+        column![top_bar, progress_bar, body]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    fn webview_pid(&self) -> Option<u32> {
+        self.pool.as_ref().and_then(WebView2Pool::browser_process_id)
+    }
+
+    fn unfocus_address_bar(&mut self) {
+        if self.address_focused {
+            self.address_focused = false;
+            self.anim.set_address_focused(false, Instant::now());
+        }
+    }
+
+    fn active_tab(&self) -> &TabMeta {
+        &self.tabs[self.active_index]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut TabMeta {
+        &mut self.tabs[self.active_index]
+    }
+
+    fn current_palette_items(&self) -> Vec<PaletteItem> {
+        self.palette.items(
+            &self.tabs,
+            Some(self.active_tab().id),
+            &self.config.search_engine,
+            &self.palette_bookmarks,
+            &self.palette_history,
+        )
+    }
+
+    fn current_viewport_bounds(&self) -> Option<ViewportBounds> {
+        let hwnd = self.hwnd?;
+        let geom = client_geometry(hwnd, CHROME_HEIGHT + 2).ok()?;
+        let rect = geom.viewport_rect();
+        Some(ViewportBounds::new(
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        ))
+    }
+
+    fn persist_config(&self) {
+        if let Some(db) = &self.db
+            && let Err(err) = db.save_config(&self.config)
+        {
+            warn!(?err, "Failed to persist AppConfig to SQLite");
+        }
+    }
+
+    fn persist_session(&mut self) {
+        if let Some(db) = &mut self.db
+            && let Err(err) = db.save_session(&self.tabs, self.active_index)
+        {
+            warn!(?err, "Failed to persist session snapshot to SQLite");
+        }
+    }
+
+    fn sync_adblock_allowlist_persistence(&mut self) {
+        self.allowlisted_hosts_cache = self.adblock.allowlisted_hosts();
+        if let Some(db) = &self.db
+            && let Err(err) = db.save_adblock_allowlist(&self.allowlisted_hosts_cache)
+        {
+            warn!(?err, "Failed to save adblock allowlist to SQLite");
+        }
+    }
+
+    fn refresh_active_bookmark_flag(&mut self) {
+        let url = self.active_tab().display_url().to_owned();
+        self.active_url_bookmarked = self
+            .db
+            .as_ref()
+            .and_then(|d| d.is_bookmarked(&url).ok())
+            .unwrap_or(false);
+    }
+
+    fn refresh_newtab_caches(&mut self) {
+        if let Some(db) = &self.db {
+            if let Ok(bms) = db.list_bookmarks() {
+                self.bookmarks_cache = bms;
+            }
+            if let Ok(top) = db.top_sites(6) {
+                self.top_sites_cache = top;
+            }
+        }
+    }
+
+    fn refresh_palette_db_hits(&mut self) {
+        if self.palette.query.trim().starts_with('>') {
+            self.palette_bookmarks.clear();
+            self.palette_history.clear();
+            return;
+        }
+        if let Some(db) = &self.db {
+            self.palette_bookmarks = db
+                .search_bookmarks(&self.palette.query, 4)
+                .unwrap_or_default();
+            self.palette_history = db
+                .search_history(&self.palette.query, 4)
+                .unwrap_or_default();
+        }
+    }
+
+    fn toggle_bookmark_active(&mut self) {
+        if !self.active_tab().target.is_web() {
+            return;
+        }
+        let url = self.active_tab().display_url().to_owned();
+        let title = self.active_tab().title.clone();
+        if let Some(db) = &self.db {
+            let result = if self.active_url_bookmarked {
+                db.remove_bookmark(&url)
+            } else {
+                db.add_bookmark(&url, &title)
+            };
+            if let Err(err) = result {
+                warn!(?err, "Bookmark toggle failed");
+            }
+        }
+        self.refresh_active_bookmark_flag();
+        self.refresh_newtab_caches();
+    }
+
+    fn reload_active_web_tab(&mut self) {
+        let id = self.active_tab().id;
+        if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+            self.anim.loading.start(Instant::now());
+            if let Err(err) = engine.reload() {
+                warn!(?err, "WebView2 reload failed");
+            }
+        }
+    }
+
+    fn trim_memory_async(&self) -> Task<Message> {
+        let wv_pid = self.webview_pid();
+        Task::perform(
+            async move {
+                let (tx, rx) = oneshot::channel();
+                std::thread::spawn(move || {
+                    let trimmed = trim_working_set(wv_pid);
+                    let snap = measure_browser_memory_tree(wv_pid);
+                    info!(
+                        trimmed_processes = trimmed,
+                        total_ram_mb = snap.total_megabytes(),
+                        "Trimmed Windows Working Set off-thread"
+                    );
+                    let _ = tx.send(snap);
+                });
+                rx.await.unwrap_or_default()
+            },
+            Message::MemorySampled,
+        )
+    }
+
+    fn on_maintenance_tick(&mut self) -> Task<Message> {
+        let now = self.elapsed_secs();
+        self.active_tab_mut().touch(now);
+
+        let active_id = self.active_tab().id;
+        let actions = evaluate_suspension(&self.tabs, Some(active_id), now, self.config.suspension);
+        let mut freed_any = false;
+
+        for action in actions {
+            match action {
+                SuspensionAction::SoftSuspend(tab_id) => {
+                    self.apply_soft_suspend(tab_id);
+                    freed_any = true;
+                }
+                SuspensionAction::Discard(tab_id) => {
+                    self.apply_discard(tab_id);
+                    freed_any = true;
+                }
+            }
+        }
+
+        if freed_any {
+            self.trim_memory_async()
+        } else if self.config.show_metrics_badge {
+            sample_memory_async(self.webview_pid())
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_soft_suspend(&mut self, tab_id: TabId) {
+        if let Some(pool) = &self.pool {
+            match pool.soft_suspend(tab_id) {
+                Ok(true) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.memory_state = TabMemoryState::SoftSleep;
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => warn!(?err, tab = tab_id.raw(), "TrySuspend failed"),
+            }
+        }
+    }
+
+    fn apply_discard(&mut self, tab_id: TabId) {
+        if let Some(pool) = &mut self.pool
+            && pool.discard(tab_id)
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            tab.memory_state = TabMemoryState::Discarded;
+        }
+    }
+
+    fn suspend_all_inactive_tabs(&mut self) {
+        let active_id = self.active_tab().id;
+        let targets: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.id != active_id
+                    && !t.pinned
+                    && t.target.is_web()
+                    && t.memory_state == TabMemoryState::Active
+            })
+            .map(|t| t.id)
+            .collect();
+
+        for id in targets {
+            self.apply_soft_suspend(id);
+        }
+    }
+
+    fn discard_all_inactive_tabs(&mut self) {
+        let active_id = self.active_tab().id;
+        let targets: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.id != active_id
+                    && !t.pinned
+                    && t.target.is_web()
+                    && t.memory_state != TabMemoryState::Discarded
+            })
+            .map(|t| t.id)
+            .collect();
+
+        for id in targets {
+            self.apply_discard(id);
+        }
+    }
+
+    fn handle_download_update(&mut self, update: DownloadUpdate) {
+        if let Some(existing) = self
+            .downloads
+            .iter_mut()
+            .find(|d| d.id == update.download_id)
+        {
+            existing.apply_update(&update);
+        } else {
+            self.downloads.push(DownloadItem::from_update(&update));
+            self.sync_titlebar_hit_test();
+        }
+    }
+
+    fn handle_engine_event(&mut self, tab_event: TabEngineEvent) -> Task<Message> {
+        let active_id = self.active_tab().id;
+        match tab_event.event {
+            EngineEvent::UrlChanged(url) => {
+                let mut tab_title = url.clone();
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id)
+                    && tab.target.is_web()
+                {
+                    tab.target = PageTarget::Web(url.clone());
+                    tab_title.clone_from(&tab.title);
+                    if tab.id == active_id && !self.address_focused {
+                        self.address_input = url.clone();
+                    }
+                }
+                if let Some(db) = &self.db {
+                    let _ = db.record_visit(&url, &tab_title);
+                }
+                self.refresh_active_bookmark_flag();
+                self.persist_session();
+            }
+            EngineEvent::TitleChanged(title) => {
+                if !title.trim().is_empty() {
+                    let mut maybe_url = None;
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id)
+                        && tab.target.is_web()
+                    {
+                        tab.title = title.clone();
+                        maybe_url = Some(tab.display_url().to_owned());
+                    }
+                    if let (Some(db), Some(url)) = (&self.db, maybe_url) {
+                        let _ = db.update_history_title(&url, &title);
+                    }
+                    self.persist_session();
+                }
+            }
+            EngineEvent::LoadStarted => {
+                if tab_event.tab_id == active_id {
+                    self.anim.loading.start(Instant::now());
+                }
+            }
+            EngineEvent::LoadFinished => {
+                if tab_event.tab_id == active_id {
+                    self.anim.loading.finish(Instant::now());
+                }
+            }
+            EngineEvent::Download(update) => {
+                self.handle_download_update(update);
+            }
+            EngineEvent::Shortcut(shortcut) => {
+                let msg = match shortcut {
+                    BrowserShortcut::FocusAddressBar => Message::FocusAddressBar,
+                    BrowserShortcut::TogglePalette => Message::TogglePalette,
+                    BrowserShortcut::NewTab => Message::NewTab,
+                    BrowserShortcut::CloseTab => Message::CloseActiveTab,
+                    BrowserShortcut::ReopenClosedTab => Message::ReopenClosedTab,
+                    BrowserShortcut::NextTab => Message::NextTab,
+                    BrowserShortcut::PrevTab => Message::PrevTab,
+                    BrowserShortcut::BookmarkPage => Message::ToggleBookmarkActive,
+                    BrowserShortcut::GoBack => Message::GoBack,
+                    BrowserShortcut::GoForward => Message::GoForward,
+                    BrowserShortcut::Reload => Message::Reload,
+                };
+                return self.update(msg);
+            }
+        }
+        Task::none()
+    }
+
+    fn open_new_tab(&mut self, target: PageTarget) -> Task<Message> {
+        let now_secs = self.elapsed_secs();
+        self.palette.close();
+        self.downloads_open = false;
+        self.unfocus_address_bar();
+
+        let mut tab = TabMeta::from_target(target);
+        let new_id = tab.id;
+        tab.touch(now_secs);
+        self.tabs.push(tab);
+        self.anim.trigger_tab_enter(new_id, Instant::now());
+
+        let new_idx = self.tabs.len() - 1;
+        self.activate_tab_index(new_idx);
+        self.sync_titlebar_hit_test();
+        self.persist_session();
+
+        if self.active_tab().target == PageTarget::Internal(InternalPage::NewTab) {
+            self.newtab_query.clear();
+            self.refresh_newtab_caches();
+            if let Some(hwnd) = self.hwnd {
+                focus_window(hwnd);
+            }
+            return operation::focus(Id::new(NEWTAB_INPUT_ID));
+        }
+
+        Task::none()
+    }
+
+    fn close_tab(&mut self, tab_id: TabId) -> Task<Message> {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Task::none();
+        };
+
+        if self.hovered_tab_id == Some(tab_id) {
+            self.hovered_tab_id = None;
+        }
+
+        if let Some(pool) = &mut self.pool {
+            pool.close(tab_id);
+        }
+
+        let mut closed = self.tabs[pos].clone();
+        closed.memory_state = TabMemoryState::Discarded;
+        closed.pinned = false;
+        if closed.target != PageTarget::Internal(InternalPage::NewTab) {
+            self.closed_tabs.push(closed);
+            if self.closed_tabs.len() > MAX_CLOSED_TAB_HISTORY {
+                self.closed_tabs.remove(0);
+            }
+        }
+
+        if self.tabs.len() == 1 {
+            let now = self.elapsed_secs();
+            let mut fresh = TabMeta::new_tab();
+            fresh.touch(now);
+            self.tabs[0] = fresh;
+            self.active_index = 0;
+            self.newtab_query.clear();
+            self.unfocus_address_bar();
+            self.anim.loading.reset();
+            self.address_input = self.active_tab().display_url().to_owned();
+            self.refresh_active_bookmark_flag();
+            self.refresh_newtab_caches();
+            self.sync_active_webview();
+            self.sync_titlebar_hit_test();
+            self.persist_session();
+            if let Some(hwnd) = self.hwnd {
+                focus_window(hwnd);
+            }
+            return operation::focus(Id::new(NEWTAB_INPUT_ID));
+        }
+
+        self.tabs.remove(pos);
+        if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len() - 1;
+        } else if pos < self.active_index {
+            self.active_index -= 1;
+        }
+
+        self.activate_tab_index(self.active_index);
+        self.sync_titlebar_hit_test();
+        self.persist_session();
+        Task::none()
+    }
+
+    fn reopen_last_closed_tab(&mut self) -> Task<Message> {
+        let Some(mut restored) = self.closed_tabs.pop() else {
+            return Task::none();
+        };
+        restored.id = TabId::next();
+        restored.memory_state = TabMemoryState::Discarded;
+        restored.touch(self.elapsed_secs());
+        let new_id = restored.id;
+
+        self.palette.close();
+        self.downloads_open = false;
+        self.unfocus_address_bar();
+        self.tabs.push(restored);
+        self.anim.trigger_tab_enter(new_id, Instant::now());
+        let idx = self.tabs.len() - 1;
+        self.activate_tab_index(idx);
+        self.sync_titlebar_hit_test();
+        self.persist_session();
+        Task::none()
+    }
+
+    fn toggle_pin_active_tab(&mut self) {
+        let active_id = self.active_tab().id;
+        {
+            let tab = self.active_tab_mut();
+            tab.pinned = !tab.pinned;
+        }
+
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
+            let tab = self.tabs.remove(pos);
+            let insert_at = self.tabs.iter().take_while(|t| t.pinned).count();
+            self.tabs.insert(insert_at, tab);
+            self.active_index = insert_at;
+        }
+
+        self.sync_titlebar_hit_test();
+        self.persist_session();
+    }
+
+    fn activate_tab_index(&mut self, idx: usize) {
+        let now = self.elapsed_secs();
+        self.active_index = idx.min(self.tabs.len().saturating_sub(1));
+        self.palette.close();
+        self.downloads_open = false;
+        self.unfocus_address_bar();
+        self.anim.loading.reset();
+        self.active_tab_mut().touch(now);
+        self.address_input = self.active_tab().display_url().to_owned();
+        self.refresh_active_bookmark_flag();
+
+        let tab_id = self.active_tab().id;
+        let target = self.active_tab().target.clone();
+
+        match target {
+            PageTarget::Web(url) => {
+                if let Some(bounds) = self.current_viewport_bounds()
+                    && let Some(pool) = &mut self.pool
+                {
+                    match pool.ensure_tab(tab_id, &url, bounds, self.config.theme, false) {
+                        Ok(spawned_new) => {
+                            if spawned_new {
+                                self.anim.loading.start(Instant::now());
+                            }
+                            self.active_tab_mut().memory_state = TabMemoryState::Active;
+                        }
+                        Err(err) => {
+                            error!(?err, %url, "Failed to lazily restore WebView2 tab");
+                        }
+                    }
+                }
+            }
+            PageTarget::Internal(page) => {
+                if page == InternalPage::NewTab {
+                    self.refresh_newtab_caches();
+                }
+                if let Some(hwnd) = self.hwnd {
+                    focus_window(hwnd);
+                }
+            }
+        }
+
+        self.sync_active_webview();
+        self.persist_session();
+    }
+
+    fn navigate_active_tab(&mut self, target: PageTarget) -> Task<Message> {
+        let now = self.elapsed_secs();
+        self.palette.close();
+        self.downloads_open = false;
+        self.unfocus_address_bar();
+        let tab_id = self.active_tab().id;
+        self.active_tab_mut().set_target(target.clone());
+        self.active_tab_mut().touch(now);
+        self.address_input = self.active_tab().display_url().to_owned();
+        self.refresh_active_bookmark_flag();
+
+        match target {
+            PageTarget::Web(url) => {
+                self.anim.loading.start(Instant::now());
+                if let Some(bounds) = self.current_viewport_bounds()
+                    && let Some(pool) = &mut self.pool
+                {
+                    match pool.ensure_tab(tab_id, &url, bounds, self.config.theme, true) {
+                        Ok(_) => {
+                            self.active_tab_mut().memory_state = TabMemoryState::Active;
+                        }
+                        Err(err) => {
+                            error!(?err, %url, "Failed to navigate WebView2 tab");
+                        }
+                    }
+                }
+                self.sync_active_webview();
+                self.persist_session();
+                operation::focus(Id::new(BLUR_TARGET_ID))
+            }
+            PageTarget::Internal(page) => {
+                self.anim.loading.reset();
+                if let Some(pool) = &mut self.pool {
+                    pool.discard(tab_id);
+                }
+                self.active_tab_mut().memory_state = TabMemoryState::Discarded;
+                self.sync_active_webview();
+                self.persist_session();
+
+                if let Some(hwnd) = self.hwnd {
+                    focus_window(hwnd);
+                }
+                if page == InternalPage::NewTab {
+                    self.newtab_query.clear();
+                    self.refresh_newtab_caches();
+                    operation::focus(Id::new(NEWTAB_INPUT_ID))
+                } else {
+                    operation::focus(Id::new(BLUR_TARGET_ID))
+                }
+            }
+        }
+    }
+
+    fn toggle_palette(&mut self) -> Task<Message> {
+        self.downloads_open = false;
+        self.unfocus_address_bar();
+        if self.palette.is_open {
+            self.palette.close();
+            self.anim.close_palette(Instant::now());
+            self.sync_active_webview();
+            Task::none()
+        } else {
+            self.palette.open();
+            self.anim.open_palette(Instant::now());
+            self.refresh_palette_db_hits();
+            self.sync_active_webview();
+            if let Some(hwnd) = self.hwnd {
+                focus_window(hwnd);
+            }
+            operation::focus(Id::new(PALETTE_INPUT_ID))
+        }
+    }
+
+    fn execute_palette_index(&mut self, index: usize) -> Task<Message> {
+        let items = self.current_palette_items();
+        let Some(item) = items.get(index).cloned() else {
+            self.palette.close();
+            self.sync_active_webview();
+            return Task::none();
+        };
+
+        self.palette.close();
+
+        match item {
+            PaletteItem::Navigate { target, .. } => self.navigate_active_tab(target),
+            PaletteItem::BookmarkHit { url, .. } | PaletteItem::HistoryHit { url, .. } => {
+                self.navigate_active_tab(PageTarget::Web(url))
+            }
+            PaletteItem::SwitchTab { tab_id, .. } => {
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.activate_tab_index(pos);
+                }
+                Task::none()
+            }
+            PaletteItem::Command(cmd) => self.execute_command(cmd),
+        }
+    }
+
+    fn execute_command(&mut self, cmd: PaletteCommand) -> Task<Message> {
+        match cmd {
+            PaletteCommand::TrimMemoryNow => {
+                self.sync_active_webview();
+                self.trim_memory_async()
+            }
+            PaletteCommand::SuspendInactiveTabs => {
+                self.suspend_all_inactive_tabs();
+                self.sync_active_webview();
+                self.trim_memory_async()
+            }
+            PaletteCommand::DiscardInactiveTabs => {
+                self.discard_all_inactive_tabs();
+                self.sync_active_webview();
+                self.trim_memory_async()
+            }
+            PaletteCommand::ToggleAdblockGlobal => {
+                self.config.adblock_enabled = !self.config.adblock_enabled;
+                self.adblock.set_enabled(self.config.adblock_enabled);
+                self.persist_config();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ToggleAdblockSite => {
+                let url = self.active_tab().display_url().to_owned();
+                if self.active_tab().target.is_web()
+                    && self.adblock.toggle_site_allowlist(&url).is_some()
+                {
+                    self.sync_adblock_allowlist_persistence();
+                    self.reload_active_web_tab();
+                }
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::BookmarkCurrentPage => {
+                self.toggle_bookmark_active();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::OpenDownloads => {
+                self.downloads_open = true;
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::TogglePinCurrentTab => {
+                self.toggle_pin_active_tab();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ReopenClosedTab => self.reopen_last_closed_tab(),
+            PaletteCommand::ToggleRamBadge => {
+                self.config.show_metrics_badge = !self.config.show_metrics_badge;
+                self.persist_config();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ToggleTheme => {
+                let next = match self.config.theme {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+                self.apply_theme(next);
+                self.persist_config();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ClearHistory => {
+                if let Some(db) = &self.db {
+                    let _ = db.clear_history();
+                }
+                self.top_sites_cache.clear();
+                self.palette_history.clear();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::NewTab => {
+                self.open_new_tab(PageTarget::Internal(InternalPage::NewTab))
+            }
+            PaletteCommand::OpenSettings => {
+                self.navigate_active_tab(PageTarget::Internal(InternalPage::Settings))
+            }
+            PaletteCommand::OpenAbout => {
+                self.navigate_active_tab(PageTarget::Internal(InternalPage::About))
+            }
+            PaletteCommand::CloseCurrentTab => {
+                let id = self.active_tab().id;
+                self.close_tab(id)
+            }
+            PaletteCommand::ReloadPage => {
+                self.sync_active_webview();
+                self.reload_active_web_tab();
+                Task::none()
+            }
+        }
+    }
+
+    fn apply_theme(&mut self, mode: ThemeMode) {
+        self.config.theme = mode;
+        let is_dark = mode == ThemeMode::Dark;
+
+        if let Some(hwnd) = self.hwnd
+            && let Err(err) = set_dwm_theme(hwnd, is_dark)
+        {
+            warn!(?err, "Failed to update Win32 DWM theme live");
+        }
+
+        if let Some(pool) = &self.pool {
+            pool.set_theme_all(mode);
+        }
+    }
+
+    fn sync_active_webview(&mut self) {
+        let show_web =
+            !self.palette.is_open && !self.downloads_open && self.active_tab().target.is_web();
+        let active_id = self.active_tab().id;
+
+        if !show_web {
+            if let Some(pool) = &self.pool {
+                pool.hide_all();
+            }
+            *self.active_controller.borrow_mut() = None;
+            return;
+        }
+
+        if let (Some(pool), Some(bounds)) = (&self.pool, self.current_viewport_bounds()) {
+            let controller = pool.show_only(Some(active_id), bounds);
+            if controller.is_some() {
+                self.active_tab_mut().memory_state = TabMemoryState::Active;
+            }
+            *self.active_controller.borrow_mut() = controller;
+        }
+    }
+
+    fn sync_titlebar_hit_test(&self) {
+        let show_downloads_btn = !self.downloads.is_empty() || self.downloads_open;
+        let layout = TopbarLayout::compute(
+            self.window_width_logical,
+            &self.tabs,
+            self.config.show_metrics_badge,
+            show_downloads_btn,
+        );
+        update_titlebar_metrics(layout.titlebar_metrics(&self.tabs));
+    }
+
+    fn attach_native_window_and_pool(&mut self, raw_hwnd: u64) {
+        if self.hwnd.is_some() {
+            return;
+        }
+
+        let hwnd = HWND(raw_hwnd as usize as *mut c_void);
+        self.hwnd = Some(hwnd);
+
+        let dwm_theme = match self.config.theme {
+            ThemeMode::Dark => DwmThemeConfig::geist_dark(),
+            ThemeMode::Light => DwmThemeConfig::geist_light(),
+        };
+        if let Err(err) = apply_dwm_styling(hwnd, dwm_theme) {
+            error!(?err, "DWM styling failed");
+        }
+
+        let layout = TopbarLayout::compute(
+            self.window_width_logical,
+            &self.tabs,
+            self.config.show_metrics_badge,
+            false,
+        );
+        if let Err(err) = install_frameless_subclass(hwnd, layout.titlebar_metrics(&self.tabs), None)
+        {
+            error!(?err, "Failed to install Win32 frameless subclass");
+        }
+
+        let resize_ctrl = Rc::clone(&self.active_controller);
+        set_resize_callback(Box::new(move |new_geom| {
+            if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
+                let mut vp = new_geom.viewport_rect();
+                vp.top = (vp.top + 2).min(vp.bottom);
+                WebView2Engine::apply_controller_viewport(ctrl, vp, false);
+            }
+        }));
+
+        let move_ctrl = Rc::clone(&self.active_controller);
+        set_move_callback(Box::new(move || {
+            if let Some(ctrl) = move_ctrl.borrow().as_ref() {
+                WebView2Engine::notify_parent_moved(ctrl);
+            }
+        }));
+
+        let user_data_dir = self
+            .storage
+            .as_ref()
+            .map_or_else(std::env::temp_dir, |p| p.webview2_data.clone());
+
+        let tx = self.event_tx.clone();
+        let on_event = Arc::new(move |evt: TabEngineEvent| {
+            let _ = tx.unbounded_send(evt);
+        });
+
+        self.pool = Some(WebView2Pool::new(
+            hwnd,
+            user_data_dir,
+            cfg!(debug_assertions),
+            self.config.renderer_process_limit,
+            Arc::clone(&self.adblock),
+            on_event,
+        ));
+
+        info!(
+            restored_tabs = self.tabs.len(),
+            renderer_limit = self.config.renderer_process_limit,
+            adblock_enabled = self.adblock.is_enabled(),
+            "Initialized native Win32/DWM window, SQLite WAL, AdblockEngine, and lazy WebView2Pool"
+        );
+
+        if let PageTarget::Web(url) = self.active_tab().target.clone() {
+            let active_id = self.active_tab().id;
+            if let (Some(bounds), Some(pool)) = (self.current_viewport_bounds(), &mut self.pool) {
+                self.anim.loading.start(Instant::now());
+                match pool.ensure_tab(active_id, &url, bounds, self.config.theme, false) {
+                    Ok(_) => {
+                        self.active_tab_mut().memory_state = TabMemoryState::Active;
+                    }
+                    Err(err) => {
+                        error!(?err, %url, "Failed to initialize startup WebView2 tab");
+                    }
+                }
+            }
+            self.sync_active_webview();
+        }
+    }
+}
+
+fn sample_memory_async(wv_pid: Option<u32>) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(measure_browser_memory_tree(wv_pid));
+            });
+            rx.await.unwrap_or_default()
+        },
+        Message::MemorySampled,
+    )
+}
+
+fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    if let Key::Named(named) = key {
+        return match named {
+            Named::Escape => Some(Message::EscapePressed),
+            Named::F5 if !modifiers.alt() => Some(Message::Reload),
+            Named::ArrowLeft if modifiers.alt() && !modifiers.control() => Some(Message::GoBack),
+            Named::ArrowRight if modifiers.alt() && !modifiers.control() => {
+                Some(Message::GoForward)
+            }
+            Named::Tab if modifiers.control() && modifiers.shift() && !modifiers.alt() => {
+                Some(Message::PrevTab)
+            }
+            Named::Tab if modifiers.control() && !modifiers.shift() && !modifiers.alt() => {
+                Some(Message::NextTab)
+            }
+            Named::ArrowUp => Some(Message::PaletteMoveUp),
+            Named::ArrowDown => Some(Message::PaletteMoveDown),
+            _ => None,
+        };
+    }
+
+    if modifiers.control()
+        && modifiers.shift()
+        && !modifiers.alt()
+        && let Key::Character(ch) = key
+        && ch.as_str().eq_ignore_ascii_case("t")
+    {
+        return Some(Message::ReopenClosedTab);
+    }
+
+    if modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.shift()
+        && let Key::Character(ch) = key
+    {
+        return match ch.as_str().to_ascii_lowercase().as_str() {
+            "l" => Some(Message::FocusAddressBar),
+            "k" => Some(Message::TogglePalette),
+            "t" => Some(Message::NewTab),
+            "w" => Some(Message::CloseActiveTab),
+            "r" => Some(Message::Reload),
+            "d" => Some(Message::ToggleBookmarkActive),
+            _ => None,
+        };
+    }
+
+    None
+}
+
+fn engine_event_stream() -> impl Stream<Item = TabEngineEvent> {
+    stream::channel(64, async |mut output| {
+        let maybe_rx = ENGINE_EVENT_RX
+            .get()
+            .and_then(|lock| lock.lock().ok())
+            .and_then(|mut guard| guard.take());
+
+        if let Some(mut rx) = maybe_rx {
+            while let Some(evt) = rx.next().await {
+                if output.send(evt).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    })
+}

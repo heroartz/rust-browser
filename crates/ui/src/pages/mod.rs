@@ -1,0 +1,60 @@
+//! Native `iced` internal page router (`velo://newtab`, `velo://settings`, `velo://about`).
+
+pub mod about;
+pub mod newtab;
+pub mod settings;
+
+use crate::app::Message;
+use crate::theme::GeistPalette;
+use iced::Element;
+use settings::SettingsSection;
+use velo_core::{AppConfig, Bookmark, HistoryEntry, InternalPage};
+use velo_win_platform::memory::MemorySnapshot;
+
+/// Shared context passed to internal page renderers.
+pub struct InternalPageContext<'a> {
+    pub palette: GeistPalette,
+    pub config: &'a AppConfig,
+    pub settings_section: SettingsSection,
+    pub newtab_query: &'a str,
+    pub homepage_draft: &'a str,
+    pub bookmarks: &'a [Bookmark],
+    pub top_sites: &'a [HistoryEntry],
+    pub allowlisted_hosts: &'a [String],
+    pub blocked_count: u64,
+    pub db_path_display: &'a str,
+    pub memory: MemorySnapshot,
+    pub live_webviews: usize,
+    pub total_tabs: usize,
+}
+
+/// Renders the requested `InternalPage` using the active Geist color palette.
+pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
+    match page {
+        InternalPage::NewTab => newtab::view(
+            ctx.palette,
+            ctx.newtab_query,
+            ctx.bookmarks,
+            ctx.top_sites,
+            ctx.blocked_count,
+            ctx.memory.total_megabytes(),
+        ),
+        InternalPage::Settings => settings::view(
+            ctx.palette,
+            ctx.config,
+            ctx.settings_section,
+            ctx.homepage_draft,
+            ctx.allowlisted_hosts,
+            ctx.blocked_count,
+            ctx.db_path_display,
+        ),
+        InternalPage::About => about::view(
+            ctx.palette,
+            ctx.memory,
+            ctx.live_webviews,
+            ctx.total_tabs,
+            ctx.blocked_count,
+            ctx.db_path_display,
+        ),
+    }
+}

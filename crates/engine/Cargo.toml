@@ -1,0 +1,20 @@
+[package]
+name = "velo-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+raw-window-handle.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+velo-adblock.workspace = true
+velo-core.workspace = true
+webview2-com.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+wry.workspace = true
+
+[lints]
+workspace = true

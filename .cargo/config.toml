@@ -1,0 +1,5 @@
+# On x86_64-pc-windows-gnu, use rustc's bundled self-contained MinGW/LLD linker.
+# This avoids external MinGW space-in-path bugs (e.g. WinGet under `%LOCALAPPDATA%`)
+# and speeds up incremental linking without affecting `x86_64-pc-windows-msvc` builds.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

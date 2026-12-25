@@ -1,0 +1,507 @@
+//! Local Windows storage (`%LOCALAPPDATA%\Velo\`) backed by bundled SQLite in
+//! WAL mode (`velo.db`): browsing history, bookmarks, crash/restart lazy session
+//! recovery, and persistent `AppConfig` + adblock allowlist settings.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tracing::info;
+use velo_core::{AppConfig, Bookmark, HistoryEntry, PageTarget, SearchEngine, TabLifecycle, TabMeta, resolve_input};
+
+const APP_DIR_NAME: &str = "Velo";
+const KEY_APP_CONFIG: &str = "app_config_json";
+const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("failed to create storage directory `{path}`: {source}")]
+    CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type StorageResult<T> = Result<T, StorageError>;
+
+/// Resolved Windows `%LOCALAPPDATA%\Velo\` directory layout.
+#[derive(Debug, Clone)]
+pub struct StoragePaths {
+    pub root: PathBuf,
+    pub webview2_data: PathBuf,
+    pub database_file: PathBuf,
+    pub custom_filters_file: PathBuf,
+}
+
+impl StoragePaths {
+    /// Resolves and ensures `%LOCALAPPDATA%\Velo\` and its subdirectories exist.
+    pub fn initialize() -> StorageResult<Self> {
+        let base = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+
+        let root = base.join(APP_DIR_NAME);
+        let webview2_data = root.join("WebView2");
+        let database_file = root.join("velo.db");
+        let custom_filters_file = root.join("filters.txt");
+
+        for dir in [&root, &webview2_data] {
+            fs::create_dir_all(dir).map_err(|source| StorageError::CreateDir {
+                path: dir.clone(),
+                source,
+            })?;
+        }
+
+        Ok(Self {
+            root,
+            webview2_data,
+            database_file,
+            custom_filters_file,
+        })
+    }
+}
+
+/// Embedded SQLite WAL database managing history, bookmarks, sessions, and settings.
+pub struct VeloDatabase {
+    conn: Connection,
+}
+
+impl VeloDatabase {
+    /// Opens or creates `velo.db` with WAL mode and initializes schema tables.
+    pub fn open(path: &Path) -> StorageResult<Self> {
+        let conn = Connection::open(path)?;
+        let db = Self { conn };
+        db.configure_and_migrate()?;
+        info!(path = %path.display(), "Opened Velo SQLite WAL database");
+        Ok(db)
+    }
+
+    /// Opens an in-memory SQLite database (for unit tests).
+    pub fn open_in_memory() -> StorageResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.configure_and_migrate()?;
+        Ok(db)
+    }
+
+    fn configure_and_migrate(&self) -> StorageResult<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 3000;
+
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                visit_count INTEGER NOT NULL DEFAULT 1,
+                last_visited_unix INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_history_last_visited
+                ON history(last_visited_unix DESC);
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                created_at_unix INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_tabs (
+                position INTEGER PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Browsing History
+    // -------------------------------------------------------------------------
+
+    /// Records or updates a visited web URL, incrementing its `visit_count`.
+    pub fn record_visit(&self, url: &str, title: &str) -> StorageResult<()> {
+        if url.is_empty() || url.starts_with("velo://") || url == "about:blank" {
+            return Ok(());
+        }
+        let now = unix_now();
+        let effective_title = if title.trim().is_empty() { url } else { title };
+        self.conn.execute(
+            "INSERT INTO history (url, title, visit_count, last_visited_unix)
+             VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT(url) DO UPDATE SET
+                title = CASE WHEN excluded.title != excluded.url THEN excluded.title ELSE history.title END,
+                visit_count = history.visit_count + 1,
+                last_visited_unix = excluded.last_visited_unix",
+            params![url, effective_title, now],
+        )?;
+        Ok(())
+    }
+
+    /// Updates the stored title for an already-visited URL when `DocumentTitleChanged` arrives.
+    pub fn update_history_title(&self, url: &str, title: &str) -> StorageResult<()> {
+        if url.is_empty() || title.trim().is_empty() || url.starts_with("velo://") {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE history SET title = ?1 WHERE url = ?2",
+            params![title, url],
+        )?;
+        Ok(())
+    }
+
+    /// Fuzzy/substring search across browsing history, ranked by visit count & recency.
+    pub fn search_history(&self, query: &str, limit: usize) -> StorageResult<Vec<HistoryEntry>> {
+        let trimmed = query.trim();
+        let limit_i64 = limit as i64;
+
+        let mut entries = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, visit_count, last_visited_unix
+                 FROM history
+                 ORDER BY last_visited_unix DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit_i64], map_history_row)?;
+            for row in rows {
+                entries.push(row?);
+            }
+        } else {
+            let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, visit_count, last_visited_unix
+                 FROM history
+                 WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1
+                 ORDER BY visit_count DESC, last_visited_unix DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit_i64], map_history_row)?;
+            for row in rows {
+                entries.push(row?);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Returns the most frequently visited URLs (for `velo://newtab` quick links).
+    pub fn top_sites(&self, limit: usize) -> StorageResult<Vec<HistoryEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, visit_count, last_visited_unix
+             FROM history
+             ORDER BY visit_count DESC, last_visited_unix DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_history_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Clears all browsing history entries.
+    pub fn clear_history(&self) -> StorageResult<()> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Bookmarks
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a bookmark for `url`.
+    pub fn add_bookmark(&self, url: &str, title: &str) -> StorageResult<()> {
+        if url.is_empty() || url.starts_with("velo://") {
+            return Ok(());
+        }
+        let now = unix_now();
+        let effective_title = if title.trim().is_empty() { url } else { title };
+        self.conn.execute(
+            "INSERT INTO bookmarks (url, title, created_at_unix)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+            params![url, effective_title, now],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a bookmark by exact URL.
+    pub fn remove_bookmark(&self, url: &str) -> StorageResult<()> {
+        self.conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        Ok(())
+    }
+
+    /// Returns whether `url` is currently bookmarked.
+    pub fn is_bookmarked(&self, url: &str) -> StorageResult<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM bookmarks WHERE url = ?1 LIMIT 1",
+                params![url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Lists all bookmarks ordered newest-first.
+    pub fn list_bookmarks(&self) -> StorageResult<Vec<Bookmark>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, created_at_unix
+             FROM bookmarks
+             ORDER BY created_at_unix DESC",
+        )?;
+        let rows = stmt.query_map([], map_bookmark_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Searches bookmarks for `Ctrl+K` omnibox suggestions.
+    pub fn search_bookmarks(&self, query: &str, limit: usize) -> StorageResult<Vec<Bookmark>> {
+        let trimmed = query.trim();
+        let mut out = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, created_at_unix
+                 FROM bookmarks
+                 ORDER BY created_at_unix DESC
+                 LIMIT ?1",
+            )?;
+            for row in stmt.query_map(params![limit as i64], map_bookmark_row)? {
+                out.push(row?);
+            }
+        } else {
+            let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, created_at_unix
+                 FROM bookmarks
+                 WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1
+                 ORDER BY created_at_unix DESC
+                 LIMIT ?2",
+            )?;
+            for row in stmt.query_map(params![pattern, limit as i64], map_bookmark_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash / Restart Session Persistence (Lazy Restoration)
+    // -------------------------------------------------------------------------
+
+    /// Atomically persists the open tab list and active tab index.
+    pub fn save_session(&mut self, tabs: &[TabMeta], active_index: usize) -> StorageResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        for (pos, tab) in tabs.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO session_tabs (position, url, title, pinned, is_active)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    pos as i64,
+                    tab.display_url(),
+                    tab.title,
+                    i64::from(tab.pinned),
+                    i64::from(pos == active_index),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads the previous session. All restored tabs start in `TabLifecycle::Discarded`
+    /// so startup initializes ONLY the active tab lazily (0 extra RAM for background tabs).
+    pub fn load_session(
+        &self,
+        search_engine: &SearchEngine,
+    ) -> StorageResult<Option<(Vec<TabMeta>, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, pinned, is_active
+             FROM session_tabs
+             ORDER BY position ASC",
+        )?;
+
+        let mut tabs = Vec::new();
+        let mut active_idx = 0_usize;
+
+        let rows = stmt.query_map([], |row| {
+            let url: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let pinned: i64 = row.get(2)?;
+            let is_active: i64 = row.get(3)?;
+            Ok((url, title, pinned != 0, is_active != 0))
+        })?;
+
+        for row in rows {
+            let (url, title, pinned, is_active) = row?;
+            let target = if url.starts_with("http://") || url.starts_with("https://") {
+                PageTarget::Web(url)
+            } else {
+                resolve_input(&url, search_engine)
+            };
+            let mut tab = TabMeta::from_target(target);
+            if !title.trim().is_empty() {
+                tab.title = title;
+            }
+            tab.pinned = pinned;
+            tab.memory_state = TabLifecycle::Discarded;
+            if is_active {
+                active_idx = tabs.len();
+            }
+            tabs.push(tab);
+        }
+
+        if tabs.is_empty() {
+            Ok(None)
+        } else {
+            let clamped = active_idx.min(tabs.len() - 1);
+            Ok(Some((tabs, clamped)))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Settings & Adblock Allowlist
+    // -------------------------------------------------------------------------
+
+    pub fn save_config(&self, config: &AppConfig) -> StorageResult<()> {
+        let json = serde_json::to_string(config)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY_APP_CONFIG, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_config(&self) -> StorageResult<Option<AppConfig>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![KEY_APP_CONFIG],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_adblock_allowlist(&self, hosts: &[String]) -> StorageResult<()> {
+        let json = serde_json::to_string(hosts)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY_ADBLOCK_ALLOWLIST, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_adblock_allowlist(&self) -> StorageResult<Vec<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![KEY_ADBLOCK_ALLOWLIST],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
+    Ok(HistoryEntry {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        title: row.get(2)?,
+        visit_count: row.get(3)?,
+        last_visited_unix: row.get(4)?,
+    })
+}
+
+fn map_bookmark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        title: row.get(2)?,
+        created_at_unix: row.get(3)?,
+    })
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_history_bookmarks_config_and_lazy_session() {
+        let mut db = VeloDatabase::open_in_memory().expect("in-memory sqlite should open");
+
+        db.record_visit("https://vercel.com", "Vercel").expect("visit 1");
+        db.record_visit("https://vercel.com", "Vercel: Build and deploy")
+            .expect("visit 2");
+        let hits = db.search_history("vercel", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].visit_count, 2);
+
+        db.add_bookmark("https://github.com", "GitHub").expect("bookmark");
+        assert!(db.is_bookmarked("https://github.com").expect("check"));
+        assert_eq!(db.search_bookmarks("git", 5).expect("bm search").len(), 1);
+
+        let mut tab1 = TabMeta::new("https://vercel.com");
+        tab1.pinned = true;
+        let tab2 = TabMeta::new("https://github.com");
+        db.save_session(&[tab1, tab2], 1).expect("save session");
+
+        let (restored, active_idx) = db
+            .load_session(&SearchEngine::Google)
+            .expect("load session")
+            .expect("session should exist");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(active_idx, 1);
+        assert!(restored[0].pinned);
+        assert_eq!(restored[0].memory_state, TabLifecycle::Discarded);
+        assert_eq!(restored[1].memory_state, TabLifecycle::Discarded);
+
+        let cfg = AppConfig::default();
+        db.save_config(&cfg).expect("save cfg");
+        assert_eq!(db.load_config().expect("load cfg"), Some(cfg));
+    }
+}
