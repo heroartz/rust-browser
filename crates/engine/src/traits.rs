@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 use velo_adblock::AdblockEngine;
-use velo_core::ThemeMode;
+use velo_core::WebColorScheme;
 
 /// Browser-level keyboard shortcuts intercepted even when WebView2 owns Win32 focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +86,7 @@ pub struct EngineConfig {
     pub initial_url: String,
     pub user_data_dir: PathBuf,
     pub bounds: ViewportBounds,
-    pub theme: ThemeMode,
+    pub color_scheme: WebColorScheme,
     pub devtools_enabled: bool,
     pub initially_visible: bool,
     pub renderer_process_limit: u32,
@@ -138,7 +138,7 @@ pub trait RenderEngine {
     fn set_visible(&self, visible: bool) -> EngineResult<()>;
 
     /// Updates the engine color scheme (`prefers-color-scheme`) dynamically.
-    fn set_theme(&self, theme: ThemeMode) -> EngineResult<()>;
+    fn set_color_scheme(&self, scheme: WebColorScheme) -> EngineResult<()>;
 
     /// Hints the engine to aggressively shrink memory caches (`low_memory = true` for background tabs).
     fn set_low_memory_mode(&self, low_memory: bool) -> EngineResult<()>;

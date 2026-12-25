@@ -20,7 +20,7 @@ use iced::futures::channel::oneshot;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{Id, Space, column, container, operation, row};
-use iced::{Color, Element, Length, Padding, Subscription, Task, Theme, stream, time, window};
+use iced::{Color, Element, Length, Padding, Subscription, Task, Theme, clipboard, stream, time, window};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -30,15 +30,20 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use velo_adblock::AdblockEngine;
 use velo_core::{
-    AppConfig, Bookmark, HistoryEntry, InternalPage, LayoutMode, PageTarget, SearchEngine,
-    SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, evaluate_suspension,
-    resolve_input,
+    AppConfig, Bookmark, DetectedBrowserProfile, HistoryEntry, ImportOptions, ImportReport,
+    ImportedEmail, InternalPage, LayoutMode, PageTarget, SavedAccount, SearchEngine,
+    SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, WebThemePreference,
+    evaluate_suspension, resolve_input,
 };
 use velo_engine::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
     ViewportBounds, WebView2Controller, WebView2Engine, WebView2Pool,
 };
+use velo_storage::chrome_import::{
+    discover_browser_profiles, import_chrome_csv_into_db, import_chrome_profile_into_db,
+};
 use velo_storage::{StoragePaths, VeloDatabase};
+use velo_win_platform::dialog::pick_csv_file;
 use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, set_dwm_theme};
 use velo_win_platform::frameless::{
     TitlebarMetrics, client_geometry, close_window, focus_window, install_frameless_subclass,
@@ -47,6 +52,7 @@ use velo_win_platform::frameless::{
 };
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
 use velo_win_platform::reveal_in_explorer;
+use velo_win_platform::vault::{protect_secret, unprotect_secret};
 use windows::Win32::Foundation::HWND;
 
 const BLUR_TARGET_ID: &str = "__velo_blur_sink";
@@ -128,9 +134,28 @@ pub enum Message {
     SelectSettingsSection(SettingsSection),
     SettingsSearchChanged(String),
     SetTheme(ThemeMode),
+    SetWebThemePreference(WebThemePreference),
     SetSearchEngine(SearchEngine),
     HomepageDraftChanged(String),
     ApplyHomepage,
+
+    // Chrome / Chromium Import & Accounts
+    OpenImportSettings,
+    RescanBrowserProfiles,
+    SelectBrowserProfile(usize),
+    ToggleImportHistory,
+    ToggleImportBookmarks,
+    ToggleImportEmailsAccounts,
+    RunChromeProfileImport,
+    StartChromeCsvImport,
+    ChromeImportCompleted(Result<ImportReport, String>),
+    AccountsSearchChanged(String),
+    CopyToClipboard { label: String, text: String },
+    CopyAccountPassword(i64),
+    OpenUrlInNewTab(String),
+    DeleteImportedEmail(i64),
+    DeleteSavedAccount(i64),
+    ClearImportedAccounts,
 
     // Keyboard shortcuts
     FocusAddressBar,
@@ -179,6 +204,17 @@ pub struct BrowserApp {
     homepage_draft: String,
     palette: PaletteState,
     anim: UiAnimations,
+
+    // Chrome / Chromium Migration & Imported Accounts
+    detected_profiles: Vec<DetectedBrowserProfile>,
+    selected_profile_idx: usize,
+    import_options: ImportOptions,
+    import_in_progress: bool,
+    last_import_report: Option<ImportReport>,
+    import_status_banner: Option<String>,
+    imported_emails_cache: Vec<ImportedEmail>,
+    saved_accounts_cache: Vec<SavedAccount>,
+    accounts_search: String,
 }
 
 impl BrowserApp {
@@ -254,6 +290,15 @@ impl BrowserApp {
             .as_ref()
             .and_then(|d| d.top_sites(6).ok())
             .unwrap_or_default();
+        let imported_emails_cache = db
+            .as_ref()
+            .and_then(|d| d.list_imported_emails().ok())
+            .unwrap_or_default();
+        let saved_accounts_cache = db
+            .as_ref()
+            .and_then(|d| d.search_saved_accounts("", 60).ok())
+            .unwrap_or_default();
+        let detected_profiles = discover_browser_profiles();
 
         let active_url = tabs[active_index].display_url().to_owned();
         let active_url_bookmarked = db
@@ -302,6 +347,15 @@ impl BrowserApp {
             homepage_draft,
             palette: PaletteState::default(),
             anim: UiAnimations::default(),
+            detected_profiles,
+            selected_profile_idx: 0,
+            import_options: ImportOptions::default(),
+            import_in_progress: false,
+            last_import_report: None,
+            import_status_banner: None,
+            imported_emails_cache,
+            saved_accounts_cache,
+            accounts_search: String::new(),
         };
 
         let init_task = Task::batch([
@@ -423,6 +477,7 @@ impl BrowserApp {
                     self.palette.close();
                     self.downloads_open = false;
                     self.unfocus_address_bar();
+                    self.anim.trigger_panel_open(Instant::now());
                 }
                 self.sync_titlebar_hit_test();
                 self.sync_active_webview();
@@ -460,6 +515,7 @@ impl BrowserApp {
             }
             Message::TabHovered(tab_id) => {
                 self.hovered_tab_id = tab_id;
+                self.anim.set_tab_hovered(tab_id, Instant::now());
             }
 
             Message::SuspendInactiveTabs => {
@@ -547,6 +603,7 @@ impl BrowserApp {
                     self.palette.close();
                     self.menu_open = false;
                     self.unfocus_address_bar();
+                    self.anim.trigger_panel_open(Instant::now());
                 }
                 self.sync_titlebar_hit_test();
                 self.sync_active_webview();
@@ -626,13 +683,26 @@ impl BrowserApp {
             }
 
             Message::SelectSettingsSection(section) => {
-                self.settings_section = section;
+                if self.settings_section != section {
+                    self.settings_section = section;
+                    self.anim.trigger_settings_section(Instant::now());
+                }
+                if section == SettingsSection::Import {
+                    self.refresh_import_caches();
+                }
             }
             Message::SettingsSearchChanged(query) => {
                 self.settings_search = query;
             }
             Message::SetTheme(mode) => {
                 self.apply_theme(mode);
+                self.persist_config();
+            }
+            Message::SetWebThemePreference(pref) => {
+                self.config.web_theme = pref;
+                if let Some(pool) = &self.pool {
+                    pool.set_color_scheme_all(self.config.effective_web_color_scheme());
+                }
                 self.persist_config();
             }
             Message::SetSearchEngine(engine) => {
@@ -648,6 +718,155 @@ impl BrowserApp {
                     self.config.homepage = trimmed.to_owned();
                     self.persist_config();
                 }
+            }
+
+            Message::OpenImportSettings => {
+                self.menu_open = false;
+                self.downloads_open = false;
+                self.settings_section = SettingsSection::Import;
+                self.detected_profiles = discover_browser_profiles();
+                if self.selected_profile_idx >= self.detected_profiles.len() {
+                    self.selected_profile_idx = 0;
+                }
+                self.refresh_import_caches();
+                return self.navigate_active_tab(PageTarget::Internal(InternalPage::Settings));
+            }
+            Message::RescanBrowserProfiles => {
+                self.detected_profiles = discover_browser_profiles();
+                self.selected_profile_idx = 0;
+                self.import_status_banner = Some(format!(
+                    "Detected {} local browser profile(s).",
+                    self.detected_profiles.len()
+                ));
+            }
+            Message::SelectBrowserProfile(idx) => {
+                if idx < self.detected_profiles.len() {
+                    self.selected_profile_idx = idx;
+                }
+            }
+            Message::ToggleImportHistory => {
+                self.import_options.history = !self.import_options.history;
+            }
+            Message::ToggleImportBookmarks => {
+                self.import_options.bookmarks = !self.import_options.bookmarks;
+            }
+            Message::ToggleImportEmailsAccounts => {
+                self.import_options.emails_and_accounts = !self.import_options.emails_and_accounts;
+            }
+            Message::RunChromeProfileImport => {
+                if self.import_in_progress {
+                    return Task::none();
+                }
+                let Some(profile) = self.detected_profiles.get(self.selected_profile_idx).cloned()
+                else {
+                    self.import_status_banner =
+                        Some(String::from("No Chrome profile selected to import."));
+                    return Task::none();
+                };
+                let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+                    self.import_status_banner =
+                        Some(String::from("Local SQLite database path is unavailable."));
+                    return Task::none();
+                };
+                let options = self.import_options;
+                self.import_in_progress = true;
+                self.import_status_banner = None;
+                return run_chrome_profile_import_async(db_path, profile, options);
+            }
+            Message::StartChromeCsvImport => {
+                if self.import_in_progress {
+                    return Task::none();
+                }
+                let Some(csv_path) = pick_csv_file(self.hwnd) else {
+                    return Task::none();
+                };
+                let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+                    self.import_status_banner =
+                        Some(String::from("Local SQLite database path is unavailable."));
+                    return Task::none();
+                };
+                self.import_in_progress = true;
+                self.import_status_banner = None;
+                return run_chrome_csv_import_async(db_path, csv_path);
+            }
+            Message::ChromeImportCompleted(result) => {
+                self.import_in_progress = false;
+                match result {
+                    Ok(report) => {
+                        self.last_import_report = Some(report);
+                        self.import_status_banner = None;
+                        self.refresh_newtab_caches();
+                        self.refresh_import_caches();
+                        self.refresh_active_bookmark_flag();
+                    }
+                    Err(err) => {
+                        self.import_status_banner = Some(format!("Import failed: {err}"));
+                    }
+                }
+            }
+            Message::AccountsSearchChanged(query) => {
+                self.accounts_search = query;
+                self.refresh_import_caches();
+            }
+            Message::CopyToClipboard { label, text } => {
+                self.import_status_banner = Some(format!("Copied {label} to clipboard."));
+                return clipboard::write(text);
+            }
+            Message::CopyAccountPassword(account_id) => {
+                let blob = self
+                    .db
+                    .as_ref()
+                    .and_then(|d| d.get_saved_account_password(account_id).ok())
+                    .flatten();
+                match blob {
+                    Some(cipher) => match unprotect_secret(&cipher) {
+                        Ok(plain_bytes) => match String::from_utf8(plain_bytes) {
+                            Ok(secret) => {
+                                self.import_status_banner =
+                                    Some(String::from("Decrypted & copied password to clipboard."));
+                                return clipboard::write(secret);
+                            }
+                            Err(_) => {
+                                self.import_status_banner =
+                                    Some(String::from("Stored password is not valid UTF-8."));
+                            }
+                        },
+                        Err(err) => {
+                            self.import_status_banner =
+                                Some(format!("Windows DPAPI decrypt failed: {err}"));
+                        }
+                    },
+                    None => {
+                        self.import_status_banner = Some(String::from(
+                            "No password stored for this account (import Chrome CSV to add passwords).",
+                        ));
+                    }
+                }
+            }
+            Message::OpenUrlInNewTab(raw) => {
+                let target = resolve_input(&raw, &self.config.search_engine);
+                return self.open_new_tab(target);
+            }
+            Message::DeleteImportedEmail(id) => {
+                if let Some(db) = &self.db {
+                    let _ = db.delete_imported_email(id);
+                }
+                self.refresh_import_caches();
+            }
+            Message::DeleteSavedAccount(id) => {
+                if let Some(db) = &self.db {
+                    let _ = db.delete_saved_account(id);
+                }
+                self.refresh_import_caches();
+            }
+            Message::ClearImportedAccounts => {
+                if let Some(db) = &self.db {
+                    let _ = db.clear_imported_accounts();
+                }
+                self.imported_emails_cache.clear();
+                self.saved_accounts_cache.clear();
+                self.import_status_banner =
+                    Some(String::from("Cleared imported emails and saved accounts."));
             }
 
             Message::FocusAddressBar => {
@@ -738,6 +957,16 @@ impl BrowserApp {
                         memory: self.memory,
                         live_webviews,
                         total_tabs: self.tabs.len(),
+                        detected_profiles: &self.detected_profiles,
+                        selected_profile_idx: self.selected_profile_idx,
+                        import_options: self.import_options,
+                        import_in_progress: self.import_in_progress,
+                        last_import_report: self.last_import_report.as_ref(),
+                        import_status_banner: self.import_status_banner.as_deref(),
+                        imported_emails: &self.imported_emails_cache,
+                        saved_accounts: &self.saved_accounts_cache,
+                        accounts_search: &self.accounts_search,
+                        settings_transition_t: self.anim.settings_section.value(),
                     };
                     pages::view(page, &ctx)
                 }
@@ -758,6 +987,7 @@ impl BrowserApp {
                 self.config.layout,
                 app_ram_mb,
                 self.adblock.is_enabled(),
+                self.anim.panel_open.value(),
             );
             if self.config.layout == LayoutMode::ZenSidebar {
                 row![panel, base_viewport]
@@ -771,7 +1001,7 @@ impl BrowserApp {
                     .into()
             }
         } else if self.downloads_open {
-            let panel = downloads::view_panel(&self.downloads, palette);
+            let panel = downloads::view_panel(&self.downloads, palette, self.anim.panel_open.value());
             row![base_viewport, panel]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1032,6 +1262,17 @@ impl BrowserApp {
             }
             if let Ok(top) = db.top_sites(6) {
                 self.top_sites_cache = top;
+            }
+        }
+    }
+
+    fn refresh_import_caches(&mut self) {
+        if let Some(db) = &self.db {
+            if let Ok(emails) = db.list_imported_emails() {
+                self.imported_emails_cache = emails;
+            }
+            if let Ok(accounts) = db.search_saved_accounts(&self.accounts_search, 60) {
+                self.saved_accounts_cache = accounts;
             }
         }
     }
@@ -1366,14 +1607,18 @@ impl BrowserApp {
             return operation::focus(Id::new(NEWTAB_INPUT_ID));
         }
 
-        self.tabs.remove(pos);
+        let was_active = pos == self.active_index;
+        let removed_tab = self.tabs.remove(pos);
+        self.anim.trigger_tab_close(removed_tab, pos, Instant::now());
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len() - 1;
         } else if pos < self.active_index {
             self.active_index -= 1;
         }
 
-        self.activate_tab_index(self.active_index);
+        if was_active {
+            self.activate_tab_index(self.active_index);
+        }
         self.sync_titlebar_hit_test();
         self.persist_session();
         Task::none()
@@ -1432,6 +1677,7 @@ impl BrowserApp {
         self.refresh_active_bookmark_flag();
 
         let tab_id = self.active_tab().id;
+        self.anim.trigger_tab_activate(tab_id, Instant::now());
         let target = self.active_tab().target.clone();
 
         match target {
@@ -1439,7 +1685,13 @@ impl BrowserApp {
                 if let Some(bounds) = self.current_viewport_bounds()
                     && let Some(pool) = &mut self.pool
                 {
-                    match pool.ensure_tab(tab_id, &url, bounds, self.config.theme, false) {
+                    match pool.ensure_tab(
+                        tab_id,
+                        &url,
+                        bounds,
+                        self.config.effective_web_color_scheme(),
+                        false,
+                    ) {
                         Ok(spawned_new) => {
                             if spawned_new {
                                 self.anim.loading.start(Instant::now());
@@ -1484,7 +1736,13 @@ impl BrowserApp {
                 if let Some(bounds) = self.current_viewport_bounds()
                     && let Some(pool) = &mut self.pool
                 {
-                    match pool.ensure_tab(tab_id, &url, bounds, self.config.theme, true) {
+                    match pool.ensure_tab(
+                        tab_id,
+                        &url,
+                        bounds,
+                        self.config.effective_web_color_scheme(),
+                        true,
+                    ) {
                         Ok(_) => {
                             self.active_tab_mut().memory_state = TabMemoryState::Active;
                         }
@@ -1607,6 +1865,7 @@ impl BrowserApp {
             }
             PaletteCommand::OpenDownloads => {
                 self.downloads_open = true;
+                self.anim.trigger_panel_open(Instant::now());
                 self.sync_active_webview();
                 Task::none()
             }
@@ -1652,6 +1911,15 @@ impl BrowserApp {
             PaletteCommand::NewTab => {
                 self.open_new_tab(PageTarget::Internal(InternalPage::NewTab))
             }
+            PaletteCommand::ImportFromChrome => {
+                self.settings_section = SettingsSection::Import;
+                self.detected_profiles = discover_browser_profiles();
+                if self.selected_profile_idx >= self.detected_profiles.len() {
+                    self.selected_profile_idx = 0;
+                }
+                self.refresh_import_caches();
+                self.navigate_active_tab(PageTarget::Internal(InternalPage::Settings))
+            }
             PaletteCommand::OpenSettings => {
                 self.navigate_active_tab(PageTarget::Internal(InternalPage::Settings))
             }
@@ -1681,7 +1949,7 @@ impl BrowserApp {
         }
 
         if let Some(pool) = &self.pool {
-            pool.set_theme_all(mode);
+            pool.set_color_scheme_all(self.config.effective_web_color_scheme());
         }
     }
 
@@ -1777,7 +2045,13 @@ impl BrowserApp {
             let active_id = self.active_tab().id;
             if let (Some(bounds), Some(pool)) = (self.current_viewport_bounds(), &mut self.pool) {
                 self.anim.loading.start(Instant::now());
-                match pool.ensure_tab(active_id, &url, bounds, self.config.theme, false) {
+                match pool.ensure_tab(
+                    active_id,
+                    &url,
+                    bounds,
+                    self.config.effective_web_color_scheme(),
+                    false,
+                ) {
                     Ok(_) => {
                         self.active_tab_mut().memory_state = TabMemoryState::Active;
                     }
@@ -1879,4 +2153,42 @@ fn engine_event_stream() -> impl Stream<Item = TabEngineEvent> {
             std::future::pending::<()>().await;
         }
     })
+}
+
+fn run_chrome_profile_import_async(
+    db_path: PathBuf,
+    profile: DetectedBrowserProfile,
+    options: ImportOptions,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let res = import_chrome_profile_into_db(&db_path, &profile, options)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("Import worker thread cancelled")))
+        },
+        Message::ChromeImportCompleted,
+    )
+}
+
+fn run_chrome_csv_import_async(db_path: PathBuf, csv_path: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let res = import_chrome_csv_into_db(&db_path, &csv_path, |plain| {
+                    protect_secret(plain.as_bytes()).ok()
+                })
+                .map_err(|err| err.to_string());
+                let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("CSV import worker thread cancelled")))
+        },
+        Message::ChromeImportCompleted,
+    )
 }

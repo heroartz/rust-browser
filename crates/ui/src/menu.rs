@@ -3,6 +3,7 @@
 //! Renders cleanly beside the live WebView2 page (via Win32 viewport inset) so
 //! clicking `[•••]` NEVER blanks out or hides the active webpage!
 
+use crate::anim::{lerp, with_alpha};
 use crate::app::Message;
 use crate::icons::{self, Icon};
 use crate::theme::{
@@ -22,7 +23,14 @@ pub fn view_panel(
     layout_mode: LayoutMode,
     app_ram_mb: u64,
     adblock_enabled: bool,
+    open_t: f32,
 ) -> Element<'static, Message> {
+    let t = open_t.clamp(0.0, 1.0);
+    let top_slide = lerp(7.0, 0.0, t);
+    let mut anim_palette = palette;
+    anim_palette.text_primary = with_alpha(palette.text_primary, lerp(0.35, 1.0, t));
+    anim_palette.text_secondary = with_alpha(palette.text_secondary, lerp(0.35, 1.0, t));
+    let palette = anim_palette;
     let header = container(
         row![
             text("Menu")
@@ -125,6 +133,14 @@ pub fn view_panel(
             Some("Ctrl+J"),
             false,
             Message::ToggleDownloadsPopover,
+            palette,
+        ),
+        menu_row(
+            Icon::Upload,
+            "Import from Chrome",
+            None,
+            true,
+            Message::OpenImportSettings,
             palette,
         ),
         menu_row(
@@ -238,6 +254,7 @@ pub fn view_panel(
 
     let inner = scrollable(
         column![
+            Space::new().height(Length::Fixed(top_slide)),
             header,
             sep(palette),
             group_tabs,

@@ -8,7 +8,10 @@ use crate::app::Message;
 use crate::theme::GeistPalette;
 use iced::Element;
 use settings::SettingsSection;
-use velo_core::{AppConfig, Bookmark, HistoryEntry, InternalPage};
+use velo_core::{
+    AppConfig, Bookmark, DetectedBrowserProfile, HistoryEntry, ImportOptions, ImportReport,
+    ImportedEmail, InternalPage, SavedAccount,
+};
 use velo_win_platform::memory::MemorySnapshot;
 
 /// Shared context passed to internal page renderers.
@@ -27,6 +30,16 @@ pub struct InternalPageContext<'a> {
     pub memory: MemorySnapshot,
     pub live_webviews: usize,
     pub total_tabs: usize,
+    pub detected_profiles: &'a [DetectedBrowserProfile],
+    pub selected_profile_idx: usize,
+    pub import_options: ImportOptions,
+    pub import_in_progress: bool,
+    pub last_import_report: Option<&'a ImportReport>,
+    pub import_status_banner: Option<&'a str>,
+    pub imported_emails: &'a [ImportedEmail],
+    pub saved_accounts: &'a [SavedAccount],
+    pub accounts_search: &'a str,
+    pub settings_transition_t: f32,
 }
 
 /// Renders the requested `InternalPage` using the active Zen/Geist palette.
@@ -37,20 +50,8 @@ pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a
             ctx.newtab_query,
             ctx.bookmarks,
             ctx.top_sites,
-            ctx.blocked_count,
-            ctx.memory.browser_megabytes(),
         ),
-        InternalPage::Settings => settings::view(
-            ctx.palette,
-            ctx.config,
-            ctx.settings_section,
-            ctx.settings_search,
-            ctx.homepage_draft,
-            ctx.allowlisted_hosts,
-            ctx.blocked_count,
-            ctx.db_path_display,
-            ctx.memory,
-        ),
+        InternalPage::Settings => settings::view(ctx),
         InternalPage::About => about::view(
             ctx.palette,
             ctx.memory,

@@ -2,6 +2,9 @@
 //! WAL mode (`velo.db`): browsing history, bookmarks, crash/restart lazy session
 //! recovery, and persistent `AppConfig` + adblock allowlist settings.
 
+pub mod chrome_import;
+
+use chrome_import::{RawAccountImport, RawBookmarkImport, RawEmailImport, RawHistoryImport};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::env;
 use std::fs;
@@ -9,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing::info;
-use velo_core::{AppConfig, Bookmark, HistoryEntry, PageTarget, SearchEngine, TabLifecycle, TabMeta, resolve_input};
+use velo_core::{
+    AppConfig, Bookmark, HistoryEntry, ImportedEmail, PageTarget, SavedAccount, SearchEngine,
+    TabLifecycle, TabMeta, resolve_input,
+};
 
 const APP_DIR_NAME: &str = "Velo";
 const KEY_APP_CONFIG: &str = "app_config_json";
@@ -19,6 +25,12 @@ const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
 pub enum StorageError {
     #[error("failed to create storage directory `{path}`: {source}")]
     CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("I/O error on `{path}`: {source}")]
+    Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -130,6 +142,28 @@ impl VeloDatabase {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS imported_emails (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                created_at_unix INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS saved_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin_url TEXT NOT NULL,
+                username TEXT NOT NULL,
+                encrypted_password BLOB,
+                note TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                created_at_unix INTEGER NOT NULL,
+                UNIQUE(origin_url, username)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_saved_accounts_url
+                ON saved_accounts(origin_url);
             ",
         )?;
         Ok(())
@@ -439,6 +473,244 @@ impl VeloDatabase {
             None => Ok(Vec::new()),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Chrome / Chromium Migration & Imported Emails / Saved Accounts
+    // -------------------------------------------------------------------------
+
+    /// Atomically imports a batch of history entries in a single SQLite transaction.
+    pub fn import_history_batch(&mut self, items: &[RawHistoryImport]) -> StorageResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut count = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO history (url, title, visit_count, last_visited_unix)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = CASE WHEN excluded.title != excluded.url THEN excluded.title ELSE history.title END,
+                    visit_count = MAX(history.visit_count, excluded.visit_count),
+                    last_visited_unix = MAX(history.last_visited_unix, excluded.last_visited_unix)",
+            )?;
+            let now = unix_now();
+            for item in items {
+                if item.url.is_empty() {
+                    continue;
+                }
+                let ts = if item.last_visited_unix > 0 {
+                    item.last_visited_unix
+                } else {
+                    now
+                };
+                stmt.execute(params![
+                    item.url,
+                    item.title,
+                    i64::from(item.visit_count.max(1)),
+                    ts
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Atomically imports a batch of bookmarks in a single SQLite transaction.
+    pub fn import_bookmarks_batch(&mut self, items: &[RawBookmarkImport]) -> StorageResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut count = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO bookmarks (url, title, created_at_unix)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+            )?;
+            let now = unix_now();
+            for item in items {
+                if item.url.is_empty() {
+                    continue;
+                }
+                let ts = if item.created_at_unix > 0 {
+                    item.created_at_unix
+                } else {
+                    now
+                };
+                stmt.execute(params![item.url, item.title, ts])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Atomically imports discovered email addresses (`imported_emails`).
+    pub fn import_emails_batch(&mut self, items: &[RawEmailImport]) -> StorageResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut count = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO imported_emails (email, label, source, created_at_unix)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(email) DO UPDATE SET
+                    label = CASE WHEN imported_emails.label = '' THEN excluded.label ELSE imported_emails.label END,
+                    source = excluded.source",
+            )?;
+            let now = unix_now();
+            for item in items {
+                let norm = item.email.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![norm, item.label, item.source, now])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Atomically imports saved site accounts (`origin_url`, `username`, optional DPAPI password blob).
+    /// Returns `(accounts_imported, passwords_imported)`.
+    pub fn import_accounts_batch(
+        &mut self,
+        items: &[RawAccountImport],
+    ) -> StorageResult<(usize, usize)> {
+        let tx = self.conn.transaction()?;
+        let mut accounts = 0_usize;
+        let mut passwords = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO saved_accounts (origin_url, username, encrypted_password, note, source, created_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(origin_url, username) DO UPDATE SET
+                    encrypted_password = COALESCE(excluded.encrypted_password, saved_accounts.encrypted_password),
+                    note = CASE WHEN excluded.note != '' THEN excluded.note ELSE saved_accounts.note END,
+                    source = excluded.source",
+            )?;
+            let now = unix_now();
+            for item in items {
+                if item.origin_url.is_empty() || item.username.is_empty() {
+                    continue;
+                }
+                if item.encrypted_password.is_some() {
+                    passwords += 1;
+                }
+                stmt.execute(params![
+                    item.origin_url,
+                    item.username,
+                    item.encrypted_password.as_deref(),
+                    item.note,
+                    item.source,
+                    now
+                ])?;
+                accounts += 1;
+            }
+        }
+        tx.commit()?;
+        Ok((accounts, passwords))
+    }
+
+    /// Lists all imported email addresses ordered newest-first.
+    pub fn list_imported_emails(&self) -> StorageResult<Vec<ImportedEmail>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, email, label, source, created_at_unix
+             FROM imported_emails
+             ORDER BY created_at_unix DESC, email ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ImportedEmail {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                label: row.get(2)?,
+                source: row.get(3)?,
+                created_at_unix: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Searches saved site accounts by site URL, username/email, or note.
+    pub fn search_saved_accounts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<SavedAccount>> {
+        let trimmed = query.trim();
+        let mut out = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, origin_url, username, encrypted_password IS NOT NULL, note, source, created_at_unix
+                 FROM saved_accounts
+                 ORDER BY (encrypted_password IS NOT NULL) DESC, created_at_unix DESC, origin_url ASC
+                 LIMIT ?1",
+            )?;
+            for row in stmt.query_map(params![limit as i64], map_saved_account_row)? {
+                out.push(row?);
+            }
+        } else {
+            let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+            let mut stmt = self.conn.prepare(
+                "SELECT id, origin_url, username, encrypted_password IS NOT NULL, note, source, created_at_unix
+                 FROM saved_accounts
+                 WHERE lower(origin_url) LIKE ?1 OR lower(username) LIKE ?1 OR lower(note) LIKE ?1
+                 ORDER BY (encrypted_password IS NOT NULL) DESC, created_at_unix DESC
+                 LIMIT ?2",
+            )?;
+            for row in stmt.query_map(params![pattern, limit as i64], map_saved_account_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the DPAPI-encrypted password bytes for a saved account, if imported via CSV.
+    pub fn get_saved_account_password(&self, account_id: i64) -> StorageResult<Option<Vec<u8>>> {
+        let blob: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT encrypted_password FROM saved_accounts WHERE id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(blob.flatten())
+    }
+
+    /// Deletes a single imported email record.
+    pub fn delete_imported_email(&self, email_id: i64) -> StorageResult<()> {
+        self.conn
+            .execute("DELETE FROM imported_emails WHERE id = ?1", params![email_id])?;
+        Ok(())
+    }
+
+    /// Deletes a single saved account record.
+    pub fn delete_saved_account(&self, account_id: i64) -> StorageResult<()> {
+        self.conn
+            .execute("DELETE FROM saved_accounts WHERE id = ?1", params![account_id])?;
+        Ok(())
+    }
+
+    /// Clears all imported emails and saved accounts from `velo.db`.
+    pub fn clear_imported_accounts(&self) -> StorageResult<()> {
+        self.conn.execute("DELETE FROM imported_emails", [])?;
+        self.conn.execute("DELETE FROM saved_accounts", [])?;
+        Ok(())
+    }
+}
+
+fn map_saved_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedAccount> {
+    Ok(SavedAccount {
+        id: row.get(0)?,
+        origin_url: row.get(1)?,
+        username: row.get(2)?,
+        has_password: row.get::<_, i64>(3)? != 0,
+        note: row.get(4)?,
+        source: row.get(5)?,
+        created_at_unix: row.get(6)?,
+    })
 }
 
 fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {

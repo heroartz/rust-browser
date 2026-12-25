@@ -1,6 +1,7 @@
 //! Minimalist Vercel / Geist Downloads Popover with live monospace speed, ETA,
 //! progress bar, and Windows File Explorer integration (`explorer.exe /select`).
 
+use crate::anim::{lerp, with_alpha};
 use crate::app::Message;
 use crate::icons::{self, Icon};
 use crate::theme::{
@@ -112,7 +113,17 @@ impl DownloadItem {
 }
 
 /// Renders the docked Vercel/Zen Downloads side panel beside the live WebView2 page.
-pub fn view_panel<'a>(items: &'a [DownloadItem], palette: GeistPalette) -> Element<'a, Message> {
+pub fn view_panel<'a>(
+    items: &'a [DownloadItem],
+    palette: GeistPalette,
+    open_t: f32,
+) -> Element<'a, Message> {
+    let t = open_t.clamp(0.0, 1.0);
+    let top_slide = lerp(7.0, 0.0, t);
+    let mut anim_palette = palette;
+    anim_palette.text_primary = with_alpha(palette.text_primary, lerp(0.35, 1.0, t));
+    anim_palette.text_secondary = with_alpha(palette.text_secondary, lerp(0.35, 1.0, t));
+    let palette = anim_palette;
     let header = container(
         row![
             icons::view(Icon::Download, 14.0, palette.text_primary),
@@ -151,7 +162,12 @@ pub fn view_panel<'a>(items: &'a [DownloadItem], palette: GeistPalette) -> Eleme
         }
     }
 
-    container(column![header, sep, scrollable(list).height(Length::Fill)])
+    container(column![
+        Space::new().height(Length::Fixed(top_slide)),
+        header,
+        sep,
+        scrollable(list).height(Length::Fill),
+    ])
         .width(Length::Fixed(DOWNLOADS_PANEL_WIDTH as f32))
         .height(Length::Fill)
         .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, 0.0))

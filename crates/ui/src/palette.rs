@@ -36,6 +36,7 @@ pub enum PaletteCommand {
     ToggleTheme,
     ClearHistory,
     NewTab,
+    ImportFromChrome,
     OpenSettings,
     OpenAbout,
     CloseCurrentTab,
@@ -43,7 +44,7 @@ pub enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::TrimMemoryNow,
         Self::SuspendInactiveTabs,
         Self::DiscardInactiveTabs,
@@ -58,6 +59,7 @@ impl PaletteCommand {
         Self::ToggleTheme,
         Self::ClearHistory,
         Self::NewTab,
+        Self::ImportFromChrome,
         Self::OpenSettings,
         Self::OpenAbout,
         Self::CloseCurrentTab,
@@ -81,6 +83,7 @@ impl PaletteCommand {
             Self::ToggleTheme => "Toggle Theme",
             Self::ClearHistory => "Clear Browsing History",
             Self::NewTab => "New Tab",
+            Self::ImportFromChrome => "Import from Chrome (History, Bookmarks, Emails)",
             Self::OpenSettings => "Open Settings",
             Self::OpenAbout => "About Velo",
             Self::CloseCurrentTab => "Close Current Tab",
@@ -105,6 +108,7 @@ impl PaletteCommand {
             Self::ToggleTheme => "Dark / Light",
             Self::ClearHistory => "SQLite",
             Self::NewTab => "Ctrl+T",
+            Self::ImportFromChrome => "Chrome Migration",
             Self::OpenSettings => "velo://settings",
             Self::OpenAbout => "velo://about",
             Self::CloseCurrentTab => "Ctrl+W",

@@ -5,7 +5,7 @@
 //! - `+ New Tab` row + scrollable vertical tab list with active rounded pills
 //! - Minimal bottom footer (`Downloads`, `Settings`, `RAM MB`, `+`)
 
-use crate::anim::{UiAnimations, lerp_color};
+use crate::anim::{UiAnimations, lerp, lerp_color, with_alpha};
 use crate::app::Message;
 use crate::icons::{self, Icon};
 use crate::theme::{
@@ -154,11 +154,25 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     } else {
         for tab in pinned_tabs {
             let is_active = Some(tab.id) == props.active_tab_id;
-            let is_hovered = Some(tab.id) == props.hovered_tab_id;
+            let hover_t = props.anim.tab_hover_factor(tab.id).max(
+                if Some(tab.id) == props.hovered_tab_id {
+                    0.05
+                } else {
+                    0.0
+                },
+            );
+            let enter_t = props.anim.tab_enter_factor(tab.id);
+            let activate_t = if is_active {
+                props.anim.tab_activate_factor(tab.id)
+            } else {
+                0.0
+            };
             space_section = space_section.push(vertical_tab_row(
                 tab,
                 is_active,
-                is_hovered,
+                hover_t,
+                enter_t,
+                activate_t,
                 palette,
             ));
         }
@@ -215,12 +229,54 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     .on_press(Message::NewTab)
     .style(move |_, status| tab_button_style(palette, false, status));
 
-    // 6. Scrollable vertical tab list
+    // 6. Scrollable vertical tab list (with smooth enter, hover & closing collapse animations)
     let mut tab_list = column![].spacing(3);
-    for tab in normal_tabs {
+    let pinned_count = props.tabs.iter().filter(|t| t.pinned).count();
+    for (local_idx, tab) in normal_tabs.iter().enumerate() {
+        let global_idx = pinned_count + local_idx;
+        for ghost in &props.anim.closing_tabs {
+            if !ghost.tab.pinned && ghost.index == global_idx {
+                tab_list = tab_list.push(vertical_closing_ghost(
+                    &ghost.tab,
+                    ghost.tween.value(),
+                    palette,
+                ));
+            }
+        }
+
         let is_active = Some(tab.id) == props.active_tab_id;
-        let is_hovered = Some(tab.id) == props.hovered_tab_id;
-        tab_list = tab_list.push(vertical_tab_row(tab, is_active, is_hovered, palette));
+        let hover_t = props.anim.tab_hover_factor(tab.id).max(
+            if Some(tab.id) == props.hovered_tab_id {
+                0.05
+            } else {
+                0.0
+            },
+        );
+        let enter_t = props.anim.tab_enter_factor(tab.id);
+        let activate_t = if is_active {
+            props.anim.tab_activate_factor(tab.id)
+        } else {
+            0.0
+        };
+        tab_list = tab_list.push(vertical_tab_row(
+            tab,
+            is_active,
+            hover_t,
+            enter_t,
+            activate_t,
+            palette,
+        ));
+    }
+
+    let total_tabs = props.tabs.len();
+    for ghost in &props.anim.closing_tabs {
+        if !ghost.tab.pinned && ghost.index >= total_tabs {
+            tab_list = tab_list.push(vertical_closing_ghost(
+                &ghost.tab,
+                ghost.tween.value(),
+                palette,
+            ));
+        }
     }
 
     // 7. Bottom Zen footer: [Downloads] [Settings]      [RAM MB] [+]
@@ -343,18 +399,21 @@ fn collapsed_rail<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
         } else {
             palette.text_secondary
         };
-        let btn = button(
-            container(icons::view(ic, 14.0, tint))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
+        let btn = mouse_area(
+            button(
+                container(icons::view(ic, 14.0, tint))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .padding(0)
+            .on_press(Message::SelectTab(tab.id))
+            .style(move |_, status| tab_button_style(palette, is_active, status)),
         )
-        .width(Length::Fixed(34.0))
-        .height(Length::Fixed(34.0))
-        .padding(0)
-        .on_press(Message::SelectTab(tab.id))
-        .style(move |_, status| tab_button_style(palette, is_active, status));
+        .on_middle_press(Message::CloseTab(tab.id));
         tab_icons = tab_icons.push(btn);
     }
 
@@ -540,7 +599,9 @@ fn sidebar_omnibox<'a>(
 fn vertical_tab_row<'a>(
     tab: &'a TabMeta,
     is_active: bool,
-    is_hovered: bool,
+    hover_t: f32,
+    enter_t: f32,
+    activate_t: f32,
     palette: GeistPalette,
 ) -> Element<'a, Message> {
     let tab_id = tab.id;
@@ -551,75 +612,173 @@ fn vertical_tab_row<'a>(
             TabMemoryState::SoftSleep | TabMemoryState::Discarded
         );
 
-    let title_color = if is_active {
-        palette.text_primary
-    } else if is_sleeping {
-        Color {
-            a: 0.56,
-            ..palette.text_secondary
-        }
-    } else if is_hovered {
-        palette.text_primary
+    let rest_title = if is_sleeping {
+        with_alpha(palette.text_secondary, 0.56)
     } else {
         palette.text_secondary
+    };
+    let title_color = if is_active {
+        with_alpha(
+            lerp_color(palette.text_secondary, palette.text_primary, activate_t.max(0.45)),
+            enter_t,
+        )
+    } else {
+        with_alpha(lerp_color(rest_title, palette.text_primary, hover_t), enter_t)
     };
 
     let leading = tab_leading_icon(tab);
     let icon_color = if tab.pinned && is_active {
-        palette.accent_blue
-    } else if is_active {
-        palette.text_primary
+        with_alpha(palette.accent_blue, enter_t)
     } else {
-        palette.text_secondary
+        title_color
     };
 
-    let mut content = row![
-        icons::view(leading, 13.5, icon_color),
-        text(truncate_ellipsis(&tab.title, 20))
-            .size(12.5)
-            .font(FONT_SANS)
-            .color(title_color),
-        Space::new().width(Length::Fill),
-    ]
-    .spacing(9)
-    .align_y(Alignment::Center);
-
-    if !tab.pinned && (is_active || is_hovered) {
-        let close_btn = button(
-            container(icons::view(Icon::Close, 10.5, palette.text_secondary))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(20.0))
-        .height(Length::Fixed(20.0))
-        .padding(0)
-        .on_press(Message::CloseTab(tab_id))
-        .style(move |_, status| tab_close_button_style(palette, status));
-        content = content.push(close_btn);
+    let mut select_items = row![].spacing(8).height(Length::Fill).align_y(Alignment::Center);
+    if is_active {
+        let bar_col = with_alpha(palette.accent_blue, activate_t * enter_t);
+        select_items = select_items.push(
+            container(Space::new().width(Length::Fixed(2.5)).height(Length::Fixed(16.0)))
+                .style(move |_| box_style(bar_col, Color::TRANSPARENT, 0.0, 999.0)),
+        );
     }
 
-    let pill = button(
-        content
+    select_items = select_items
+        .push(icons::view(leading, 13.5, icon_color))
+        .push(
+            container(
+                text(&tab.title)
+                    .size(12.5)
+                    .font(FONT_SANS)
+                    .color(title_color)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
             .height(Length::Fill)
-            .padding(Padding {
-                top: 0.0,
-                right: 6.0,
-                bottom: 0.0,
-                left: 9.0,
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(34.0))
-    .padding(0)
-    .on_press(Message::SelectTab(tab_id))
-    .style(move |_, status| tab_button_style(palette, is_active, status));
+            .align_y(Alignment::Center)
+            .clip(true),
+        );
+
+    let select_btn = button(select_items)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 4.0,
+            bottom: 0.0,
+            left: if is_active { 6.0 } else { 9.0 },
+        })
+        .on_press(Message::SelectTab(tab_id))
+        .style(|_, _| button::Style {
+            background: None,
+            ..button::Style::default()
+        });
+
+    let mut inner = row![select_btn]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
+
+    if !tab.pinned && (is_active || hover_t > 0.04) {
+        let close_alpha = if is_active {
+            lerp(0.65, 1.0, hover_t)
+        } else {
+            hover_t
+        };
+        let close_tint = with_alpha(palette.text_secondary, close_alpha * enter_t);
+        let close_btn = container(
+            button(
+                container(icons::view(Icon::Close, 10.5, close_tint))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(20.0))
+            .height(Length::Fixed(20.0))
+            .padding(0)
+            .on_press(Message::CloseTab(tab_id))
+            .style(move |_, status| tab_close_button_style(palette, status)),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 6.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
+        inner = inner.push(close_btn);
+    }
+
+    let bg = if is_active {
+        with_alpha(
+            lerp_color(palette.bg_hover, palette.bg_elevated, activate_t.max(0.35)),
+            enter_t,
+        )
+    } else {
+        lerp_color(Color::TRANSPARENT, palette.bg_hover, hover_t * enter_t)
+    };
+    let border_col = if is_active {
+        with_alpha(palette.border, activate_t * enter_t)
+    } else {
+        with_alpha(palette.border, hover_t * enter_t * 0.4)
+    };
+    let height = lerp(8.0, 34.0, enter_t);
+
+    let pill = container(inner)
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .clip(true)
+        .style(move |_| {
+            box_style(
+                bg,
+                border_col,
+                if is_active || hover_t > 0.05 { 1.0 } else { 0.0 },
+                RADIUS,
+            )
+        });
 
     mouse_area(pill)
         .on_enter(Message::TabHovered(Some(tab_id)))
         .on_exit(Message::TabHovered(None))
+        .on_middle_press(Message::CloseTab(tab_id))
         .into()
+}
+
+fn vertical_closing_ghost<'a>(
+    tab: &'a TabMeta,
+    t: f32,
+    palette: GeistPalette,
+) -> Element<'a, Message> {
+    let height = (34.0 * t).max(1.0);
+    let fg = with_alpha(palette.text_secondary, t * 0.8);
+    let bg = with_alpha(palette.bg_hover, t * 0.85);
+
+    container(
+        row![
+            icons::view(tab_leading_icon(tab), 13.5, fg),
+            container(
+                text(&tab.title)
+                    .size(12.5)
+                    .font(FONT_SANS)
+                    .color(fg)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .clip(true),
+        ]
+        .spacing(9)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .padding([0, 9]),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(height))
+    .clip(true)
+    .style(move |_| box_style(bg, Color::TRANSPARENT, 0.0, RADIUS))
+    .into()
 }
 
 fn tab_leading_icon(tab: &TabMeta) -> Icon {

@@ -16,7 +16,7 @@ pub const TOP_STRIP_HEIGHT: i32 = 30;
 pub const FRAME_PADDING: i32 = 6;
 
 /// Width of each custom window control button (`—`, `□`, `×`) in logical pixels.
-pub const CONTROL_BTN_WIDTH: f32 = 44.0;
+pub const CONTROL_BTN_WIDTH: f32 = 46.0;
 
 /// Widget ID for programmatic focus + select-all (`Ctrl+L`) inside the sidebar omnibox.
 pub const ADDRESS_BAR_ID: &str = "velo_address_bar";

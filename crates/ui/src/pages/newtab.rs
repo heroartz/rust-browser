@@ -27,24 +27,7 @@ pub fn view<'a>(
     query: &'a str,
     bookmarks: &'a [Bookmark],
     top_sites: &'a [HistoryEntry],
-    blocked_count: u64,
-    total_ram_mb: u64,
 ) -> Element<'a, Message> {
-    let header = column![
-        text("V E L O")
-            .size(20)
-            .font(FONT_MONO)
-            .color(palette.text_primary),
-        text(format!(
-            "DX12 · WebView2 · {total_ram_mb} MB RAM · {blocked_count} trackers blocked"
-        ))
-        .size(11.5)
-        .font(FONT_MONO)
-        .color(palette.text_secondary),
-    ]
-    .spacing(6)
-    .align_x(Alignment::Center);
-
     let search_input = text_input("Search or enter URL...", query)
         .id(Id::new(NEWTAB_INPUT_ID))
         .on_input(Message::NewTabQueryChanged)
@@ -132,8 +115,6 @@ pub fn view<'a>(
     let grid = column![row_top, row_bot].spacing(10).width(Length::Fill);
 
     let center_block = column![
-        header,
-        Space::new().height(Length::Fixed(24.0)),
         search_shell,
         Space::new().height(Length::Fixed(18.0)),
         grid,

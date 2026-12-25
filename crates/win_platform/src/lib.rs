@@ -3,9 +3,11 @@
 //! All `unsafe` Win32/FFI calls are isolated inside this crate behind safe,
 //! ergonomic Rust abstractions.
 
+pub mod dialog;
 pub mod dwm;
 pub mod frameless;
 pub mod memory;
+pub mod vault;
 
 use thiserror::Error;
 

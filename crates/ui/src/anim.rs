@@ -6,7 +6,7 @@
 
 use iced::Color;
 use std::time::Instant;
-use velo_core::TabId;
+use velo_core::{TabId, TabMeta};
 
 /// Cubic-Out easing curve: `1 - (1 - t)^3`.
 #[inline]
@@ -34,6 +34,16 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
         g: lerp(a.g, b.g, t),
         b: lerp(a.b, b.b, t),
         a: lerp(a.a, b.a, t),
+    }
+}
+
+/// Scales the alpha channel of `color` by `factor`.
+#[inline]
+#[must_use]
+pub fn with_alpha(color: Color, factor: f32) -> Color {
+    Color {
+        a: (color.a * factor).clamp(0.0, 1.0),
+        ..color
     }
 }
 
@@ -102,6 +112,14 @@ impl Tween {
         self.value = lerp(self.from, self.to, eased);
         false
     }
+}
+
+/// Ghost metadata for a tab smoothly collapsing out of the strip/sidebar (`135ms`).
+#[derive(Debug, Clone)]
+pub struct ClosingTab {
+    pub tab: TabMeta,
+    pub index: usize,
+    pub tween: Tween,
 }
 
 /// 2px Vercel-style top loading progress bar state machine.
@@ -205,9 +223,19 @@ pub struct UiAnimations {
     pub palette: Tween,
     /// Address bar focus 100ms border/surface highlight.
     pub address_focus: Tween,
-    /// Newly opened tab 120ms width/opacity entrance.
+    /// Newly opened tab 145ms width/height + opacity entrance.
     pub tab_enter: Option<(TabId, Tween)>,
-    /// 2px Vercel progress bar beneath the 38px topbar.
+    /// Smooth active-tab indicator illumination (`130ms`).
+    pub tab_activate: Option<(TabId, Tween)>,
+    /// Smooth liquid hover fade-in (`95ms`) and trail fade-out (`155ms`) per tab.
+    pub tab_hovers: Vec<(TabId, Tween)>,
+    /// Tabs currently playing a `120ms` collapse + fade-out exit animation.
+    pub closing_tabs: Vec<ClosingTab>,
+    /// Subtle `125ms` entrance settle for docked `[•••]` Menu & Downloads side panels.
+    pub panel_open: Tween,
+    /// Subtle `115ms` vertical settle when switching `velo://settings` sections.
+    pub settings_section: Tween,
+    /// 2px Vercel progress bar beneath the topbar.
     pub loading: LoadingBarState,
 }
 
@@ -217,6 +245,11 @@ impl Default for UiAnimations {
             palette: Tween::settled(0.0),
             address_focus: Tween::settled(0.0),
             tab_enter: None,
+            tab_activate: None,
+            tab_hovers: Vec::new(),
+            closing_tabs: Vec::new(),
+            panel_open: Tween::settled(1.0),
+            settings_section: Tween::settled(1.0),
             loading: LoadingBarState::default(),
         }
     }
@@ -229,6 +262,14 @@ impl UiAnimations {
         self.palette.is_active()
             || self.address_focus.is_active()
             || self.tab_enter.as_ref().is_some_and(|(_, t)| t.is_active())
+            || self
+                .tab_activate
+                .as_ref()
+                .is_some_and(|(_, t)| t.is_active())
+            || self.tab_hovers.iter().any(|(_, t)| t.is_active())
+            || !self.closing_tabs.is_empty()
+            || self.panel_open.is_active()
+            || self.settings_section.is_active()
             || self.loading.is_active()
     }
 
@@ -248,11 +289,90 @@ impl UiAnimations {
 
     pub fn trigger_tab_enter(&mut self, tab_id: TabId, now: Instant) {
         let mut tween = Tween::settled(0.0);
-        tween.animate_to(1.0, 120, now);
+        tween.animate_to(1.0, 135, now);
         self.tab_enter = Some((tab_id, tween));
     }
 
-    /// Advances all active micro-animations.
+    pub fn trigger_tab_activate(&mut self, tab_id: TabId, now: Instant) {
+        let mut tween = Tween::settled(0.0);
+        tween.animate_to(1.0, 120, now);
+        self.tab_activate = Some((tab_id, tween));
+    }
+
+    pub fn trigger_panel_open(&mut self, now: Instant) {
+        self.panel_open = Tween::settled(0.0);
+        self.panel_open.animate_to(1.0, 125, now);
+    }
+
+    pub fn trigger_settings_section(&mut self, now: Instant) {
+        self.settings_section = Tween::settled(0.0);
+        self.settings_section.animate_to(1.0, 115, now);
+    }
+
+    pub fn set_tab_hovered(&mut self, next: Option<TabId>, now: Instant) {
+        for (id, tween) in &mut self.tab_hovers {
+            if Some(*id) == next {
+                tween.animate_to(1.0, 95, now);
+            } else {
+                tween.animate_to(0.0, 155, now);
+            }
+        }
+        if let Some(target_id) = next
+            && !self.tab_hovers.iter().any(|(id, _)| *id == target_id)
+        {
+            let mut tween = Tween::settled(0.0);
+            tween.animate_to(1.0, 95, now);
+            self.tab_hovers.push((target_id, tween));
+        }
+    }
+
+    pub fn trigger_tab_close(&mut self, tab: TabMeta, index: usize, now: Instant) {
+        let closed_id = tab.id;
+        if self.tab_enter.as_ref().is_some_and(|(id, _)| *id == closed_id) {
+            self.tab_enter = None;
+        }
+        self.tab_hovers.retain(|(id, _)| *id != closed_id);
+
+        // Adjust indices of any already-closing ghosts after `index`.
+        for ghost in &mut self.closing_tabs {
+            if ghost.index > index {
+                ghost.index -= 1;
+            }
+        }
+
+        let mut tween = Tween::settled(1.0);
+        tween.animate_to(0.0, 120, now);
+        self.closing_tabs.push(ClosingTab { tab, index, tween });
+    }
+
+    /// Returns `0.0..=1.0` entrance factor for `tab_id` (`1.0` when settled).
+    #[must_use]
+    pub fn tab_enter_factor(&self, tab_id: TabId) -> f32 {
+        match &self.tab_enter {
+            Some((id, tween)) if *id == tab_id => tween.value(),
+            _ => 1.0,
+        }
+    }
+
+    /// Returns `0.0..=1.0` active-highlight factor for `tab_id` (`1.0` when settled).
+    #[must_use]
+    pub fn tab_activate_factor(&self, tab_id: TabId) -> f32 {
+        match &self.tab_activate {
+            Some((id, tween)) if *id == tab_id => tween.value(),
+            _ => 1.0,
+        }
+    }
+
+    /// Returns `0.0..=1.0` smooth hover glow factor for `tab_id`.
+    #[must_use]
+    pub fn tab_hover_factor(&self, tab_id: TabId) -> f32 {
+        self.tab_hovers
+            .iter()
+            .find(|(id, _)| *id == tab_id)
+            .map_or(0.0, |(_, tween)| tween.value())
+    }
+
+    /// Advances all active micro-animations and prunes settled entries.
     pub fn tick(&mut self, now: Instant) {
         let _ = self.palette.tick(now);
         let _ = self.address_focus.tick(now);
@@ -261,6 +381,25 @@ impl UiAnimations {
         {
             self.tab_enter = None;
         }
+        if let Some((_, tween)) = &mut self.tab_activate
+            && tween.tick(now)
+        {
+            self.tab_activate = None;
+        }
+        for (_, tween) in &mut self.tab_hovers {
+            let _ = tween.tick(now);
+        }
+        self.tab_hovers
+            .retain(|(_, tween)| tween.is_active() || tween.value() > 0.005);
+
+        for ghost in &mut self.closing_tabs {
+            let _ = ghost.tween.tick(now);
+        }
+        self.closing_tabs
+            .retain(|ghost| ghost.tween.is_active() && ghost.tween.value() > 0.01);
+
+        let _ = self.panel_open.tick(now);
+        let _ = self.settings_section.tick(now);
         self.loading.tick(now);
     }
 }

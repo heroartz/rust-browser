@@ -11,14 +11,34 @@ pub enum LayoutMode {
     ClassicTop,
 }
 
-/// Visual theme mode following Zen / Geist Design System tokens.
+/// Visual theme mode following Zen / Geist Design System tokens (browser chrome only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
-    /// Default pure black (`#000000`) high-contrast monochrome dark mode.
+    /// Default dark charcoal browser chrome.
     #[default]
     Dark,
-    /// Pure white (`#FFFFFF`) monochrome light mode.
+    /// Soft light browser chrome.
     Light,
+}
+
+/// Controls what `prefers-color-scheme` Velo advertises to websites inside WebView2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WebThemePreference {
+    /// Standard default website appearance (`light`) — Velo's dark chrome never forces dark mode on sites.
+    #[default]
+    Light,
+    /// Follow Windows system dark/light preference (`auto`).
+    System,
+    /// Match Velo's own browser chrome theme (`Dark` or `Light`).
+    MatchBrowser,
+}
+
+/// Resolved color scheme passed down to the render engine (`WebView2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebColorScheme {
+    Light,
+    Dark,
+    Auto,
 }
 
 /// Two-stage hybrid tab suspension thresholds.
@@ -97,6 +117,8 @@ fn url_encode_query(input: &str) -> String {
 pub struct AppConfig {
     pub theme: ThemeMode,
     #[serde(default)]
+    pub web_theme: WebThemePreference,
+    #[serde(default)]
     pub layout: LayoutMode,
     pub homepage: String,
     pub adblock_enabled: bool,
@@ -107,6 +129,22 @@ pub struct AppConfig {
     pub search_engine: SearchEngine,
 }
 
+impl AppConfig {
+    /// Computes the resolved color scheme to send to WebView2 without forcing dark mode
+    /// onto websites when `web_theme` is `Light` (default).
+    #[must_use]
+    pub const fn effective_web_color_scheme(&self) -> WebColorScheme {
+        match self.web_theme {
+            WebThemePreference::Light => WebColorScheme::Light,
+            WebThemePreference::System => WebColorScheme::Auto,
+            WebThemePreference::MatchBrowser => match self.theme {
+                ThemeMode::Dark => WebColorScheme::Dark,
+                ThemeMode::Light => WebColorScheme::Light,
+            },
+        }
+    }
+}
+
 const fn default_renderer_process_limit() -> u32 {
     3
 }
@@ -115,6 +153,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            web_theme: WebThemePreference::Light,
             layout: LayoutMode::ZenSidebar,
             homepage: String::from("https://www.google.com"),
             adblock_enabled: true,

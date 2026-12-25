@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info};
 use velo_adblock::{AdblockEngine, BlockDecision};
-use velo_core::ThemeMode;
+use velo_core::WebColorScheme;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND,
@@ -62,7 +62,9 @@ static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
 fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
     let limit = renderer_process_limit.clamp(1, 8);
     format!(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication \
+        "--enable-low-end-device-mode \
+         --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache \
+         --disable-gpu-shader-disk-cache \
          --process-per-site \
          --renderer-process-limit={limit} \
          --disk-cache-size=33554432 \
@@ -130,13 +132,14 @@ impl WebView2Engine {
         let parent = HwndWindowHandle::from_hwnd(parent_hwnd)?;
         let mut context = WebContext::new(Some(config.user_data_dir.clone()));
 
-        let bg_rgba = match config.theme {
-            ThemeMode::Dark => (0, 0, 0, 255),
-            ThemeMode::Light => (255, 255, 255, 255),
+        let bg_rgba = match config.color_scheme {
+            WebColorScheme::Dark => (28, 28, 28, 255),
+            WebColorScheme::Light | WebColorScheme::Auto => (255, 255, 255, 255),
         };
-        let wry_theme = match config.theme {
-            ThemeMode::Dark => WryTheme::Dark,
-            ThemeMode::Light => WryTheme::Light,
+        let wry_theme = match config.color_scheme {
+            WebColorScheme::Dark => WryTheme::Dark,
+            WebColorScheme::Light => WryTheme::Light,
+            WebColorScheme::Auto => WryTheme::Auto,
         };
 
         let initial_rect = Rect {
@@ -202,6 +205,7 @@ impl WebView2Engine {
             _context: context,
         };
         engine.configure_minimal_settings(config.devtools_enabled);
+        let _ = engine.set_low_memory_mode(true);
         engine.set_bounds(config.bounds)?;
 
         if let Some(adblock) = &config.adblock {
@@ -245,7 +249,7 @@ impl WebView2Engine {
         };
         let controller = self.controller();
         Self::apply_controller_viewport(&controller, rect, true);
-        let _ = self.set_low_memory_mode(false);
+        let _ = self.set_low_memory_mode(true);
         self.set_visible(true)?;
         Self::notify_parent_moved(&controller);
         Ok(())
@@ -800,10 +804,11 @@ impl RenderEngine for WebView2Engine {
             .map_err(|err| EngineError::BoundsFailed(err.to_string()))
     }
 
-    fn set_theme(&self, theme: ThemeMode) -> EngineResult<()> {
-        let wry_theme = match theme {
-            ThemeMode::Dark => WryTheme::Dark,
-            ThemeMode::Light => WryTheme::Light,
+    fn set_color_scheme(&self, scheme: WebColorScheme) -> EngineResult<()> {
+        let wry_theme = match scheme {
+            WebColorScheme::Dark => WryTheme::Dark,
+            WebColorScheme::Light => WryTheme::Light,
+            WebColorScheme::Auto => WryTheme::Auto,
         };
         self.webview
             .set_theme(wry_theme)
@@ -872,7 +877,7 @@ impl RenderEngine for WebView2Engine {
                 source,
             })?;
         }
-        let _ = self.set_low_memory_mode(false);
+        let _ = self.set_low_memory_mode(true);
         Ok(())
     }
 

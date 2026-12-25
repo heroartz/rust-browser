@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 use velo_adblock::AdblockEngine;
-use velo_core::{TabId, ThemeMode};
+use velo_core::{TabId, WebColorScheme};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Controller, ICoreWebView2Environment,
 };
@@ -68,7 +68,7 @@ impl WebView2Pool {
         tab_id: TabId,
         url: &str,
         bounds: ViewportBounds,
-        theme: ThemeMode,
+        color_scheme: WebColorScheme,
         navigate_if_existing: bool,
     ) -> EngineResult<bool> {
         if let Some(existing) = self.instances.get(&tab_id) {
@@ -87,7 +87,7 @@ impl WebView2Pool {
             initial_url: url.to_owned(),
             user_data_dir: self.user_data_dir.clone(),
             bounds,
-            theme,
+            color_scheme,
             devtools_enabled: self.devtools_enabled,
             initially_visible: true,
             renderer_process_limit: self.renderer_process_limit,
@@ -196,11 +196,11 @@ impl WebView2Pool {
         self.instances.get(&tab_id)
     }
 
-    /// Applies Geist Dark/Light theme to every currently live WebView2 instance.
-    pub fn set_theme_all(&self, theme: ThemeMode) {
+    /// Applies the resolved web content color scheme to every currently live WebView2 instance.
+    pub fn set_color_scheme_all(&self, scheme: WebColorScheme) {
         for (&id, engine) in &self.instances {
-            if let Err(err) = engine.set_theme(theme) {
-                warn!(?err, tab = id.raw(), "Failed to update WebView2 tab theme");
+            if let Err(err) = engine.set_color_scheme(scheme) {
+                warn!(?err, tab = id.raw(), "Failed to update WebView2 tab color scheme");
             }
         }
     }

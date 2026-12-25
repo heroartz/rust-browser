@@ -3,15 +3,20 @@
 //! - Right content panel with grouped `10px`-rounded cards, internal `1px` hairlines,
 //!   and native blue pill toggle switches (`toggle_switch`).
 
+use crate::anim::lerp;
 use crate::app::Message;
 use crate::icons::{self, Icon};
+use crate::pages::InternalPageContext;
 use crate::theme::{
     FONT_MONO, FONT_SANS, GeistPalette, RADIUS, RADIUS_LG, box_style, hairline_style, input_style,
     pill_button_style, toggle_switch,
 };
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
-use velo_core::{AppConfig, LayoutMode, SearchEngine, ThemeMode};
+use velo_core::{
+    AppConfig, DetectedBrowserProfile, ImportOptions, ImportReport, ImportedEmail, LayoutMode,
+    SavedAccount, SearchEngine, ThemeMode, WebThemePreference,
+};
 use velo_win_platform::memory::MemorySnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,17 +26,19 @@ pub enum SettingsSection {
     Appearance,
     Tabs,
     Search,
+    Import,
     Shortcuts,
     Memory,
     Privacy,
 }
 
 impl SettingsSection {
-    const GROUP_PRIMARY: [(Self, &'static str, Icon); 6] = [
+    const GROUP_PRIMARY: [(Self, &'static str, Icon); 7] = [
         (Self::General, "General", Icon::Settings),
         (Self::Appearance, "Appearance", Icon::Moon),
         (Self::Tabs, "Tabs", Icon::Tabs),
         (Self::Search, "Search", Icon::Search),
+        (Self::Import, "Import & Accounts", Icon::Upload),
         (Self::Shortcuts, "Shortcuts", Icon::Keyboard),
         (Self::Memory, "Memory & Engine", Icon::Cpu),
     ];
@@ -41,18 +48,16 @@ impl SettingsSection {
     ];
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn view<'a>(
-    palette: GeistPalette,
-    config: &'a AppConfig,
-    active_section: SettingsSection,
-    search_query: &'a str,
-    homepage_draft: &'a str,
-    allowlisted_hosts: &'a [String],
-    blocked_count: u64,
-    db_path_display: &'a str,
-    memory: MemorySnapshot,
-) -> Element<'a, Message> {
+pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
+    let palette = ctx.palette;
+    let config = ctx.config;
+    let active_section = ctx.settings_section;
+    let search_query = ctx.settings_search;
+    let homepage_draft = ctx.homepage_draft;
+    let allowlisted_hosts = ctx.allowlisted_hosts;
+    let blocked_count = ctx.blocked_count;
+    let db_path_display = ctx.db_path_display;
+    let memory = ctx.memory;
     let search_input = text_input("Search", search_query)
         .on_input(Message::SettingsSearchChanged)
         .font(FONT_SANS)
@@ -138,6 +143,18 @@ pub fn view<'a>(
         SettingsSection::Appearance => appearance_panel(palette, config),
         SettingsSection::Tabs => tabs_panel(palette, config),
         SettingsSection::Search => search_panel(palette, config),
+        SettingsSection::Import => import_panel(
+            palette,
+            ctx.detected_profiles,
+            ctx.selected_profile_idx,
+            ctx.import_options,
+            ctx.import_in_progress,
+            ctx.last_import_report,
+            ctx.import_status_banner,
+            ctx.imported_emails,
+            ctx.saved_accounts,
+            ctx.accounts_search,
+        ),
         SettingsSection::Shortcuts => shortcuts_panel(palette),
         SettingsSection::Memory => memory_panel(palette, config, memory),
         SettingsSection::Privacy => {
@@ -145,12 +162,13 @@ pub fn view<'a>(
         }
     };
 
+    let section_top_offset = lerp(7.0, 0.0, ctx.settings_transition_t.clamp(0.0, 1.0));
     let right_pane = container(
         scrollable(
             container(content_panel)
                 .width(Length::Fixed(680.0))
                 .padding(Padding {
-                    top: 28.0,
+                    top: 28.0 + section_top_offset,
                     right: 32.0,
                     bottom: 48.0,
                     left: 32.0,
@@ -200,9 +218,15 @@ fn general_panel<'a>(
             .font(FONT_SANS)
             .color(palette.text_primary),
             Space::new().width(Length::Fill),
+            option_pill(
+                "Import from Chrome",
+                true,
+                Message::SelectSettingsSection(SettingsSection::Import),
+                palette,
+            ),
             option_pill("Trim Memory", false, Message::TrimMemoryNow, palette),
         ]
-        .spacing(12)
+        .spacing(8)
         .align_y(Alignment::Center)
         .into()],
         palette,
@@ -331,7 +355,7 @@ fn appearance_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element
             .align_y(Alignment::Center)
             .into(),
             row![
-                text("Color Theme")
+                text("Browser Chrome Theme")
                     .size(13)
                     .font(FONT_SANS)
                     .color(palette.text_primary),
@@ -350,6 +374,41 @@ fn appearance_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element
                 ),
             ]
             .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            row![
+                column![
+                    text("Website Color Scheme")
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text("Keeps websites in their default light appearance even when Velo is Dark")
+                        .size(11.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                option_pill(
+                    "Default",
+                    config.web_theme == WebThemePreference::Light,
+                    Message::SetWebThemePreference(WebThemePreference::Light),
+                    palette,
+                ),
+                option_pill(
+                    "System",
+                    config.web_theme == WebThemePreference::System,
+                    Message::SetWebThemePreference(WebThemePreference::System),
+                    palette,
+                ),
+                option_pill(
+                    "Match UI",
+                    config.web_theme == WebThemePreference::MatchBrowser,
+                    Message::SetWebThemePreference(WebThemePreference::MatchBrowser),
+                    palette,
+                ),
+            ]
+            .spacing(6)
             .align_y(Alignment::Center)
             .into(),
             toggle_row(
@@ -656,6 +715,446 @@ fn privacy_panel<'a>(
     ]
     .spacing(14)
     .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_panel<'a>(
+    palette: GeistPalette,
+    profiles: &'a [DetectedBrowserProfile],
+    selected_idx: usize,
+    options: ImportOptions,
+    in_progress: bool,
+    report: Option<&'a ImportReport>,
+    status_banner: Option<&'a str>,
+    emails: &'a [ImportedEmail],
+    accounts: &'a [SavedAccount],
+    accounts_search: &'a str,
+) -> Element<'a, Message> {
+    let mut root_col = column![section_title("Import & Accounts", palette)].spacing(14);
+
+    if let Some(banner_msg) = status_banner {
+        let banner = grouped_card(
+            vec![row![
+                icons::view(Icon::Check, 15.0, palette.accent_blue),
+                text(banner_msg)
+                    .size(12.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()],
+            palette,
+        );
+        root_col = root_col.push(banner);
+    }
+
+    if let Some(rep) = report {
+        let mut rep_rows: Vec<Element<'a, Message>> = vec![row![
+            icons::view(Icon::Check, 15.0, palette.accent_blue),
+            column![
+                text(format!("Imported from {}", rep.source_label))
+                    .size(13)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+                text(format!(
+                    "{} history · {} bookmarks · {} emails · {} accounts{}",
+                    rep.history_imported,
+                    rep.bookmarks_imported,
+                    rep.emails_imported,
+                    rep.accounts_imported,
+                    if rep.passwords_imported > 0 {
+                        format!(" · {} DPAPI passwords", rep.passwords_imported)
+                    } else {
+                        String::new()
+                    }
+                ))
+                .size(11.5)
+                .font(FONT_MONO)
+                .color(palette.text_secondary),
+            ]
+            .spacing(2),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()];
+
+        for warning in &rep.warnings {
+            rep_rows.push(
+                text(warning.as_str())
+                    .size(11.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_secondary)
+                    .into(),
+            );
+        }
+        root_col = root_col.push(grouped_card(rep_rows, palette));
+    }
+
+    // 1. Detected Chrome / Edge / Brave Profiles
+    let mut profile_rows: Vec<Element<'a, Message>> = vec![row![
+        column![
+            text("Detected Local Browser Profiles")
+                .size(13)
+                .font(FONT_SANS)
+                .color(palette.text_primary),
+            text("Reads safe temp copies so you can migrate even while Chrome is open")
+                .size(11.5)
+                .font(FONT_SANS)
+                .color(palette.text_secondary),
+        ]
+        .spacing(2),
+        Space::new().width(Length::Fill),
+        option_pill("Rescan", false, Message::RescanBrowserProfiles, palette),
+    ]
+    .align_y(Alignment::Center)
+    .into()];
+
+    if profiles.is_empty() {
+        profile_rows.push(
+            text("No local Chrome, Edge, or Brave profiles found under %LOCALAPPDATA%.")
+                .size(12)
+                .font(FONT_SANS)
+                .color(palette.text_secondary)
+                .into(),
+        );
+    } else {
+        for (idx, prof) in profiles.iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let mut tags = Vec::new();
+            if prof.has_history {
+                tags.push("History");
+            }
+            if prof.has_bookmarks {
+                tags.push("Bookmarks");
+            }
+            if prof.has_logins || prof.has_web_data {
+                tags.push("Emails & Accounts");
+            }
+            let detail = match &prof.google_email {
+                Some(mail) => format!("{mail} · {}", tags.join(", ")),
+                None => format!("{} · {}", prof.profile_dir, tags.join(", ")),
+            };
+
+            profile_rows.push(
+                row![
+                    column![
+                        text(format!(
+                            "{} · {}",
+                            prof.browser.display_name(),
+                            prof.display_name
+                        ))
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                        text(detail)
+                            .size(11.5)
+                            .font(FONT_MONO)
+                            .color(palette.text_secondary),
+                    ]
+                    .spacing(2),
+                    Space::new().width(Length::Fill),
+                    option_pill(
+                        if is_selected { "Selected" } else { "Select" },
+                        is_selected,
+                        Message::SelectBrowserProfile(idx),
+                        palette,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+    }
+
+    root_col = root_col.push(subsection_label("1. Source Profile", palette));
+    root_col = root_col.push(grouped_card(profile_rows, palette));
+
+    // 2. What to import + Run button
+    let can_import = !profiles.is_empty()
+        && !in_progress
+        && (options.history || options.bookmarks || options.emails_and_accounts);
+
+    let import_btn = button(
+        row![
+            icons::view(
+                Icon::Upload,
+                13.5,
+                if can_import {
+                    Color::WHITE
+                } else {
+                    palette.text_secondary
+                }
+            ),
+            text(if in_progress {
+                "Importing from profile..."
+            } else {
+                "Import Selected Data"
+            })
+            .size(12.5)
+            .font(FONT_SANS),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([7, 14])
+    .on_press_maybe(can_import.then_some(Message::RunChromeProfileImport))
+    .style(move |_, status| pill_button_style(palette, can_import, status));
+
+    let options_card = grouped_card(
+        vec![
+            toggle_row(
+                "Browsing History (searchable in Ctrl+K & top sites)",
+                options.history,
+                Message::ToggleImportHistory,
+                palette,
+            ),
+            toggle_row(
+                "Bookmarks (Bookmark Bar, Other & Synced folders)",
+                options.bookmarks,
+                Message::ToggleImportBookmarks,
+                palette,
+            ),
+            toggle_row(
+                "Emails & Saved Site Accounts (Google email, autofill & site logins)",
+                options.emails_and_accounts,
+                Message::ToggleImportEmailsAccounts,
+                palette,
+            ),
+            row![
+                text("Chrome encrypts live session cookies with Windows App-Bound protection. Use your imported emails below to sign in once in Velo.")
+                    .size(11.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_secondary),
+                Space::new().width(Length::Fixed(12.0)),
+                import_btn,
+            ]
+            .align_y(Alignment::Center)
+            .into(),
+        ],
+        palette,
+    );
+
+    root_col = root_col.push(subsection_label("2. Migration Options", palette));
+    root_col = root_col.push(options_card);
+
+    // 3. Official Chrome Passwords CSV import (DPAPI encrypted in Velo)
+    let csv_card = grouped_card(
+        vec![row![
+            icons::view(Icon::Key, 16.0, palette.accent_blue),
+            column![
+                text("Import Passwords from Chrome CSV (Encrypted with Windows DPAPI)")
+                    .size(13)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+                text("In Chrome open chrome://password-manager/settings -> Export passwords, then select the .csv file here.")
+                    .size(11.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_secondary),
+            ]
+            .spacing(2),
+            Space::new().width(Length::Fill),
+            option_pill(
+                "Import CSV...",
+                false,
+                Message::StartChromeCsvImport,
+                palette,
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()],
+        palette,
+    );
+
+    root_col = root_col.push(subsection_label("3. Passwords CSV (Optional)", palette));
+    root_col = root_col.push(csv_card);
+
+    // 4. Imported Email Addresses + Quick Webmail Launch
+    let mut email_rows: Vec<Element<'a, Message>> = Vec::new();
+    if emails.is_empty() {
+        email_rows.push(
+            text("No emails imported yet. Run a Chrome import above to gather your Google, autofill, and login email addresses.")
+                .size(12)
+                .font(FONT_SANS)
+                .color(palette.text_secondary)
+                .into(),
+        );
+    } else {
+        for item in emails.iter().take(20) {
+            let email_for_copy = item.email.clone();
+            let gmail_url = format!(
+                "https://accounts.google.com/AccountChooser?Email={}&continue=https://mail.google.com/mail/",
+                item.email
+            );
+            let is_outlook = item.email.ends_with("@outlook.com")
+                || item.email.ends_with("@hotmail.com")
+                || item.email.ends_with("@live.com");
+            let mail_url = if is_outlook {
+                String::from("https://outlook.live.com/mail/")
+            } else {
+                gmail_url
+            };
+            let mail_btn_label = if is_outlook { "Outlook" } else { "Gmail" };
+
+            email_rows.push(
+                row![
+                    icons::view(Icon::Mail, 14.0, palette.text_secondary),
+                    column![
+                        text(&item.email)
+                            .size(12.5)
+                            .font(FONT_MONO)
+                            .color(palette.text_primary),
+                        text(format!("{} · {}", item.source, item.label))
+                            .size(11)
+                            .font(FONT_SANS)
+                            .color(palette.text_secondary),
+                    ]
+                    .spacing(1),
+                    Space::new().width(Length::Fill),
+                    button(
+                        row![
+                            icons::view(Icon::Copy, 11.5, palette.text_secondary),
+                            text("Copy").size(12).font(FONT_SANS),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 11])
+                    .on_press(Message::CopyToClipboard {
+                        label: format!("email {}", item.email),
+                        text: email_for_copy,
+                    })
+                    .style(move |_, status| pill_button_style(palette, false, status)),
+                    option_pill(
+                        mail_btn_label,
+                        true,
+                        Message::OpenUrlInNewTab(mail_url),
+                        palette,
+                    ),
+                    button(icons::view(Icon::Close, 11.0, palette.text_secondary))
+                        .padding([5, 6])
+                        .on_press(Message::DeleteImportedEmail(item.id))
+                        .style(move |_, status| pill_button_style(palette, false, status)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+    }
+
+    root_col = root_col.push(subsection_label("Imported Emails & Quick Mail Sign-In", palette));
+    root_col = root_col.push(grouped_card(email_rows, palette));
+
+    // 5. Saved Accounts Directory
+    let mut account_rows: Vec<Element<'a, Message>> = vec![row![
+        icons::view(Icon::Search, 13.5, palette.text_secondary),
+        text_input("Filter saved accounts by site or email...", accounts_search)
+            .on_input(Message::AccountsSearchChanged)
+            .font(FONT_SANS)
+            .size(12.5)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(move |_, status| input_style(palette, true, status)),
+        option_pill(
+            "Clear All",
+            false,
+            Message::ClearImportedAccounts,
+            palette,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()];
+
+    if accounts.is_empty() {
+        account_rows.push(
+            text("No saved accounts match this filter yet.")
+                .size(12)
+                .font(FONT_SANS)
+                .color(palette.text_secondary)
+                .into(),
+        );
+    } else {
+        for acc in accounts.iter().take(40) {
+            let host = short_host(&acc.origin_url);
+            let open_url = acc.origin_url.clone();
+            let user_copy = acc.username.clone();
+            let user_label = format!("username {}", acc.username);
+
+            let mut acc_row = row![
+                column![
+                    text(host)
+                        .size(12.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text(&acc.username)
+                        .size(11.5)
+                        .font(FONT_MONO)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(1),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        icons::view(Icon::Copy, 11.5, palette.text_secondary),
+                        text("Copy User").size(12).font(FONT_SANS),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 11])
+                .on_press(Message::CopyToClipboard {
+                    label: user_label,
+                    text: user_copy,
+                })
+                .style(move |_, status| pill_button_style(palette, false, status)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if acc.has_password {
+                acc_row = acc_row.push(option_pill(
+                    "Copy Pass",
+                    true,
+                    Message::CopyAccountPassword(acc.id),
+                    palette,
+                ));
+            }
+
+            acc_row = acc_row
+                .push(option_pill(
+                    "Open",
+                    false,
+                    Message::OpenUrlInNewTab(open_url),
+                    palette,
+                ))
+                .push(
+                    button(icons::view(Icon::Close, 11.0, palette.text_secondary))
+                        .padding([5, 6])
+                        .on_press(Message::DeleteSavedAccount(acc.id))
+                        .style(move |_, status| pill_button_style(palette, false, status)),
+                );
+
+            account_rows.push(acc_row.into());
+        }
+    }
+
+    root_col = root_col.push(subsection_label("Saved Site Accounts", palette));
+    root_col = root_col.push(grouped_card(account_rows, palette));
+
+    root_col.into()
+}
+
+fn short_host(url: &str) -> String {
+    let stripped = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = stripped.split('/').next().unwrap_or(stripped);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
 }
 
 fn section_title(label: &'static str, palette: GeistPalette) -> Element<'static, Message> {

@@ -1,58 +1,82 @@
 //! Chrome-style 2-row classic top bar (`LayoutMode::ClassicTop`):
-//! - Row 1 (`38px`): Rounded-top tabs + thin dividers + `+` + `HTCAPTION` drag gap + `[— □ ×]`
-//! - Row 2 (`42px`): `[← → ↻]` + full pill-shaped Omnibox (blue focus ring) + `[↓]` + `[RAM]` + `[•••]`
+//! - Row 1 (`42px`): Spacious Chrome-proportioned rounded-top tabs (bounded with smooth
+//!   horizontal scroll when many tabs are open), sibling `×` close buttons + middle-click
+//!   close, `+` new tab button, guaranteed `HTCAPTION` drag gap, and `[— □ ×]` controls.
+//! - Row 2 (`46px`): `[← → ↻]` + full pill-shaped Omnibox (blue focus ring) + `[↓]` + `[RAM]` + `[•••]`
 
-use crate::anim::{UiAnimations, lerp_color};
+use crate::anim::{UiAnimations, lerp, lerp_color, with_alpha};
 use crate::app::Message;
 use crate::icons::{self, Icon};
 use crate::theme::{
-    FONT_MONO, FONT_SANS, GeistPalette, box_style, hairline_style, icon_button_style, input_style,
+    FONT_MONO, FONT_SANS, GeistPalette, box_style, icon_button_style, input_style,
     tab_close_button_style, window_control_style,
 };
 use crate::topbar::{ADDRESS_BAR_ID, CONTROL_BTN_WIDTH};
 use iced::border::Radius;
-use iced::widget::{Id, Space, button, column, container, mouse_area, row, text, text_input};
+use iced::widget::{
+    Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use velo_core::{PageTarget, TabId, TabMemoryState, TabMeta};
 use velo_win_platform::frameless::TitlebarMetrics;
 
-pub const CLASSIC_TAB_ROW_HEIGHT: i32 = 38;
-pub const CLASSIC_NAV_ROW_HEIGHT: i32 = 42;
-pub const CLASSIC_TOTAL_HEIGHT: i32 = CLASSIC_TAB_ROW_HEIGHT + CLASSIC_NAV_ROW_HEIGHT; // 80px
+pub const CLASSIC_TAB_ROW_HEIGHT: i32 = 42;
+pub const CLASSIC_NAV_ROW_HEIGHT: i32 = 46;
+pub const CLASSIC_TOTAL_HEIGHT: i32 = CLASSIC_TAB_ROW_HEIGHT + CLASSIC_NAV_ROW_HEIGHT; // 88px
 
-const PINNED_TAB_W: i32 = 42;
-const NEW_TAB_BTN_W: i32 = 30;
-const MIN_DRAG_GAP: i32 = 64;
+const TAB_PILL_HEIGHT: f32 = 36.0;
+const PINNED_TAB_W: i32 = 44;
+const MIN_TAB_W: i32 = 116;
+const MAX_TAB_W: i32 = 224;
+const NEW_TAB_BTN_W: i32 = 34;
+const LEFT_EDGE_PAD: i32 = 8;
+const MIN_DRAG_GAP: i32 = 56;
 
-/// Computes responsive logical tab width for Chrome-style top tabs so tabs never collide with `[— □ ×]`.
-#[must_use]
-pub fn classic_tab_width_logical(window_width_logical: f32, tabs: &[TabMeta]) -> i32 {
-    let win_w = (window_width_logical.round() as i32).max(720);
-    let controls_w = (CONTROL_BTN_WIDTH as i32) * 3; // 132px
+struct TabStripLayout {
+    normal_w: i32,
+    available_tabs_w: i32,
+    needed_tabs_w: i32,
+    is_overflowing: bool,
+}
+
+fn compute_tab_strip_layout(window_width_logical: f32, tabs: &[TabMeta]) -> TabStripLayout {
+    let win_w = (window_width_logical.round() as i32).max(640);
+    let controls_w = (CONTROL_BTN_WIDTH as i32) * 3; // 138px
+    let available_tabs_w =
+        (win_w - LEFT_EDGE_PAD - NEW_TAB_BTN_W - 8 - MIN_DRAG_GAP - controls_w).max(MIN_TAB_W);
+
     let pinned_count = tabs.iter().filter(|t| t.pinned).count() as i32;
     let normal_count = (tabs.len() as i32 - pinned_count).max(0);
-    let available =
-        win_w - 16 - (pinned_count * (PINNED_TAB_W + 2)) - NEW_TAB_BTN_W - MIN_DRAG_GAP - controls_w;
+    let pinned_w = pinned_count * (PINNED_TAB_W + 3);
+    let remaining_for_normal = (available_tabs_w - pinned_w).max(0);
 
-    if normal_count == 0 {
-        200
+    let normal_w = if normal_count == 0 {
+        MAX_TAB_W
     } else {
-        (available / normal_count).clamp(78, 210)
+        // Reserve 3px per tab for spacing + optional 1px Chrome divider
+        ((remaining_for_normal / normal_count) - 3).clamp(MIN_TAB_W, MAX_TAB_W)
+    };
+
+    let needed_tabs_w = pinned_w + normal_count * (normal_w + 3);
+    let is_overflowing = needed_tabs_w > available_tabs_w;
+
+    TabStripLayout {
+        normal_w,
+        available_tabs_w,
+        needed_tabs_w,
+        is_overflowing,
     }
 }
 
 /// Computes `TitlebarMetrics` for `LayoutMode::ClassicTop`:
-/// - `titlebar_height_logical = 38` (Row 1 only -> Row 2 is ALWAYS `HTCLIENT`!)
-/// - `viewport_top_logical = 82` (`38 + 42 + 2px` progress bar)
-/// - `sidebar_width_logical = 0`, `frame_padding_logical = 0` (full edge-to-edge web viewport!)
+/// - `titlebar_height_logical = 42` (Row 1 only -> Row 2 is ALWAYS `HTCLIENT`!)
+/// - `viewport_top_logical = 90` (`42 + 46 + 2px` progress bar)
+/// - `interactive_left_width_logical` is strictly bounded so `[+]` and `[— □ ×]` never clip.
 #[must_use]
 pub fn classic_titlebar_metrics(window_width_logical: f32, tabs: &[TabMeta]) -> TitlebarMetrics {
-    let normal_w = classic_tab_width_logical(window_width_logical, tabs);
-    let tabs_w: i32 = tabs
-        .iter()
-        .map(|t| if t.pinned { PINNED_TAB_W + 2 } else { normal_w + 2 })
-        .sum();
-    let left_interactive = 14 + tabs_w + NEW_TAB_BTN_W + 10;
+    let layout = compute_tab_strip_layout(window_width_logical, tabs);
+    let tabs_area_w = layout.needed_tabs_w.min(layout.available_tabs_w);
+    let left_interactive = LEFT_EDGE_PAD + tabs_area_w + NEW_TAB_BTN_W + 8;
 
     TitlebarMetrics {
         titlebar_height_logical: CLASSIC_TAB_ROW_HEIGHT,
@@ -91,50 +115,140 @@ pub struct ClassicBarProps<'a> {
 
 pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
     let palette = props.palette;
-    let normal_w = classic_tab_width_logical(props.window_width_logical, props.tabs) as f32;
+    let layout = compute_tab_strip_layout(props.window_width_logical, props.tabs);
+    let normal_w = layout.normal_w as f32;
 
     // -------------------------------------------------------------------------
-    // Row 1 (38px): Chrome-style rounded-top tab strip + [— □ ×]
+    // Row 1 (42px): Chrome-proportioned rounded-top tab strip + [+] + [— □ ×]
     // -------------------------------------------------------------------------
     let mut tab_strip = row![].spacing(2).align_y(Alignment::End);
     let tab_count = props.tabs.len();
 
     for (idx, tab) in props.tabs.iter().enumerate() {
+        // Render any collapsing closing tabs that lived at this slot.
+        for ghost in &props.anim.closing_tabs {
+            if ghost.index == idx {
+                let base_w = if ghost.tab.pinned {
+                    PINNED_TAB_W as f32
+                } else {
+                    normal_w
+                };
+                tab_strip = tab_strip.push(closing_tab_ghost(
+                    &ghost.tab,
+                    base_w,
+                    ghost.tween.value(),
+                    palette,
+                ));
+            }
+        }
+
         let is_active = Some(tab.id) == props.active_tab_id;
-        let is_hovered = Some(tab.id) == props.hovered_tab_id;
+        let hover_t = props.anim.tab_hover_factor(tab.id).max(if Some(tab.id) == props.hovered_tab_id {
+            0.05
+        } else {
+            0.0
+        });
+        let enter_t = props.anim.tab_enter_factor(tab.id);
+        let activate_t = if is_active {
+            props.anim.tab_activate_factor(tab.id)
+        } else {
+            0.0
+        };
         let next_is_active = idx + 1 < tab_count
             && Some(props.tabs[idx + 1].id) == props.active_tab_id;
 
-        let width = if tab.pinned {
+        let target_w = if tab.pinned {
             PINNED_TAB_W as f32
         } else {
             normal_w
         };
-        tab_strip = tab_strip.push(classic_tab_pill(tab, is_active, is_hovered, width, palette));
+        let animated_w = lerp(target_w * 0.58, target_w, enter_t);
 
-        // Subtle vertical divider between adjacent inactive tabs (just like Chrome)
+        tab_strip = tab_strip.push(classic_tab_pill(
+            tab,
+            is_active,
+            hover_t,
+            enter_t,
+            activate_t,
+            animated_w,
+            palette,
+        ));
+
+        // Subtle vertical divider between adjacent inactive tabs (fades gently on hover)
         if !is_active && !next_is_active && idx + 1 < tab_count {
+            let next_hover = props.anim.tab_hover_factor(props.tabs[idx + 1].id);
+            let div_alpha = (1.0 - hover_t.max(next_hover)).clamp(0.0, 1.0);
+            let div_col = with_alpha(palette.border, div_alpha);
             tab_strip = tab_strip.push(
                 container(
-                    container(Space::new().width(Length::Fixed(1.0)).height(Length::Fixed(16.0)))
-                        .style(move |_| hairline_style(palette)),
+                    container(Space::new().width(Length::Fixed(1.0)).height(Length::Fixed(18.0)))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(div_col)),
+                            ..container::Style::default()
+                        }),
                 )
-                .height(Length::Fixed(32.0))
+                .height(Length::Fixed(TAB_PILL_HEIGHT))
                 .align_y(Alignment::Center),
             );
         }
     }
 
+    // Trailing collapsing closing tabs (e.g. closing the rightmost tab).
+    for ghost in &props.anim.closing_tabs {
+        if ghost.index >= tab_count {
+            let base_w = if ghost.tab.pinned {
+                PINNED_TAB_W as f32
+            } else {
+                normal_w
+            };
+            tab_strip = tab_strip.push(closing_tab_ghost(
+                &ghost.tab,
+                base_w,
+                ghost.tween.value(),
+                palette,
+            ));
+        }
+    }
+
+    // When tabs exceed the available width, keep them inside a bounded horizontal
+    // scrollable so `+` and `[— □ ×]` are NEVER pushed off-screen!
+    let tabs_region: Element<'a, Message> = if layout.is_overflowing {
+        container(
+            scrollable(
+                container(tab_strip)
+                    .height(Length::Fixed(CLASSIC_TAB_ROW_HEIGHT as f32))
+                    .align_y(Alignment::End),
+            )
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+                    .width(2)
+                    .margin(0)
+                    .scroller_width(2),
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(layout.available_tabs_w as f32))
+        .height(Length::Fill)
+        .clip(true)
+        .into()
+    } else {
+        container(tab_strip)
+            .height(Length::Fill)
+            .align_y(Alignment::End)
+            .into()
+    };
+
     let new_tab_btn = container(
         button(
-            container(icons::view(Icon::Plus, 13.5, palette.text_secondary))
+            container(icons::view(Icon::Plus, 15.0, palette.text_secondary))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(28.0))
-        .height(Length::Fixed(28.0))
+        .width(Length::Fixed(30.0))
+        .height(Length::Fixed(30.0))
         .padding(0)
         .on_press(Message::NewTab)
         .style(move |_, status| icon_button_style(palette, status)),
@@ -153,12 +267,13 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         window_control_btn(Icon::Maximize, Message::ToggleMaximize, false, palette),
         window_control_btn(Icon::Close, Message::Close, true, palette),
     ]
+    .height(Length::Fill)
     .align_y(Alignment::Center);
 
     let tab_row = container(
         row![
-            Space::new().width(Length::Fixed(8.0)),
-            tab_strip,
+            Space::new().width(Length::Fixed(LEFT_EDGE_PAD as f32)),
+            tabs_region,
             new_tab_btn,
             Space::new().width(Length::Fill),
             window_controls,
@@ -171,7 +286,7 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
     .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0));
 
     // -------------------------------------------------------------------------
-    // Row 2 (42px): [← → ↻] + Full Pill Omnibox + [↓] + [App RAM MB] + [•••]
+    // Row 2 (46px): [← → ↻] + Full Pill Omnibox + [↓] + [App RAM MB] + [•••]
     // -------------------------------------------------------------------------
     let nav_cluster = row![
         toolbar_icon_btn(Icon::ArrowLeft, Message::GoBack, palette, props.can_navigate_web, false),
@@ -184,7 +299,7 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         ),
         toolbar_icon_btn(Icon::Refresh, Message::Reload, palette, props.can_navigate_web, false),
     ]
-    .spacing(2)
+    .spacing(3)
     .align_y(Alignment::Center);
 
     let active_target = props
@@ -211,28 +326,28 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         palette.text_secondary
     };
     let dl_btn = button(
-        container(icons::view(Icon::Download, 13.5, dl_color))
+        container(icons::view(Icon::Download, 15.0, dl_color))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
-    .width(Length::Fixed(28.0))
-    .height(Length::Fixed(28.0))
+    .width(Length::Fixed(32.0))
+    .height(Length::Fixed(32.0))
     .padding(0)
     .on_press(Message::ToggleDownloadsPopover)
     .style(move |_, status| icon_button_style(palette, status));
 
-    let mut right_actions = row![dl_btn].spacing(4).align_y(Alignment::Center);
+    let mut right_actions = row![dl_btn].spacing(5).align_y(Alignment::Center);
 
     if props.show_ram_badge {
         let ram_pill = button(
             text(format!("{} MB", props.app_ram_mb))
-                .size(11)
+                .size(11.5)
                 .font(FONT_MONO)
                 .color(palette.text_secondary),
         )
-        .padding([4, 8])
+        .padding([5, 9])
         .on_press(Message::NavigateCurrent(String::from("velo://about")))
         .style(move |_, status| icon_button_style(palette, status));
         right_actions = right_actions.push(ram_pill);
@@ -269,7 +384,9 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
 fn classic_tab_pill<'a>(
     tab: &'a TabMeta,
     is_active: bool,
-    is_hovered: bool,
+    hover_t: f32,
+    enter_t: f32,
+    activate_t: f32,
     width: f32,
     palette: GeistPalette,
 ) -> Element<'a, Message> {
@@ -281,17 +398,18 @@ fn classic_tab_pill<'a>(
             TabMemoryState::SoftSleep | TabMemoryState::Discarded
         );
 
-    let title_color = if is_active {
-        palette.text_primary
-    } else if is_sleeping {
-        Color {
-            a: 0.56,
-            ..palette.text_secondary
-        }
-    } else if is_hovered {
-        palette.text_primary
+    let rest_title = if is_sleeping {
+        with_alpha(palette.text_secondary, 0.58)
     } else {
         palette.text_secondary
+    };
+    let title_color = if is_active {
+        with_alpha(
+            lerp_color(palette.text_secondary, palette.text_primary, activate_t.max(0.45)),
+            enter_t,
+        )
+    } else {
+        with_alpha(lerp_color(rest_title, palette.text_primary, hover_t), enter_t)
     };
 
     let ic = if tab.pinned {
@@ -302,95 +420,181 @@ fn classic_tab_pill<'a>(
         Icon::Globe
     };
 
-    let max_chars = if width < 105.0 {
-        7
-    } else if width < 150.0 {
-        13
+    let icon_color = if tab.pinned && is_active {
+        with_alpha(palette.accent_blue, enter_t)
     } else {
-        20
+        title_color
     };
 
-    let mut content = row![icons::view(
-        ic,
-        13.0,
-        if tab.pinned && is_active {
-            palette.accent_blue
-        } else {
-            title_color
-        },
-    )]
-    .spacing(7)
-    .align_y(Alignment::Center);
+    // Sibling SelectTab button + CloseTab button inside the rounded tab container:
+    // - Never nests a `button` inside another `button` (fixes click stealing!)
+    // - Single-line clipped title can NEVER wrap onto 2 lines or push `×` out of bounds!
+    let mut select_row = row![icons::view(ic, 14.5, icon_color)]
+        .spacing(8)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
 
     if !tab.pinned {
-        content = content.push(
-            text(truncate_ellipsis(&tab.title, max_chars))
-                .size(12)
+        let title_label = container(
+            text(&tab.title)
+                .size(12.5)
                 .font(FONT_SANS)
-                .color(title_color),
-        );
-        content = content.push(Space::new().width(Length::Fill));
+                .color(title_color)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .clip(true);
+        select_row = select_row.push(title_label);
+    }
 
-        if is_active || is_hovered {
-            let close_btn = button(
-                container(icons::view(Icon::Close, 10.0, palette.text_secondary))
+    let select_btn = button(select_row)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: if tab.pinned { 0.0 } else { 4.0 },
+            bottom: 0.0,
+            left: if tab.pinned { 14.0 } else { 11.0 },
+        })
+        .on_press(Message::SelectTab(tab_id))
+        .style(|_, _| button::Style {
+            background: None,
+            ..button::Style::default()
+        });
+
+    let mut inner = row![select_btn]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
+
+    if !tab.pinned {
+        let close_alpha = if is_active {
+            lerp(0.65, 0.95, hover_t)
+        } else {
+            lerp(0.38, 0.95, hover_t)
+        };
+        let close_tint = with_alpha(
+            lerp_color(palette.text_secondary, palette.text_primary, hover_t),
+            close_alpha * enter_t,
+        );
+        let close_btn = container(
+            button(
+                container(icons::view(Icon::Close, 11.0, close_tint))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(18.0))
-            .height(Length::Fixed(18.0))
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
             .padding(0)
             .on_press(Message::CloseTab(tab_id))
-            .style(move |_, status| tab_close_button_style(palette, status));
-            content = content.push(close_btn);
-        }
-    }
-
-    let padded = content
-        .height(Length::Fill)
+            .style(move |_, status| tab_close_button_style(palette, status)),
+        )
         .padding(Padding {
             top: 0.0,
-            right: if tab.pinned { 0.0 } else { 6.0 },
+            right: 6.0,
             bottom: 0.0,
-            left: if tab.pinned { 12.0 } else { 10.0 },
-        });
+            left: 0.0,
+        })
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
 
-    let pill = button(padded)
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(32.0))
-        .padding(0)
-        .on_press(Message::SelectTab(tab_id))
-        .style(move |_, status| {
-            let bg = if is_active {
-                palette.bg_surface
-            } else if matches!(status, button::Status::Hovered) {
-                palette.bg_hover
-            } else {
-                Color::TRANSPARENT
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: title_color,
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: Radius {
-                        top_left: 8.0,
-                        top_right: 8.0,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
+        inner = inner.push(close_btn);
+    }
+
+    let bg = if is_active {
+        with_alpha(
+            lerp_color(palette.bg_hover, palette.bg_surface, activate_t.max(0.35)),
+            enter_t,
+        )
+    } else {
+        lerp_color(Color::TRANSPARENT, palette.bg_hover, hover_t * enter_t)
+    };
+
+    let border_col = if is_active {
+        with_alpha(palette.border_strong, activate_t * enter_t * 0.55)
+    } else {
+        with_alpha(palette.border, hover_t * enter_t * 0.4)
+    };
+
+    let pill = container(inner)
+        .width(Length::Fixed(width.max(4.0)))
+        .height(Length::Fixed(TAB_PILL_HEIGHT))
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_col,
+                width: if is_active || hover_t > 0.06 { 1.0 } else { 0.0 },
+                radius: Radius {
+                    top_left: 10.0,
+                    top_right: 10.0,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
                 },
-                ..button::Style::default()
-            }
+            },
+            ..container::Style::default()
         });
 
     mouse_area(pill)
         .on_enter(Message::TabHovered(Some(tab_id)))
         .on_exit(Message::TabHovered(None))
+        .on_middle_press(Message::CloseTab(tab_id))
         .into()
+}
+
+/// Smoothly collapsing ghost tab rendered for `135ms` right after a tab is closed.
+fn closing_tab_ghost<'a>(
+    tab: &'a TabMeta,
+    base_width: f32,
+    t: f32,
+    palette: GeistPalette,
+) -> Element<'a, Message> {
+    let w = (base_width * t).max(1.0);
+    let fg = with_alpha(palette.text_secondary, t * 0.8);
+    let bg = with_alpha(palette.bg_hover, t * 0.85);
+
+    container(
+        row![
+            icons::view(Icon::Globe, 14.0, fg),
+            container(
+                text(&tab.title)
+                    .size(12.5)
+                    .font(FONT_SANS)
+                    .color(fg)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .clip(true),
+        ]
+        .spacing(8)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .padding([0, 10]),
+    )
+    .width(Length::Fixed(w))
+    .height(Length::Fixed(TAB_PILL_HEIGHT))
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius {
+                top_left: 10.0,
+                top_right: 10.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+        },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,7 +629,7 @@ fn classic_pill_omnibox<'a>(
         };
         let inner: Element<'a, Message> = if adblock_active_here && blocked_count > 0 {
             text(compact_count(blocked_count))
-                .size(10)
+                .size(10.5)
                 .font(FONT_MONO)
                 .color(fg)
                 .into()
@@ -436,13 +640,13 @@ fn classic_pill_omnibox<'a>(
                 } else {
                     Icon::ShieldOff
                 },
-                12.5,
+                14.0,
                 fg,
             )
         };
         button(
             container(inner)
-                .padding([2, 6])
+                .padding([3, 7])
                 .style(move |_| box_style(badge_bg, Color::TRANSPARENT, 0.0, 999.0)),
         )
         .padding(1)
@@ -462,8 +666,8 @@ fn classic_pill_omnibox<'a>(
         } else {
             palette.text_secondary
         };
-        let b = button(icons::view(ic, 12.5, col))
-            .padding([3, 6])
+        let b = button(icons::view(ic, 14.0, col))
+            .padding([4, 6])
             .style(move |_, status| icon_button_style(palette, status));
         if can_navigate_web {
             b.on_press(Message::ToggleBookmarkActive).into()
@@ -478,9 +682,9 @@ fn classic_pill_omnibox<'a>(
             .on_input(Message::AddressChanged)
             .on_submit(Message::AddressSubmitted)
             .font(FONT_MONO)
-            .size(13)
+            .size(13.5)
             .width(Length::Fill)
-            .padding([5, 6])
+            .padding([6, 6])
             .style(move |_, status| {
                 let mut st = input_style(palette, false, status);
                 st.background = Background::Color(palette.bg_base);
@@ -496,14 +700,16 @@ fn classic_pill_omnibox<'a>(
         };
         button(
             container(
-                text(truncate_ellipsis(label, 72))
-                    .size(12.5)
+                text(label)
+                    .size(13)
                     .font(FONT_MONO)
-                    .color(palette.text_primary),
+                    .color(palette.text_primary)
+                    .wrapping(text::Wrapping::None),
             )
             .width(Length::Fill)
             .height(Length::Fill)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .clip(true),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -518,23 +724,23 @@ fn classic_pill_omnibox<'a>(
 
     container(
         row![
-            icons::view(Icon::Search, 13.0, palette.text_secondary),
+            icons::view(Icon::Search, 14.5, palette.text_secondary),
             middle,
             shield_badge,
             star_btn,
         ]
-        .spacing(6)
+        .spacing(7)
         .height(Length::Fill)
         .align_y(Alignment::Center)
         .padding(Padding {
             top: 0.0,
             right: 8.0,
             bottom: 0.0,
-            left: 12.0,
+            left: 13.0,
         }),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(32.0))
+    .height(Length::Fixed(34.0))
     .style(move |_| box_style(palette.bg_base, border_col, border_w, 999.0))
     .into()
 }
@@ -554,14 +760,14 @@ fn toolbar_icon_btn(
         palette.text_secondary
     };
     let btn = button(
-        container(icons::view(icon, 14.0, tint))
+        container(icons::view(icon, 15.5, tint))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
-    .width(Length::Fixed(28.0))
-    .height(Length::Fixed(28.0))
+    .width(Length::Fixed(32.0))
+    .height(Length::Fixed(32.0))
     .padding(0)
     .style(move |_, status| icon_button_style(palette, status));
 
@@ -579,7 +785,7 @@ fn window_control_btn(
     palette: GeistPalette,
 ) -> Element<'static, Message> {
     button(
-        container(icons::view(icon, 11.0, palette.text_secondary))
+        container(icons::view(icon, 12.0, palette.text_secondary))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
@@ -598,15 +804,5 @@ fn compact_count(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1000.0)
     } else {
         n.to_string()
-    }
-}
-
-fn truncate_ellipsis(input: &str, max_chars: usize) -> String {
-    let mut chars = input.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{collected}...")
-    } else {
-        collected
     }
 }

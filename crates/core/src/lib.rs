@@ -6,7 +6,13 @@ pub mod page;
 pub mod session;
 pub mod tab;
 
-pub use config::{AppConfig, LayoutMode, SearchEngine, SuspensionPolicy, ThemeMode};
+pub use config::{
+    AppConfig, LayoutMode, SearchEngine, SuspensionPolicy, ThemeMode, WebColorScheme,
+    WebThemePreference,
+};
 pub use page::{InternalPage, PageTarget, resolve_input};
-pub use session::{Bookmark, HistoryEntry, SessionSnapshot};
+pub use session::{
+    Bookmark, BrowserSourceKind, DetectedBrowserProfile, HistoryEntry, ImportOptions, ImportReport,
+    ImportedEmail, SavedAccount, SessionSnapshot,
+};
 pub use tab::{SuspensionAction, TabId, TabLifecycle, TabMemoryState, TabMeta, evaluate_suspension};
