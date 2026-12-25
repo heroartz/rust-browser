@@ -1,30 +1,48 @@
-//! Vercel / Geist Design System tokens, typography, and flat 1px-bordered `iced` styles.
+//! Zen Browser-inspired calm charcoal & soft-light design tokens, rounded 8px/10px
+//! surfaces, pill toggle switches, and flat `iced` widget styles.
 
-use iced::widget::{button, container, text_input};
-use iced::{Background, Border, Color, Font, Shadow, Theme};
+use crate::app::Message;
+use iced::widget::{Space, button, container, row, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Theme};
 use velo_core::ThemeMode;
 
-/// Consistent Vercel/Geist corner radius across interactive controls and modals.
-pub const RADIUS: f32 = 6.0;
+/// Consistent Zen corner radius for sidebar pills, inputs, and buttons.
+pub const RADIUS: f32 = 8.0;
 
-/// Primary UI font (`Segoe UI Variable` on Windows 11, crisp sans-serif fallback).
+/// Larger corner radius for Zen grouped cards, menus, and modals.
+pub const RADIUS_LG: f32 = 10.0;
+
+/// Primary UI font (`Segoe UI Variable` on Windows 11).
 pub const FONT_SANS: Font = Font::with_name("Segoe UI Variable");
 
-/// Monospace font for URL bar, keycaps, RAM metrics, and command hints (`Cascadia Mono`).
+/// Monospace font for URLs, keycaps, RAM telemetry, and shortcuts (`Cascadia Mono`).
 pub const FONT_MONO: Font = Font::with_name("Cascadia Mono");
 
-/// High-contrast monochrome Geist color palette.
+/// Zen-inspired soft charcoal / light color palette.
 #[derive(Debug, Clone, Copy)]
 pub struct GeistPalette {
+    /// Outer window frame & sidebar shell backdrop (`#1C1C1C` dark / `#F2F2F2` light).
     pub bg_base: Color,
+    /// Card & secondary content surface (`#242424` dark / `#FFFFFF` light).
     pub bg_surface: Color,
+    /// Active tab pill, omnibox, and hovered row surface (`#303030` dark / `#E8E8E8` light).
     pub bg_elevated: Color,
+    /// Subtle hover background (`#292929` dark / `#EBEBEB` light).
+    pub bg_hover: Color,
+    /// Subtle divider & card hairline (`#2E2E2E` dark / `#E0E0E0` light).
     pub border: Color,
+    /// Highlighted border for active tab / focused card (`#3E3E3E` dark / `#CCCCCC` light).
     pub border_strong: Color,
+    /// Crisp focus ring border (`#4A9EFF` / `#0A84FF`).
     pub border_focus: Color,
+    /// Primary readable foreground (`#ECECEC` dark / `#181818` light).
     pub text_primary: Color,
+    /// Secondary muted foreground (`#9A9A9A` dark / `#666666` light).
     pub text_secondary: Color,
+    /// Zen toggle-switch & focus accent blue (`#0A84FF`).
     pub accent_blue: Color,
+    /// Compact adblock badge red-amber pill (`#D94343`).
+    pub badge_red: Color,
     pub danger_hover: Color,
     pub danger_text: Color,
     pub selection_bg: Color,
@@ -35,36 +53,40 @@ const fn hex(r: u8, g: u8, b: u8) -> Color {
 }
 
 impl GeistPalette {
-    /// Geist Dark Mode (Default): `#000000` / `#0A0A0A` / `#111111` / `#222222`.
+    /// Zen Charcoal Dark Mode (matching Zen Browser screenshots).
     pub const DARK: Self = Self {
-        bg_base: hex(0x00, 0x00, 0x00),
-        bg_surface: hex(0x0A, 0x0A, 0x0A),
-        bg_elevated: hex(0x11, 0x11, 0x11),
-        border: hex(0x22, 0x22, 0x22),
-        border_strong: hex(0x33, 0x33, 0x33),
-        border_focus: hex(0xED, 0xED, 0xED),
+        bg_base: hex(0x1C, 0x1C, 0x1C),
+        bg_surface: hex(0x24, 0x24, 0x24),
+        bg_elevated: hex(0x32, 0x32, 0x32),
+        bg_hover: hex(0x2A, 0x2A, 0x2A),
+        border: hex(0x2E, 0x2E, 0x2E),
+        border_strong: hex(0x42, 0x42, 0x42),
+        border_focus: hex(0x4D, 0x9F, 0xFF),
         text_primary: hex(0xED, 0xED, 0xED),
-        text_secondary: hex(0x88, 0x88, 0x88),
-        accent_blue: hex(0x00, 0x70, 0xF3),
+        text_secondary: hex(0x96, 0x96, 0x96),
+        accent_blue: hex(0x0A, 0x84, 0xFF),
+        badge_red: hex(0xC9, 0x3B, 0x3B),
         danger_hover: hex(0xC4, 0x2B, 0x2B),
         danger_text: hex(0xFF, 0xFF, 0xFF),
-        selection_bg: Color::from_rgba(0.0, 0.439, 0.953, 0.35),
+        selection_bg: Color::from_rgba(0.039, 0.518, 1.0, 0.34),
     };
 
-    /// Geist Light Mode: `#FFFFFF` / `#FAFAFA` / `#F4F4F4` / `#EAEAEA`.
+    /// Zen Soft Light Mode.
     pub const LIGHT: Self = Self {
-        bg_base: hex(0xFF, 0xFF, 0xFF),
-        bg_surface: hex(0xFA, 0xFA, 0xFA),
-        bg_elevated: hex(0xF4, 0xF4, 0xF4),
-        border: hex(0xEA, 0xEA, 0xEA),
-        border_strong: hex(0xD4, 0xD4, 0xD4),
-        border_focus: hex(0x17, 0x17, 0x17),
-        text_primary: hex(0x17, 0x17, 0x17),
+        bg_base: hex(0xF2, 0xF2, 0xF2),
+        bg_surface: hex(0xFF, 0xFF, 0xFF),
+        bg_elevated: hex(0xE4, 0xE4, 0xE4),
+        bg_hover: hex(0xEA, 0xEA, 0xEA),
+        border: hex(0xDF, 0xDF, 0xDF),
+        border_strong: hex(0xC8, 0xC8, 0xC8),
+        border_focus: hex(0x0A, 0x84, 0xFF),
+        text_primary: hex(0x18, 0x18, 0x18),
         text_secondary: hex(0x66, 0x66, 0x66),
-        accent_blue: hex(0x00, 0x70, 0xF3),
+        accent_blue: hex(0x0A, 0x84, 0xFF),
+        badge_red: hex(0xD9, 0x38, 0x38),
         danger_hover: hex(0xE0, 0x24, 0x24),
         danger_text: hex(0xFF, 0xFF, 0xFF),
-        selection_bg: Color::from_rgba(0.0, 0.439, 0.953, 0.22),
+        selection_bg: Color::from_rgba(0.039, 0.518, 1.0, 0.22),
     };
 
     #[must_use]
@@ -84,7 +106,7 @@ impl GeistPalette {
     }
 }
 
-/// Flat surface container style (no gradients, crisp optional border).
+/// Flat surface container style with optional 1px hairline border and corner radius.
 #[must_use]
 pub fn box_style(bg: Color, border_color: Color, border_width: f32, radius: f32) -> container::Style {
     container::Style {
@@ -99,7 +121,7 @@ pub fn box_style(bg: Color, border_color: Color, border_width: f32, radius: f32)
     }
 }
 
-/// Minimal hairline divider (`1px`).
+/// Minimal `1px` hairline divider.
 #[must_use]
 pub fn hairline_style(palette: GeistPalette) -> container::Style {
     container::Style {
@@ -108,28 +130,28 @@ pub fn hairline_style(palette: GeistPalette) -> container::Style {
     }
 }
 
-/// Compact topbar icon button (`←`, `→`, `↻`, `+`).
+/// Compact ghost icon button used in the Zen sidebar header & footer.
 #[must_use]
 pub fn icon_button_style(palette: GeistPalette, status: button::Status) -> button::Style {
-    let (bg, fg, border_color) = match status {
-        button::Status::Hovered => (palette.bg_elevated, palette.text_primary, palette.border),
-        button::Status::Pressed => (palette.bg_surface, palette.text_primary, palette.border_focus),
-        button::Status::Disabled => (Color::TRANSPARENT, palette.border, Color::TRANSPARENT),
-        button::Status::Active => (Color::TRANSPARENT, palette.text_secondary, Color::TRANSPARENT),
+    let (bg, fg) = match status {
+        button::Status::Hovered => (palette.bg_hover, palette.text_primary),
+        button::Status::Pressed => (palette.bg_elevated, palette.text_primary),
+        button::Status::Disabled => (Color::TRANSPARENT, palette.border_strong),
+        button::Status::Active => (Color::TRANSPARENT, palette.text_secondary),
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color: fg,
         border: Border {
-            color: border_color,
-            width: if border_color == Color::TRANSPARENT { 0.0 } else { 1.0 },
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: RADIUS.into(),
         },
         ..button::Style::default()
     }
 }
 
-/// Tab pill style (active tab highlighted with `bg_elevated` + `1px` border).
+/// Zen vertical sidebar tab row pill (active = soft elevated grey + subtle border, passive = ghost).
 #[must_use]
 pub fn tab_button_style(
     palette: GeistPalette,
@@ -141,7 +163,7 @@ pub fn tab_button_style(
     } else {
         match status {
             button::Status::Hovered | button::Status::Pressed => {
-                (palette.bg_surface, palette.text_primary, 1.0, palette.border)
+                (palette.bg_hover, palette.text_primary, 0.0, Color::TRANSPARENT)
             }
             _ => (Color::TRANSPARENT, palette.text_secondary, 0.0, Color::TRANSPARENT),
         }
@@ -158,12 +180,12 @@ pub fn tab_button_style(
     }
 }
 
-/// Tiny `×` close button inside a tab.
+/// Tiny `×` close button inside a vertical tab pill.
 #[must_use]
 pub fn tab_close_button_style(palette: GeistPalette, status: button::Status) -> button::Style {
     let (bg, fg) = match status {
         button::Status::Hovered | button::Status::Pressed => {
-            (palette.border, palette.text_primary)
+            (palette.border_strong, palette.text_primary)
         }
         _ => (Color::TRANSPARENT, palette.text_secondary),
     };
@@ -173,7 +195,7 @@ pub fn tab_close_button_style(palette: GeistPalette, status: button::Status) -> 
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 4.0.into(),
+            radius: 5.0.into(),
         },
         ..button::Style::default()
     }
@@ -204,7 +226,7 @@ pub fn window_control_style(
     }
 }
 
-/// High-contrast primary/secondary pill buttons for Settings and New Tab pages.
+/// Zen rounded secondary / primary pill button (Settings & New Tab).
 #[must_use]
 pub fn pill_button_style(
     palette: GeistPalette,
@@ -212,13 +234,13 @@ pub fn pill_button_style(
     status: button::Status,
 ) -> button::Style {
     let (bg, fg, border_color) = if selected {
-        (palette.text_primary, palette.bg_base, palette.text_primary)
+        (palette.accent_blue, Color::WHITE, palette.accent_blue)
     } else {
         match status {
             button::Status::Hovered | button::Status::Pressed => {
-                (palette.bg_elevated, palette.text_primary, palette.border_focus)
+                (palette.bg_elevated, palette.text_primary, palette.border_strong)
             }
-            _ => (palette.bg_surface, palette.text_secondary, palette.border),
+            _ => (palette.bg_hover, palette.text_primary, palette.border),
         }
     };
     button::Style {
@@ -233,7 +255,7 @@ pub fn pill_button_style(
     }
 }
 
-/// Geist `text_input` style (address bar, newtab search box, command palette input).
+/// Zen `text_input` style (sidebar omnibox, settings search, command palette).
 #[must_use]
 pub fn input_style(
     palette: GeistPalette,
@@ -247,8 +269,8 @@ pub fn input_style(
     };
 
     let (bg, border_color) = match status {
-        text_input::Status::Focused { .. } => (palette.bg_base, palette.border_focus),
-        text_input::Status::Hovered => (base_bg, palette.text_secondary),
+        text_input::Status::Focused { .. } => (palette.bg_surface, palette.border_focus),
+        text_input::Status::Hovered => (base_bg, palette.border_strong),
         text_input::Status::Active | text_input::Status::Disabled => (base_bg, palette.border),
     };
 
@@ -266,28 +288,82 @@ pub fn input_style(
     }
 }
 
-/// Command palette selectable result row style.
+/// Command palette & Zen `[•••]` menu row style.
 #[must_use]
 pub fn palette_row_style(
     palette: GeistPalette,
     is_selected: bool,
     status: button::Status,
 ) -> button::Style {
-    let (bg, border_color) = if is_selected {
-        (palette.bg_elevated, palette.border)
+    let bg = if is_selected {
+        palette.bg_elevated
     } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        (palette.bg_elevated, Color::TRANSPARENT)
+        palette.bg_hover
     } else {
-        (Color::TRANSPARENT, Color::TRANSPARENT)
+        Color::TRANSPARENT
     };
     button::Style {
         background: Some(Background::Color(bg)),
         text_color: palette.text_primary,
         border: Border {
-            color: border_color,
-            width: if border_color == Color::TRANSPARENT { 0.0 } else { 1.0 },
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: RADIUS.into(),
         },
         ..button::Style::default()
     }
+}
+
+/// Native Zen-style pill toggle switch (matching Screenshot 3: `#0A84FF` blue when ON,
+/// subtle charcoal outline when OFF, smooth crisp thumb).
+#[must_use]
+pub fn toggle_switch(
+    is_on: bool,
+    on_toggle: Message,
+    palette: GeistPalette,
+) -> Element<'static, Message> {
+    let track_bg = if is_on {
+        palette.accent_blue
+    } else {
+        palette.bg_base
+    };
+    let track_border = if is_on {
+        palette.accent_blue
+    } else {
+        palette.border_strong
+    };
+    let thumb_color = if is_on {
+        Color::WHITE
+    } else {
+        palette.text_secondary
+    };
+
+    let thumb = container(Space::new().width(Length::Fixed(14.0)).height(Length::Fixed(14.0)))
+        .width(Length::Fixed(14.0))
+        .height(Length::Fixed(14.0))
+        .style(move |_| box_style(thumb_color, Color::TRANSPARENT, 0.0, 999.0));
+
+    let inner = if is_on {
+        row![Space::new().width(Length::Fill), thumb]
+    } else {
+        row![thumb, Space::new().width(Length::Fill)]
+    }
+    .align_y(Alignment::Center)
+    .padding(3);
+
+    button(inner)
+        .width(Length::Fixed(38.0))
+        .height(Length::Fixed(20.0))
+        .padding(0)
+        .on_press(on_toggle)
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(track_bg)),
+            border: Border {
+                color: track_border,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        })
+        .into()
 }

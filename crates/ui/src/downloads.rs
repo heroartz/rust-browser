@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 use velo_engine::{DownloadStatus, DownloadUpdate};
 
+/// Exact logical width reserved for the docked Downloads side panel.
+pub const DOWNLOADS_PANEL_WIDTH: i32 = 340;
+
 /// Tracked file download state with rolling transfer speed estimation.
 #[derive(Debug, Clone)]
 pub struct DownloadItem {
@@ -108,8 +111,8 @@ impl DownloadItem {
     }
 }
 
-/// Renders the right-aligned Vercel/Geist Downloads Popover (WebView2 hidden while open).
-pub fn view<'a>(items: &'a [DownloadItem], palette: GeistPalette) -> Element<'a, Message> {
+/// Renders the docked Vercel/Zen Downloads side panel beside the live WebView2 page.
+pub fn view_panel<'a>(items: &'a [DownloadItem], palette: GeistPalette) -> Element<'a, Message> {
     let header = container(
         row![
             icons::view(Icon::Download, 14.0, palette.text_primary),
@@ -148,32 +151,11 @@ pub fn view<'a>(items: &'a [DownloadItem], palette: GeistPalette) -> Element<'a,
         }
     }
 
-    let card = container(column![
-        header,
-        sep,
-        scrollable(list).height(Length::Shrink)
-    ])
-    .width(Length::Fixed(400.0))
-    .max_height(460.0)
-    .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, RADIUS));
-
-    container(
-        row![
-            Space::new().width(Length::Fill),
-            column![
-                Space::new().height(Length::Fixed(10.0)),
-                card,
-                Space::new().height(Length::Fill),
-            ],
-            Space::new().width(Length::Fixed(14.0)),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
-    .into()
+    container(column![header, sep, scrollable(list).height(Length::Fill)])
+        .width(Length::Fixed(DOWNLOADS_PANEL_WIDTH as f32))
+        .height(Length::Fill)
+        .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, 0.0))
+        .into()
 }
 
 fn download_row<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Element<'a, Message> {

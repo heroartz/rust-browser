@@ -1,0 +1,719 @@
+//! Zen Browser-inspired vertical left sidebar (`236px` expanded / `52px` collapsed rail):
+//! - Top row: `[•••]` menu, `[Sidebar]` toggle, `[← → ↻]` navigation
+//! - Full-width rounded omnibox pill with embedded Adblock count badge & Bookmark star
+//! - `Space` pinned tabs section + thin divider with `↓ Clear` inactive tabs action
+//! - `+ New Tab` row + scrollable vertical tab list with active rounded pills
+//! - Minimal bottom footer (`Downloads`, `Settings`, `RAM MB`, `+`)
+
+use crate::anim::{UiAnimations, lerp_color};
+use crate::app::Message;
+use crate::icons::{self, Icon};
+use crate::theme::{
+    FONT_MONO, FONT_SANS, GeistPalette, RADIUS, box_style, hairline_style, icon_button_style,
+    input_style, tab_button_style, tab_close_button_style,
+};
+use crate::topbar::ADDRESS_BAR_ID;
+use iced::widget::{Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use velo_core::{InternalPage, PageTarget, TabId, TabMemoryState, TabMeta};
+
+pub const SIDEBAR_WIDTH_EXPANDED: i32 = 236;
+pub const SIDEBAR_WIDTH_COLLAPSED: i32 = 52;
+
+pub struct SidebarProps<'a> {
+    pub palette: GeistPalette,
+    pub collapsed: bool,
+    pub tabs: &'a [TabMeta],
+    pub active_tab_id: Option<TabId>,
+    pub hovered_tab_id: Option<TabId>,
+    pub address_value: &'a str,
+    pub address_focused: bool,
+    pub anim: &'a UiAnimations,
+    pub can_navigate_web: bool,
+    pub is_bookmarked: bool,
+    pub adblock_active_here: bool,
+    pub blocked_count: u64,
+    pub active_downloads: usize,
+    pub show_ram_badge: bool,
+    pub total_ram_mb: u64,
+    pub menu_open: bool,
+}
+
+#[must_use]
+pub const fn sidebar_width_logical(collapsed: bool) -> i32 {
+    if collapsed {
+        SIDEBAR_WIDTH_COLLAPSED
+    } else {
+        SIDEBAR_WIDTH_EXPANDED
+    }
+}
+
+pub fn view<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
+    if props.collapsed {
+        collapsed_rail(props)
+    } else {
+        expanded_sidebar(props)
+    }
+}
+
+fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
+    let palette = props.palette;
+
+    // 1. Top action bar: [•••] [Sidebar]      [←] [→] [↻]
+    let top_row = row![
+        nav_icon_btn(
+            Icon::MoreHorizontal,
+            Message::ToggleAppMenu,
+            palette,
+            true,
+            props.menu_open,
+        ),
+        nav_icon_btn(
+            Icon::Sidebar,
+            Message::ToggleSidebar,
+            palette,
+            true,
+            false,
+        ),
+        Space::new().width(Length::Fill),
+        nav_icon_btn(Icon::ArrowLeft, Message::GoBack, palette, props.can_navigate_web, false),
+        nav_icon_btn(
+            Icon::ArrowRight,
+            Message::GoForward,
+            palette,
+            props.can_navigate_web,
+            false,
+        ),
+        nav_icon_btn(Icon::Refresh, Message::Reload, palette, props.can_navigate_web, false),
+    ]
+    .spacing(2)
+    .height(Length::Fixed(32.0))
+    .align_y(Alignment::Center);
+
+    // 2. Full-width Zen omnibox pill with embedded shield count + bookmark + settings
+    let active_target = props
+        .tabs
+        .iter()
+        .find(|t| Some(t.id) == props.active_tab_id)
+        .map(|t| &t.target);
+
+    let omnibox = sidebar_omnibox(
+        palette,
+        props.address_value,
+        props.address_focused,
+        props.anim.address_focus.value(),
+        active_target,
+        props.can_navigate_web,
+        props.is_bookmarked,
+        props.adblock_active_here,
+        props.blocked_count,
+    );
+
+    // 3. `Space` section (Pinned tabs)
+    let pinned_tabs: Vec<&TabMeta> = props.tabs.iter().filter(|t| t.pinned).collect();
+    let normal_tabs: Vec<&TabMeta> = props.tabs.iter().filter(|t| !t.pinned).collect();
+
+    let mut space_section = column![
+        container(
+            text("Space")
+                .size(11.5)
+                .font(FONT_SANS)
+                .color(palette.text_secondary),
+        )
+        .padding(Padding {
+            top: 8.0,
+            right: 4.0,
+            bottom: 4.0,
+            left: 6.0,
+        }),
+    ]
+    .spacing(3);
+
+    if pinned_tabs.is_empty() {
+        // Quiet quick-access space entry matching Zen's calm essentials area.
+        let quick_settings = button(
+            row![
+                icons::view(Icon::Folder, 14.0, palette.text_secondary),
+                text("velo essentials")
+                    .size(12.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+            ]
+            .spacing(9)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .padding([0, 8]),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(32.0))
+        .padding(0)
+        .on_press(Message::NavigateCurrent(String::from("velo://newtab")))
+        .style(move |_, status| tab_button_style(palette, false, status));
+
+        space_section = space_section.push(quick_settings);
+    } else {
+        for tab in pinned_tabs {
+            let is_active = Some(tab.id) == props.active_tab_id;
+            let is_hovered = Some(tab.id) == props.hovered_tab_id;
+            space_section = space_section.push(vertical_tab_row(
+                tab,
+                is_active,
+                is_hovered,
+                palette,
+            ));
+        }
+    }
+
+    // 4. Hairline divider + right-aligned `↓ Clear` (discards inactive background tabs)
+    let clear_btn = button(
+        row![
+            icons::view(Icon::Download, 10.5, palette.text_secondary),
+            text("Clear")
+                .size(10.5)
+                .font(FONT_SANS)
+                .color(palette.text_secondary),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    )
+    .padding([2, 6])
+    .on_press(Message::DiscardInactiveTabs)
+    .style(move |_, status| icon_button_style(palette, status));
+
+    let divider_row = row![
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .width(Length::Fill)
+            .style(move |_| hairline_style(palette)),
+        clear_btn,
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .padding(Padding {
+        top: 6.0,
+        right: 0.0,
+        bottom: 2.0,
+        left: 2.0,
+    });
+
+    // 5. `+ New Tab` full-width quiet button
+    let new_tab_row = button(
+        row![
+            icons::view(Icon::Plus, 13.5, palette.text_secondary),
+            text("New Tab")
+                .size(12.5)
+                .font(FONT_SANS)
+                .color(palette.text_secondary),
+        ]
+        .spacing(9)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .padding([0, 8]),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(32.0))
+    .padding(0)
+    .on_press(Message::NewTab)
+    .style(move |_, status| tab_button_style(palette, false, status));
+
+    // 6. Scrollable vertical tab list
+    let mut tab_list = column![].spacing(3);
+    for tab in normal_tabs {
+        let is_active = Some(tab.id) == props.active_tab_id;
+        let is_hovered = Some(tab.id) == props.hovered_tab_id;
+        tab_list = tab_list.push(vertical_tab_row(tab, is_active, is_hovered, palette));
+    }
+
+    // 7. Bottom Zen footer: [Downloads] [Settings]      [RAM MB] [+]
+    let dl_color = if props.active_downloads > 0 {
+        palette.accent_blue
+    } else {
+        palette.text_secondary
+    };
+    let dl_btn = button(
+        container(icons::view(Icon::Download, 13.5, dl_color))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
+    .padding(0)
+    .on_press(Message::ToggleDownloadsPopover)
+    .style(move |_, status| icon_button_style(palette, status));
+
+    let settings_btn = button(
+        container(icons::view(Icon::Settings, 13.5, palette.text_secondary))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
+    .padding(0)
+    .on_press(Message::NavigateCurrent(String::from("velo://settings")))
+    .style(move |_, status| icon_button_style(palette, status));
+
+    let mut footer = row![dl_btn, settings_btn, Space::new().width(Length::Fill)]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+    if props.show_ram_badge {
+        let ram_pill = button(
+            text(format!("{} MB", props.total_ram_mb))
+                .size(10.5)
+                .font(FONT_MONO)
+                .color(palette.text_secondary),
+        )
+        .padding([4, 7])
+        .on_press(Message::NavigateCurrent(String::from("velo://about")))
+        .style(move |_, status| icon_button_style(palette, status));
+        footer = footer.push(ram_pill);
+    }
+
+    let quick_plus = button(
+        container(icons::view(Icon::Plus, 13.0, palette.text_secondary))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
+    .padding(0)
+    .on_press(Message::NewTab)
+    .style(move |_, status| icon_button_style(palette, status));
+    footer = footer.push(quick_plus);
+
+    let sidebar_body = column![
+        top_row,
+        Space::new().height(Length::Fixed(4.0)),
+        omnibox,
+        space_section,
+        divider_row,
+        new_tab_row,
+        Space::new().height(Length::Fixed(4.0)),
+        scrollable(tab_list).height(Length::Fill),
+        Space::new().height(Length::Fixed(4.0)),
+        footer,
+    ]
+    .padding(Padding {
+        top: 6.0,
+        right: 8.0,
+        bottom: 8.0,
+        left: 8.0,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(sidebar_body)
+        .width(Length::Fixed(SIDEBAR_WIDTH_EXPANDED as f32))
+        .height(Length::Fill)
+        .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
+        .into()
+}
+
+fn collapsed_rail<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
+    let palette = props.palette;
+
+    let mut rail = column![
+        nav_icon_btn(
+            Icon::MoreHorizontal,
+            Message::ToggleAppMenu,
+            palette,
+            true,
+            props.menu_open,
+        ),
+        nav_icon_btn(Icon::Sidebar, Message::ToggleSidebar, palette, true, false),
+        nav_icon_btn(Icon::Search, Message::TogglePalette, palette, true, false),
+        container(Space::new().width(Length::Fixed(24.0)).height(Length::Fixed(1.0)))
+            .style(move |_| hairline_style(palette)),
+        nav_icon_btn(Icon::Plus, Message::NewTab, palette, true, false),
+    ]
+    .spacing(6)
+    .align_x(Alignment::Center);
+
+    let mut tab_icons = column![].spacing(4).align_x(Alignment::Center);
+    for tab in props.tabs {
+        let is_active = Some(tab.id) == props.active_tab_id;
+        let ic = tab_leading_icon(tab);
+        let tint = if is_active {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
+        let btn = button(
+            container(icons::view(ic, 14.0, tint))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(34.0))
+        .height(Length::Fixed(34.0))
+        .padding(0)
+        .on_press(Message::SelectTab(tab.id))
+        .style(move |_, status| tab_button_style(palette, is_active, status));
+        tab_icons = tab_icons.push(btn);
+    }
+
+    rail = rail.push(scrollable(tab_icons).height(Length::Fill));
+    rail = rail.push(nav_icon_btn(
+        Icon::Download,
+        Message::ToggleDownloadsPopover,
+        palette,
+        true,
+        false,
+    ));
+    rail = rail.push(nav_icon_btn(
+        Icon::Settings,
+        Message::NavigateCurrent(String::from("velo://settings")),
+        palette,
+        true,
+        false,
+    ));
+
+    container(
+        rail.padding(Padding {
+            top: 8.0,
+            right: 6.0,
+            bottom: 8.0,
+            left: 6.0,
+        }),
+    )
+    .width(Length::Fixed(SIDEBAR_WIDTH_COLLAPSED as f32))
+    .height(Length::Fill)
+    .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
+    .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_omnibox<'a>(
+    palette: GeistPalette,
+    address_value: &'a str,
+    focused: bool,
+    focus_t: f32,
+    active_target: Option<&'a PageTarget>,
+    can_navigate_web: bool,
+    is_bookmarked: bool,
+    adblock_active_here: bool,
+    blocked_count: u64,
+) -> Element<'a, Message> {
+    if focused {
+        let border_col = lerp_color(palette.border_strong, palette.border_focus, focus_t.max(0.35));
+        return text_input("Search or enter URL...", address_value)
+            .id(Id::new(ADDRESS_BAR_ID))
+            .on_input(Message::AddressChanged)
+            .on_submit(Message::AddressSubmitted)
+            .font(FONT_MONO)
+            .size(12.5)
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 7.0,
+                right: 10.0,
+                bottom: 7.0,
+                left: 10.0,
+            })
+            .style(move |_, status| {
+                let mut st = input_style(palette, true, status);
+                st.border.color = border_col;
+                st
+            })
+            .into();
+    }
+
+    let domain_label = match active_target {
+        Some(PageTarget::Web(url)) => calm_domain_label(url),
+        Some(PageTarget::Internal(page)) => page.as_url().to_owned(),
+        None => String::from("velo://newtab"),
+    };
+
+    // Compact Zen-style adblock badge (`12` inside red/dark pill when blocking)
+    let shield_badge: Element<'a, Message> = {
+        let badge_bg = if adblock_active_here && blocked_count > 0 {
+            palette.badge_red
+        } else if adblock_active_here {
+            palette.bg_elevated
+        } else {
+            Color::TRANSPARENT
+        };
+        let fg = if adblock_active_here && blocked_count > 0 {
+            Color::WHITE
+        } else {
+            palette.text_secondary
+        };
+        let content: Element<'a, Message> = if adblock_active_here && blocked_count > 0 {
+            text(compact_count(blocked_count))
+                .size(9.5)
+                .font(FONT_MONO)
+                .color(fg)
+                .into()
+        } else {
+            icons::view(
+                if adblock_active_here {
+                    Icon::Shield
+                } else {
+                    Icon::ShieldOff
+                },
+                11.5,
+                fg,
+            )
+        };
+        button(
+            container(content)
+                .padding([1, 4])
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| box_style(badge_bg, Color::TRANSPARENT, 0.0, 4.0)),
+        )
+        .padding(1)
+        .on_press(Message::ToggleAdblockForCurrentSite)
+        .style(move |_, status| icon_button_style(palette, status))
+        .into()
+    };
+
+    let star_btn: Element<'a, Message> = {
+        let ic = if is_bookmarked {
+            Icon::StarFilled
+        } else {
+            Icon::Link
+        };
+        let col = if is_bookmarked {
+            palette.accent_blue
+        } else {
+            palette.text_secondary
+        };
+        let b = button(icons::view(ic, 12.0, col))
+            .padding([3, 4])
+            .style(move |_, status| icon_button_style(palette, status));
+        if can_navigate_web {
+            b.on_press(Message::ToggleBookmarkActive).into()
+        } else {
+            b.into()
+        }
+    };
+
+    let domain_btn = button(
+        container(
+            text(truncate_ellipsis(&domain_label, 16))
+                .size(12.5)
+                .font(FONT_SANS)
+                .color(palette.text_primary),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(Padding {
+        top: 0.0,
+        right: 4.0,
+        bottom: 0.0,
+        left: 9.0,
+    })
+    .on_press(Message::FocusAddressBar)
+    .style(|_, _| button::Style {
+        background: None,
+        ..button::Style::default()
+    });
+
+    container(
+        row![domain_btn, shield_badge, star_btn]
+            .spacing(2)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                top: 0.0,
+                right: 5.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(34.0))
+    .style(move |_| box_style(palette.bg_elevated, palette.border, 1.0, RADIUS))
+    .into()
+}
+
+fn vertical_tab_row<'a>(
+    tab: &'a TabMeta,
+    is_active: bool,
+    is_hovered: bool,
+    palette: GeistPalette,
+) -> Element<'a, Message> {
+    let tab_id = tab.id;
+    let is_sleeping = !is_active
+        && tab.target.is_web()
+        && matches!(
+            tab.memory_state,
+            TabMemoryState::SoftSleep | TabMemoryState::Discarded
+        );
+
+    let title_color = if is_active {
+        palette.text_primary
+    } else if is_sleeping {
+        Color {
+            a: 0.56,
+            ..palette.text_secondary
+        }
+    } else if is_hovered {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
+    let leading = tab_leading_icon(tab);
+    let icon_color = if tab.pinned && is_active {
+        palette.accent_blue
+    } else if is_active {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
+    let mut content = row![
+        icons::view(leading, 13.5, icon_color),
+        text(truncate_ellipsis(&tab.title, 20))
+            .size(12.5)
+            .font(FONT_SANS)
+            .color(title_color),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+
+    if !tab.pinned && (is_active || is_hovered) {
+        let close_btn = button(
+            container(icons::view(Icon::Close, 10.5, palette.text_secondary))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(20.0))
+        .padding(0)
+        .on_press(Message::CloseTab(tab_id))
+        .style(move |_, status| tab_close_button_style(palette, status));
+        content = content.push(close_btn);
+    }
+
+    let pill = button(
+        content
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 6.0,
+                bottom: 0.0,
+                left: 9.0,
+            }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(34.0))
+    .padding(0)
+    .on_press(Message::SelectTab(tab_id))
+    .style(move |_, status| tab_button_style(palette, is_active, status));
+
+    mouse_area(pill)
+        .on_enter(Message::TabHovered(Some(tab_id)))
+        .on_exit(Message::TabHovered(None))
+        .into()
+}
+
+fn tab_leading_icon(tab: &TabMeta) -> Icon {
+    if tab.pinned {
+        return Icon::Pin;
+    }
+    match tab.target {
+        PageTarget::Internal(InternalPage::NewTab) => Icon::Search,
+        PageTarget::Internal(InternalPage::Settings) => Icon::Settings,
+        PageTarget::Internal(InternalPage::About) => Icon::Info,
+        PageTarget::Web(_) => match tab.memory_state {
+            TabMemoryState::Active => Icon::Globe,
+            TabMemoryState::SoftSleep | TabMemoryState::Discarded => Icon::Moon,
+        },
+    }
+}
+
+fn nav_icon_btn(
+    icon: Icon,
+    msg: Message,
+    palette: GeistPalette,
+    enabled: bool,
+    highlighted: bool,
+) -> Element<'static, Message> {
+    let tint = if !enabled {
+        palette.border_strong
+    } else if highlighted {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+
+    let btn = button(
+        container(icons::view(icon, 13.5, tint))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
+    .padding(0)
+    .style(move |_, status| {
+        if highlighted {
+            button::Style {
+                background: Some(Background::Color(palette.bg_elevated)),
+                text_color: palette.text_primary,
+                border: Border {
+                    color: palette.border_strong,
+                    width: 1.0,
+                    radius: RADIUS.into(),
+                },
+                ..button::Style::default()
+            }
+        } else {
+            icon_button_style(palette, status)
+        }
+    });
+
+    if enabled {
+        btn.on_press(msg).into()
+    } else {
+        btn.into()
+    }
+}
+
+fn calm_domain_label(url: &str) -> String {
+    let stripped = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = stripped.split('/').next().unwrap_or(stripped);
+    let clean = host.strip_prefix("www.").unwrap_or(host);
+    if clean.is_empty() {
+        url.to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn compact_count(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn truncate_ellipsis(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}

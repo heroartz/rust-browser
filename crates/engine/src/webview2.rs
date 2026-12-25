@@ -36,13 +36,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    DownloadStartingEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
+    FocusChangedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
     TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_D, VK_F5, VK_K, VK_L, VK_LEFT, VK_MENU, VK_R, VK_RIGHT, VK_SHIFT,
-    VK_T, VK_TAB, VK_W,
+    GetKeyState, VK_CONTROL, VK_D, VK_F5, VK_F11, VK_K, VK_L, VK_LEFT, VK_MENU, VK_R, VK_RIGHT,
+    VK_SHIFT, VK_T, VK_TAB, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
@@ -524,7 +525,7 @@ impl WebView2Engine {
             debug!(?err, "Failed to register WebView2 SourceChanged handler");
         }
 
-        let accel_cb = on_event;
+        let accel_cb = Arc::clone(&on_event);
         let accel_handler =
             AcceleratorKeyPressedEventHandler::create(Box::new(move |_controller, args| {
                 let Some(args) = args else {
@@ -566,6 +567,42 @@ impl WebView2Engine {
             debug!(
                 ?err,
                 "Failed to register WebView2 AcceleratorKeyPressed handler"
+            );
+        }
+
+        // Notify UI shell when user clicks into the web page so omnibox/menus dismiss cleanly.
+        let focus_cb = Arc::clone(&on_event);
+        let focus_handler = FocusChangedEventHandler::create(Box::new(move |_ctrl, _args| {
+            focus_cb(EngineEvent::WebViewFocused);
+            Ok(())
+        }));
+        let mut focus_token = 0_i64;
+        // SAFETY: Valid COM controller pointer on UI thread.
+        if let Err(err) = unsafe { controller.add_GotFocus(&focus_handler, &raw mut focus_token) } {
+            debug!(?err, "Failed to register WebView2 GotFocus handler");
+        }
+
+        // Sync HTML5 video fullscreen (e.g. YouTube) to native Windows borderless fullscreen.
+        let fs_cb = on_event;
+        let fs_handler =
+            ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _args| {
+                if let Some(wv) = wv {
+                    let mut is_fs = windows_core::BOOL(0);
+                    // SAFETY: Valid `ICoreWebView2` pointer on UI thread.
+                    if unsafe { wv.ContainsFullScreenElement(&raw mut is_fs) }.is_ok() {
+                        fs_cb(EngineEvent::FullScreenChanged(is_fs.as_bool()));
+                    }
+                }
+                Ok(())
+            }));
+        let mut fs_token = 0_i64;
+        // SAFETY: Valid COM pointer on UI thread.
+        if let Err(err) =
+            unsafe { core.add_ContainsFullScreenElementChanged(&fs_handler, &raw mut fs_token) }
+        {
+            debug!(
+                ?err,
+                "Failed to register WebView2 ContainsFullScreenElementChanged handler"
             );
         }
     }
@@ -655,6 +692,9 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
     let alt = key_is_down(VK_MENU.0);
     let shift = key_is_down(VK_SHIFT.0);
 
+    if vk == u32::from(VK_F11.0) && !ctrl && !alt {
+        return Some(BrowserShortcut::ToggleFullscreen);
+    }
     if vk == u32::from(VK_F5.0) && !alt {
         return Some(BrowserShortcut::Reload);
     }

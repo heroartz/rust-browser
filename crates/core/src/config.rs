@@ -1,7 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Visual theme mode following Vercel / Geist Design System tokens.
+/// Browser chrome layout mode: Zen vertical sidebar or Classic Chrome-style top tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LayoutMode {
+    /// Left vertical collapsible sidebar (`236px` / `52px`) inspired by Zen Browser.
+    #[default]
+    ZenSidebar,
+    /// Classic two-row top tab strip + pill omnibox toolbar inspired by Chrome.
+    ClassicTop,
+}
+
+/// Visual theme mode following Zen / Geist Design System tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     /// Default pure black (`#000000`) high-contrast monochrome dark mode.
@@ -86,6 +96,8 @@ fn url_encode_query(input: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub layout: LayoutMode,
     pub homepage: String,
     pub adblock_enabled: bool,
     pub show_metrics_badge: bool,
@@ -103,7 +115,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
-            homepage: String::from("velo://newtab"),
+            layout: LayoutMode::ZenSidebar,
+            homepage: String::from("https://www.google.com"),
             adblock_enabled: true,
             show_metrics_badge: true,
             renderer_process_limit: default_renderer_process_limit(),

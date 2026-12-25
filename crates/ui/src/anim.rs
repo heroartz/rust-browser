@@ -252,14 +252,6 @@ impl UiAnimations {
         self.tab_enter = Some((tab_id, tween));
     }
 
-    #[must_use]
-    pub fn tab_width_factor(&self, tab_id: TabId) -> f32 {
-        match &self.tab_enter {
-            Some((id, tween)) if *id == tab_id => lerp(0.55, 1.0, tween.value()),
-            _ => 1.0,
-        }
-    }
-
     /// Advances all active micro-animations.
     pub fn tick(&mut self, now: Instant) {
         let _ = self.palette.tick(now);

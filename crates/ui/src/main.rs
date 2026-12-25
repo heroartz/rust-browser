@@ -1,19 +1,16 @@
-//! Velo — Windows 10/11 Native Rust Web Browser (Vercel / Geist aesthetic).
-//!
-//! Optimized Windows-native stack:
-//! - DX12 GPU-accelerated `iced` chrome + crisp 1.5px vector SVG icons + zero-RAM Cubic-Out animations
-//! - Win32/DWM frameless window with Snap Layouts, `WS_CLIPCHILDREN`, and `SWP_ASYNCWINDOWPOS` resize
-//! - Shared-environment lazy `WebView2Pool` + `ICoreWebView2_19` Low-Memory mode + `TrySuspend` + Discard + `EmptyWorkingSet`
-//! - `adblock-rust` wired directly into `WebResourceRequested` + bundled SQLite WAL persistence
+//! Velo — Windows 10/11 Native Rust Web Browser (Zen Browser-inspired vertical UI).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
 mod app;
+mod classic_bar;
 mod downloads;
 mod icons;
+mod menu;
 mod pages;
 mod palette;
+mod sidebar;
 mod theme;
 mod topbar;
 
@@ -42,8 +39,8 @@ fn main() -> iced::Result {
         .theme(BrowserApp::theme)
         .subscription(BrowserApp::subscription)
         .window(window::Settings {
-            size: Size::new(1320.0, 840.0),
-            min_size: Some(Size::new(720.0, 460.0)),
+            size: Size::new(1340.0, 840.0),
+            min_size: Some(Size::new(760.0, 480.0)),
             decorations: true,
             ..window::Settings::default()
         })

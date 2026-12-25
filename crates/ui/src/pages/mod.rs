@@ -16,6 +16,7 @@ pub struct InternalPageContext<'a> {
     pub palette: GeistPalette,
     pub config: &'a AppConfig,
     pub settings_section: SettingsSection,
+    pub settings_search: &'a str,
     pub newtab_query: &'a str,
     pub homepage_draft: &'a str,
     pub bookmarks: &'a [Bookmark],
@@ -28,7 +29,7 @@ pub struct InternalPageContext<'a> {
     pub total_tabs: usize,
 }
 
-/// Renders the requested `InternalPage` using the active Geist color palette.
+/// Renders the requested `InternalPage` using the active Zen/Geist palette.
 pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     match page {
         InternalPage::NewTab => newtab::view(
@@ -37,16 +38,18 @@ pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a
             ctx.bookmarks,
             ctx.top_sites,
             ctx.blocked_count,
-            ctx.memory.total_megabytes(),
+            ctx.memory.browser_megabytes(),
         ),
         InternalPage::Settings => settings::view(
             ctx.palette,
             ctx.config,
             ctx.settings_section,
+            ctx.settings_search,
             ctx.homepage_draft,
             ctx.allowlisted_hosts,
             ctx.blocked_count,
             ctx.db_path_display,
+            ctx.memory,
         ),
         InternalPage::About => about::view(
             ctx.palette,

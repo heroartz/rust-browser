@@ -1,22 +1,26 @@
 //! Main application state machine (`BrowserApp`):
-//! - Zero-idle-CPU on-demand `window::frames()` micro-animations (`anim.rs`)
-//! - Off-thread non-blocking Windows Working Set RAM telemetry (`Task::perform`)
-//! - Shared-environment lazy `WebView2Pool` + `TabMemoryState` (`Active` / `SoftSleep` / `Discarded`)
-//! - `adblock-rust` (`WebResourceRequested`), SQLite WAL storage, and Downloads Popover
+//! - Dual live layout modes: `LayoutMode::ZenSidebar` (vertical sidebar) and
+//!   `LayoutMode::ClassicTop` (Chrome-style 2-row top tabs + pill omnibox)
+//! - App-only RAM badge (`velo.exe` Working Set)
+//! - True `F11` & HTML5 video fullscreen + taskbar-aware Maximize (`rcWork`)
+//! - Automatic omnibox unfocus when clicking into WebView2 (`GotFocus`)
 
 use crate::anim::UiAnimations;
-use crate::downloads::{self, DownloadItem};
+use crate::classic_bar::{self, ClassicBarProps};
+use crate::downloads::{self, DOWNLOADS_PANEL_WIDTH, DownloadItem};
+use crate::menu::{self, MENU_PANEL_WIDTH};
 use crate::pages::settings::SettingsSection;
 use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
 use crate::palette::{self, PALETTE_INPUT_ID, PaletteCommand, PaletteItem, PaletteState};
-use crate::theme::{GeistPalette, box_style};
-use crate::topbar::{self, ADDRESS_BAR_ID, CHROME_HEIGHT, TopbarLayout, TopbarProps};
+use crate::sidebar::{self, SidebarProps};
+use crate::theme::{GeistPalette, RADIUS_LG, box_style};
+use crate::topbar::{self, ADDRESS_BAR_ID, FRAME_PADDING};
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::futures::channel::oneshot;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{Id, Space, column, container, operation};
-use iced::{Element, Length, Subscription, Task, Theme, stream, time, window};
+use iced::widget::{Id, Space, column, container, operation, row};
+use iced::{Color, Element, Length, Padding, Subscription, Task, Theme, stream, time, window};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -26,8 +30,9 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use velo_adblock::AdblockEngine;
 use velo_core::{
-    AppConfig, Bookmark, HistoryEntry, InternalPage, PageTarget, SearchEngine, SuspensionAction,
-    TabId, TabMemoryState, TabMeta, ThemeMode, evaluate_suspension, resolve_input,
+    AppConfig, Bookmark, HistoryEntry, InternalPage, LayoutMode, PageTarget, SearchEngine,
+    SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, evaluate_suspension,
+    resolve_input,
 };
 use velo_engine::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
@@ -36,8 +41,9 @@ use velo_engine::{
 use velo_storage::{StoragePaths, VeloDatabase};
 use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, set_dwm_theme};
 use velo_win_platform::frameless::{
-    client_geometry, close_window, focus_window, install_frameless_subclass, minimize_window,
-    set_move_callback, set_resize_callback, toggle_maximize_window, update_titlebar_metrics,
+    TitlebarMetrics, client_geometry, close_window, focus_window, install_frameless_subclass,
+    minimize_window, set_move_callback, set_resize_callback, set_window_fullscreen,
+    toggle_maximize_window, update_titlebar_metrics,
 };
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
 use velo_win_platform::reveal_in_explorer;
@@ -45,10 +51,8 @@ use windows::Win32::Foundation::HWND;
 
 const BLUR_TARGET_ID: &str = "__velo_blur_sink";
 const MAX_CLOSED_TAB_HISTORY: usize = 25;
-/// Calm background maintenance interval (off-thread RAM sample + suspension sweep).
 const MAINTENANCE_INTERVAL_SECS: u64 = 15;
 
-/// Process-wide channel bridging WebView2 COM callbacks into the `iced` subscription loop.
 static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>>> =
     OnceLock::new();
 
@@ -61,10 +65,14 @@ pub enum Message {
     MaintenanceTick,
     MemorySampled(MemorySnapshot),
 
-    // Window controls
+    // Window & shell controls
     Minimize,
     ToggleMaximize,
+    ToggleFullscreen,
     Close,
+    ToggleSidebar,
+    ToggleAppMenu,
+    SetLayoutMode(LayoutMode),
 
     // Tab management & hover
     NewTab,
@@ -96,7 +104,7 @@ pub enum Message {
     ToggleDownloadsPopover,
     RevealDownloadInFolder(PathBuf),
 
-    // Topbar navigation & address bar
+    // Navigation & omnibox
     GoBack,
     GoForward,
     Reload,
@@ -118,6 +126,7 @@ pub enum Message {
 
     // Settings (`velo://settings`)
     SelectSettingsSection(SettingsSection),
+    SettingsSearchChanged(String),
     SetTheme(ThemeMode),
     SetSearchEngine(SearchEngine),
     HomepageDraftChanged(String),
@@ -132,6 +141,7 @@ pub struct BrowserApp {
     started_at: Instant,
     config: AppConfig,
     settings_section: SettingsSection,
+    settings_search: String,
     storage: Option<StoragePaths>,
     db: Option<VeloDatabase>,
     db_path_display: String,
@@ -139,9 +149,13 @@ pub struct BrowserApp {
 
     hwnd: Option<HWND>,
     window_width_logical: f32,
+    is_fullscreen: bool,
     pool: Option<WebView2Pool>,
     active_controller: Rc<RefCell<Option<WebView2Controller>>>,
     event_tx: UnboundedSender<TabEngineEvent>,
+
+    sidebar_collapsed: bool,
+    menu_open: bool,
 
     tabs: Vec<TabMeta>,
     active_index: usize,
@@ -191,10 +205,17 @@ impl BrowserApp {
                 }
             });
 
-        let config = db
+        // Load persisted config, migrating the earlier `velo://newtab` default to Google.
+        let mut config = db
             .as_ref()
             .and_then(|d| d.load_config().ok().flatten())
             .unwrap_or_default();
+        if config.homepage == "velo://newtab" {
+            config.homepage = String::from("https://www.google.com");
+            if let Some(d) = &db {
+                let _ = d.save_config(&config);
+            }
+        }
 
         let allowlist = db
             .as_ref()
@@ -209,13 +230,21 @@ impl BrowserApp {
         ));
         let allowlisted_hosts_cache = adblock.allowlisted_hosts();
 
-        let (tabs, active_index) = db
+        let (tabs, active_index) = match db
             .as_ref()
             .and_then(|d| d.load_session(&config.search_engine).ok().flatten())
-            .unwrap_or_else(|| {
+        {
+            Some((restored, idx))
+                if !(restored.len() == 1
+                    && restored[0].target == PageTarget::Internal(InternalPage::NewTab)) =>
+            {
+                (restored, idx)
+            }
+            _ => {
                 let initial_target = resolve_input(&config.homepage, &config.search_engine);
                 (vec![TabMeta::from_target(initial_target)], 0)
-            });
+            }
+        };
 
         let bookmarks_cache = db
             .as_ref()
@@ -241,15 +270,19 @@ impl BrowserApp {
             started_at: Instant::now(),
             config,
             settings_section: SettingsSection::default(),
+            settings_search: String::new(),
             storage,
             db,
             db_path_display,
             adblock,
             hwnd: None,
-            window_width_logical: 1320.0,
+            window_width_logical: 1340.0,
+            is_fullscreen: false,
             pool: None,
             active_controller: Rc::new(RefCell::new(None)),
             event_tx,
+            sidebar_collapsed: false,
+            menu_open: false,
             tabs,
             active_index,
             hovered_tab_id: None,
@@ -283,16 +316,13 @@ impl BrowserApp {
 
     pub fn title(&self) -> String {
         let active = self.active_tab();
-        format!("{} — Velo", active.title)
+        format!("{} - Velo", active.title)
     }
 
     pub fn theme(&self) -> Theme {
         GeistPalette::iced_theme(self.config.theme)
     }
 
-    /// Zero-idle-CPU subscription strategy:
-    /// - `window::frames()` is ONLY attached while a micro-animation or loading bar is active!
-    /// - Maintenance timer ONLY runs when WebView2 instances exist or the RAM badge is enabled.
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::with_capacity(5);
 
@@ -338,6 +368,8 @@ impl BrowserApp {
             Message::WindowResized(width) => {
                 self.window_width_logical = width.max(720.0);
                 self.sync_titlebar_hit_test();
+                // Ensure WebView2 matches exact physical client rect right after maximize/restore.
+                self.sync_active_webview_bounds_only();
             }
 
             Message::AnimFrame(now) => {
@@ -357,15 +389,43 @@ impl BrowserApp {
                 return task;
             }
             Message::ToggleMaximize => {
-                if let Some(hwnd) = self.hwnd {
+                if self.is_fullscreen {
+                    self.set_fullscreen(false);
+                } else if let Some(hwnd) = self.hwnd {
                     toggle_maximize_window(hwnd);
                 }
+            }
+            Message::ToggleFullscreen => {
+                self.set_fullscreen(!self.is_fullscreen);
             }
             Message::Close => {
                 self.persist_session();
                 if let Some(hwnd) = self.hwnd {
                     close_window(hwnd);
                 }
+            }
+            Message::ToggleSidebar => {
+                if self.config.layout == LayoutMode::ZenSidebar {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                    self.unfocus_address_bar();
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                } else {
+                    self.set_layout_mode(LayoutMode::ZenSidebar);
+                }
+            }
+            Message::SetLayoutMode(mode) => {
+                self.set_layout_mode(mode);
+            }
+            Message::ToggleAppMenu => {
+                self.menu_open = !self.menu_open;
+                if self.menu_open {
+                    self.palette.close();
+                    self.downloads_open = false;
+                    self.unfocus_address_bar();
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
             }
 
             Message::NewTab => {
@@ -403,18 +463,25 @@ impl BrowserApp {
             }
 
             Message::SuspendInactiveTabs => {
+                self.menu_open = false;
                 self.suspend_all_inactive_tabs();
+                self.sync_active_webview();
                 return self.trim_memory_async();
             }
             Message::DiscardInactiveTabs => {
+                self.menu_open = false;
                 self.discard_all_inactive_tabs();
+                self.sync_active_webview();
                 return self.trim_memory_async();
             }
-            Message::TrimMemoryNow => return self.trim_memory_async(),
+            Message::TrimMemoryNow => {
+                self.menu_open = false;
+                self.sync_active_webview();
+                return self.trim_memory_async();
+            }
             Message::ToggleRamBadge => {
                 self.config.show_metrics_badge = !self.config.show_metrics_badge;
                 self.persist_config();
-                self.sync_titlebar_hit_test();
                 if self.config.show_metrics_badge {
                     return sample_memory_async(self.webview_pid());
                 }
@@ -478,11 +545,10 @@ impl BrowserApp {
                 self.downloads_open = !self.downloads_open;
                 if self.downloads_open {
                     self.palette.close();
+                    self.menu_open = false;
                     self.unfocus_address_bar();
-                    if let Some(hwnd) = self.hwnd {
-                        focus_window(hwnd);
-                    }
                 }
+                self.sync_titlebar_hit_test();
                 self.sync_active_webview();
             }
             Message::RevealDownloadInFolder(path) => {
@@ -519,6 +585,7 @@ impl BrowserApp {
                 return self.navigate_active_tab(target);
             }
             Message::NavigateCurrent(raw) => {
+                self.menu_open = false;
                 self.unfocus_address_bar();
                 let target = resolve_input(&raw, &self.config.search_engine);
                 return self.navigate_active_tab(target);
@@ -561,6 +628,9 @@ impl BrowserApp {
             Message::SelectSettingsSection(section) => {
                 self.settings_section = section;
             }
+            Message::SettingsSearchChanged(query) => {
+                self.settings_search = query;
+            }
             Message::SetTheme(mode) => {
                 self.apply_theme(mode);
                 self.persist_config();
@@ -582,6 +652,15 @@ impl BrowserApp {
 
             Message::FocusAddressBar => {
                 self.downloads_open = false;
+                self.menu_open = false;
+                if self.is_fullscreen {
+                    self.set_fullscreen(false);
+                }
+                if self.config.layout == LayoutMode::ZenSidebar && self.sidebar_collapsed {
+                    self.sidebar_collapsed = false;
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                }
                 if self.palette.is_open {
                     self.palette.close();
                     self.sync_active_webview();
@@ -601,14 +680,22 @@ impl BrowserApp {
                 if self.palette.is_open {
                     self.palette.close();
                     self.anim.close_palette(Instant::now());
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                } else if self.menu_open {
+                    self.menu_open = false;
+                    self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 } else if self.downloads_open {
                     self.downloads_open = false;
+                    self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 } else if self.address_focused {
                     self.unfocus_address_bar();
                     self.address_input = self.active_tab().display_url().to_owned();
                     return operation::focus(Id::new(BLUR_TARGET_ID));
+                } else if self.is_fullscreen {
+                    self.set_fullscreen(false);
                 }
             }
         }
@@ -619,42 +706,9 @@ impl BrowserApp {
     pub fn view(&self) -> Element<'_, Message> {
         let palette = GeistPalette::from_mode(self.config.theme);
         let active = self.active_tab();
-        let active_downloads = self
-            .downloads
-            .iter()
-            .filter(|d| d.status == DownloadStatus::InProgress)
-            .count();
-        let show_downloads_btn = !self.downloads.is_empty() || self.downloads_open;
+        let app_ram_mb = self.memory.browser_megabytes();
 
-        let layout = TopbarLayout::compute(
-            self.window_width_logical,
-            &self.tabs,
-            self.config.show_metrics_badge,
-            show_downloads_btn,
-        );
-
-        let adblock_active_here = self.adblock.is_enabled()
-            && !self.adblock.is_site_allowlisted(active.display_url());
-
-        let top_bar = topbar::view(TopbarProps {
-            palette,
-            layout,
-            tabs: &self.tabs,
-            active_tab_id: Some(active.id),
-            hovered_tab_id: self.hovered_tab_id,
-            address_value: &self.address_input,
-            address_focused: self.address_focused,
-            anim: &self.anim,
-            can_navigate_web: active.target.is_web(),
-            is_bookmarked: self.active_url_bookmarked,
-            adblock_active_here,
-            blocked_count: self.adblock.blocked_count(),
-            active_downloads,
-            total_ram_mb: self.memory.total_megabytes(),
-        });
-        let progress_bar = topbar::progress_hairline(palette, &self.anim.loading);
-
-        let body: Element<'_, Message> = if self.palette.is_open {
+        let base_viewport: Element<'_, Message> = if self.palette.is_open {
             palette::view(
                 &self.palette,
                 palette,
@@ -665,8 +719,6 @@ impl BrowserApp {
                 &self.palette_bookmarks,
                 &self.palette_history,
             )
-        } else if self.downloads_open {
-            downloads::view(&self.downloads, palette)
         } else {
             match active.target {
                 PageTarget::Internal(page) => {
@@ -675,6 +727,7 @@ impl BrowserApp {
                         palette,
                         config: &self.config,
                         settings_section: self.settings_section,
+                        settings_search: &self.settings_search,
                         newtab_query: &self.newtab_query,
                         homepage_draft: &self.homepage_draft,
                         bookmarks: &self.bookmarks_cache,
@@ -689,19 +742,174 @@ impl BrowserApp {
                     pages::view(page, &ctx)
                 }
                 PageTarget::Web(_) => {
-                    container(Space::new().width(Length::Fill).height(Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
-                        .into()
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
                 }
             }
         };
 
-        column![top_bar, progress_bar, body]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        // Compose docked `[•••]` Menu or Downloads side panel beside the live viewport
+        // so the active webpage stays 100% visible and never blanks out!
+        let viewport_content: Element<'_, Message> = if self.palette.is_open {
+            base_viewport
+        } else if self.menu_open {
+            let panel = menu::view_panel(
+                palette,
+                self.config.theme,
+                self.config.layout,
+                app_ram_mb,
+                self.adblock.is_enabled(),
+            );
+            if self.config.layout == LayoutMode::ZenSidebar {
+                row![panel, base_viewport]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                row![base_viewport, panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+        } else if self.downloads_open {
+            let panel = downloads::view_panel(&self.downloads, palette);
+            row![base_viewport, panel]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base_viewport
+        };
+
+        // True borderless Fullscreen (`F11` / HTML5 Video): zero chrome, 100% viewport.
+        if self.is_fullscreen {
+            return container(viewport_content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0))
+                .into();
+        }
+
+        let active_downloads = self
+            .downloads
+            .iter()
+            .filter(|d| d.status == DownloadStatus::InProgress)
+            .count();
+        let adblock_active_here = self.adblock.is_enabled()
+            && !self.adblock.is_site_allowlisted(active.display_url());
+        let progress = topbar::progress_bar(palette, &self.anim.loading);
+
+        match self.config.layout {
+            LayoutMode::ClassicTop => {
+                let top_chrome = classic_bar::view(ClassicBarProps {
+                    palette,
+                    window_width_logical: self.window_width_logical,
+                    tabs: &self.tabs,
+                    active_tab_id: Some(active.id),
+                    hovered_tab_id: self.hovered_tab_id,
+                    address_value: &self.address_input,
+                    address_focused: self.address_focused,
+                    anim: &self.anim,
+                    can_navigate_web: active.target.is_web(),
+                    is_bookmarked: self.active_url_bookmarked,
+                    adblock_active_here,
+                    blocked_count: self.adblock.blocked_count(),
+                    active_downloads,
+                    show_ram_badge: self.config.show_metrics_badge,
+                    app_ram_mb,
+                    menu_open: self.menu_open,
+                });
+
+                let body = container(viewport_content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0));
+
+                column![top_chrome, progress, body]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+            LayoutMode::ZenSidebar => {
+                let left_sidebar = sidebar::view(SidebarProps {
+                    palette,
+                    collapsed: self.sidebar_collapsed,
+                    tabs: &self.tabs,
+                    active_tab_id: Some(active.id),
+                    hovered_tab_id: self.hovered_tab_id,
+                    address_value: &self.address_input,
+                    address_focused: self.address_focused,
+                    anim: &self.anim,
+                    can_navigate_web: active.target.is_web(),
+                    is_bookmarked: self.active_url_bookmarked,
+                    adblock_active_here,
+                    blocked_count: self.adblock.blocked_count(),
+                    active_downloads,
+                    show_ram_badge: self.config.show_metrics_badge,
+                    total_ram_mb: app_ram_mb,
+                    menu_open: self.menu_open,
+                });
+
+                let top_strip = topbar::view_strip(palette);
+
+                // Single clean Zen border frame around the right-side viewport (no double border).
+                let framed_viewport = container(
+                    container(viewport_content)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| box_style(palette.bg_base, palette.border, 1.0, RADIUS_LG)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: FRAME_PADDING as f32,
+                    bottom: FRAME_PADDING as f32,
+                    left: FRAME_PADDING as f32,
+                })
+                .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0));
+
+                let right_column = column![top_strip, progress, framed_viewport]
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                container(
+                    row![left_sidebar, right_column]
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0))
+                .into()
+            }
+        }
+    }
+
+    fn set_layout_mode(&mut self, mode: LayoutMode) {
+        self.config.layout = mode;
+        self.menu_open = false;
+        self.unfocus_address_bar();
+        self.persist_config();
+        self.sync_titlebar_hit_test();
+        self.sync_active_webview();
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.is_fullscreen == fullscreen {
+            return;
+        }
+        self.is_fullscreen = fullscreen;
+        if fullscreen {
+            self.palette.close();
+            self.menu_open = false;
+            self.downloads_open = false;
+            self.unfocus_address_bar();
+        }
+        self.sync_titlebar_hit_test();
+        if let Some(hwnd) = self.hwnd {
+            set_window_fullscreen(hwnd, fullscreen);
+        }
+        self.sync_active_webview();
     }
 
     fn elapsed_secs(&self) -> u64 {
@@ -710,6 +918,32 @@ impl BrowserApp {
 
     fn webview_pid(&self) -> Option<u32> {
         self.pool.as_ref().and_then(WebView2Pool::browser_process_id)
+    }
+
+    fn current_metrics(&self) -> TitlebarMetrics {
+        if self.is_fullscreen {
+            return topbar::fullscreen_titlebar_metrics();
+        }
+        let mut metrics = match self.config.layout {
+            LayoutMode::ZenSidebar => {
+                topbar::zen_titlebar_metrics(sidebar::sidebar_width_logical(self.sidebar_collapsed))
+            }
+            LayoutMode::ClassicTop => {
+                classic_bar::classic_titlebar_metrics(self.window_width_logical, &self.tabs)
+            }
+        };
+        if !self.palette.is_open {
+            if self.menu_open {
+                if self.config.layout == LayoutMode::ZenSidebar {
+                    metrics.panel_left_inset_logical = MENU_PANEL_WIDTH;
+                } else {
+                    metrics.panel_right_inset_logical = MENU_PANEL_WIDTH;
+                }
+            } else if self.downloads_open {
+                metrics.panel_right_inset_logical = DOWNLOADS_PANEL_WIDTH;
+            }
+        }
+        metrics
     }
 
     fn unfocus_address_bar(&mut self) {
@@ -739,7 +973,7 @@ impl BrowserApp {
 
     fn current_viewport_bounds(&self) -> Option<ViewportBounds> {
         let hwnd = self.hwnd?;
-        let geom = client_geometry(hwnd, CHROME_HEIGHT + 2).ok()?;
+        let geom = client_geometry(hwnd, self.current_metrics()).ok()?;
         let rect = geom.viewport_rect();
         Some(ViewportBounds::new(
             rect.left,
@@ -747,6 +981,14 @@ impl BrowserApp {
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         ))
+    }
+
+    fn sync_active_webview_bounds_only(&self) {
+        if let (Some(ctrl), Some(hwnd)) = (self.active_controller.borrow().as_ref(), self.hwnd)
+            && let Ok(geom) = client_geometry(hwnd, self.current_metrics())
+        {
+            WebView2Engine::apply_controller_viewport(ctrl, geom.viewport_rect(), false);
+        }
     }
 
     fn persist_config(&self) {
@@ -850,7 +1092,7 @@ impl BrowserApp {
                     let snap = measure_browser_memory_tree(wv_pid);
                     info!(
                         trimmed_processes = trimmed,
-                        total_ram_mb = snap.total_megabytes(),
+                        app_ram_mb = snap.browser_megabytes(),
                         "Trimmed Windows Working Set off-thread"
                     );
                     let _ = tx.send(snap);
@@ -961,7 +1203,6 @@ impl BrowserApp {
             existing.apply_update(&update);
         } else {
             self.downloads.push(DownloadItem::from_update(&update));
-            self.sync_titlebar_hit_test();
         }
     }
 
@@ -1010,6 +1251,23 @@ impl BrowserApp {
                     self.anim.loading.finish(Instant::now());
                 }
             }
+            EngineEvent::FullScreenChanged(is_fs) => {
+                if tab_event.tab_id == active_id {
+                    self.set_fullscreen(is_fs);
+                }
+            }
+            EngineEvent::WebViewFocused => {
+                if self.address_focused {
+                    self.unfocus_address_bar();
+                    self.address_input = self.active_tab().display_url().to_owned();
+                }
+                if self.menu_open || self.downloads_open {
+                    self.menu_open = false;
+                    self.downloads_open = false;
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                }
+            }
             EngineEvent::Download(update) => {
                 self.handle_download_update(update);
             }
@@ -1023,6 +1281,7 @@ impl BrowserApp {
                     BrowserShortcut::NextTab => Message::NextTab,
                     BrowserShortcut::PrevTab => Message::PrevTab,
                     BrowserShortcut::BookmarkPage => Message::ToggleBookmarkActive,
+                    BrowserShortcut::ToggleFullscreen => Message::ToggleFullscreen,
                     BrowserShortcut::GoBack => Message::GoBack,
                     BrowserShortcut::GoForward => Message::GoForward,
                     BrowserShortcut::Reload => Message::Reload,
@@ -1037,6 +1296,7 @@ impl BrowserApp {
         let now_secs = self.elapsed_secs();
         self.palette.close();
         self.downloads_open = false;
+        self.menu_open = false;
         self.unfocus_address_bar();
 
         let mut tab = TabMeta::from_target(target);
@@ -1130,6 +1390,7 @@ impl BrowserApp {
 
         self.palette.close();
         self.downloads_open = false;
+        self.menu_open = false;
         self.unfocus_address_bar();
         self.tabs.push(restored);
         self.anim.trigger_tab_enter(new_id, Instant::now());
@@ -1163,6 +1424,7 @@ impl BrowserApp {
         self.active_index = idx.min(self.tabs.len().saturating_sub(1));
         self.palette.close();
         self.downloads_open = false;
+        self.menu_open = false;
         self.unfocus_address_bar();
         self.anim.loading.reset();
         self.active_tab_mut().touch(now);
@@ -1208,6 +1470,7 @@ impl BrowserApp {
         let now = self.elapsed_secs();
         self.palette.close();
         self.downloads_open = false;
+        self.menu_open = false;
         self.unfocus_address_bar();
         let tab_id = self.active_tab().id;
         self.active_tab_mut().set_target(target.clone());
@@ -1259,6 +1522,7 @@ impl BrowserApp {
 
     fn toggle_palette(&mut self) -> Task<Message> {
         self.downloads_open = false;
+        self.menu_open = false;
         self.unfocus_address_bar();
         if self.palette.is_open {
             self.palette.close();
@@ -1355,8 +1619,15 @@ impl BrowserApp {
             PaletteCommand::ToggleRamBadge => {
                 self.config.show_metrics_badge = !self.config.show_metrics_badge;
                 self.persist_config();
-                self.sync_titlebar_hit_test();
                 self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ToggleLayoutMode => {
+                let next = match self.config.layout {
+                    LayoutMode::ZenSidebar => LayoutMode::ClassicTop,
+                    LayoutMode::ClassicTop => LayoutMode::ZenSidebar,
+                };
+                self.set_layout_mode(next);
                 Task::none()
             }
             PaletteCommand::ToggleTheme => {
@@ -1415,8 +1686,10 @@ impl BrowserApp {
     }
 
     fn sync_active_webview(&mut self) {
-        let show_web =
-            !self.palette.is_open && !self.downloads_open && self.active_tab().target.is_web();
+        self.sync_titlebar_hit_test();
+        // Keep WebView2 LIVE and visible while `[•••]` Menu or Downloads panel is docked!
+        // Only hide WebView2 for the centered `Ctrl+K` Command Palette or native Internal pages.
+        let show_web = !self.palette.is_open && self.active_tab().target.is_web();
         let active_id = self.active_tab().id;
 
         if !show_web {
@@ -1437,14 +1710,7 @@ impl BrowserApp {
     }
 
     fn sync_titlebar_hit_test(&self) {
-        let show_downloads_btn = !self.downloads.is_empty() || self.downloads_open;
-        let layout = TopbarLayout::compute(
-            self.window_width_logical,
-            &self.tabs,
-            self.config.show_metrics_badge,
-            show_downloads_btn,
-        );
-        update_titlebar_metrics(layout.titlebar_metrics(&self.tabs));
+        update_titlebar_metrics(self.current_metrics());
     }
 
     fn attach_native_window_and_pool(&mut self, raw_hwnd: u64) {
@@ -1463,23 +1729,15 @@ impl BrowserApp {
             error!(?err, "DWM styling failed");
         }
 
-        let layout = TopbarLayout::compute(
-            self.window_width_logical,
-            &self.tabs,
-            self.config.show_metrics_badge,
-            false,
-        );
-        if let Err(err) = install_frameless_subclass(hwnd, layout.titlebar_metrics(&self.tabs), None)
-        {
+        let metrics = self.current_metrics();
+        if let Err(err) = install_frameless_subclass(hwnd, metrics, None) {
             error!(?err, "Failed to install Win32 frameless subclass");
         }
 
         let resize_ctrl = Rc::clone(&self.active_controller);
         set_resize_callback(Box::new(move |new_geom| {
             if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
-                let mut vp = new_geom.viewport_rect();
-                vp.top = (vp.top + 2).min(vp.bottom);
-                WebView2Engine::apply_controller_viewport(ctrl, vp, false);
+                WebView2Engine::apply_controller_viewport(ctrl, new_geom.viewport_rect(), false);
             }
         }));
 
@@ -1510,10 +1768,9 @@ impl BrowserApp {
         ));
 
         info!(
+            layout = ?self.config.layout,
             restored_tabs = self.tabs.len(),
-            renderer_limit = self.config.renderer_process_limit,
-            adblock_enabled = self.adblock.is_enabled(),
-            "Initialized native Win32/DWM window, SQLite WAL, AdblockEngine, and lazy WebView2Pool"
+            "Initialized Velo with dual layout, SQLite WAL, AdblockEngine, and lazy WebView2Pool"
         );
 
         if let PageTarget::Web(url) = self.active_tab().target.clone() {
@@ -1551,6 +1808,9 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
     if let Key::Named(named) = key {
         return match named {
             Named::Escape => Some(Message::EscapePressed),
+            Named::F11 if !modifiers.control() && !modifiers.alt() => {
+                Some(Message::ToggleFullscreen)
+            }
             Named::F5 if !modifiers.alt() => Some(Message::Reload),
             Named::ArrowLeft if modifiers.alt() && !modifiers.control() => Some(Message::GoBack),
             Named::ArrowRight if modifiers.alt() && !modifiers.control() => {
@@ -1572,9 +1832,12 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
         && modifiers.shift()
         && !modifiers.alt()
         && let Key::Character(ch) = key
-        && ch.as_str().eq_ignore_ascii_case("t")
     {
-        return Some(Message::ReopenClosedTab);
+        return match ch.as_str().to_ascii_lowercase().as_str() {
+            "t" => Some(Message::ReopenClosedTab),
+            "q" => Some(Message::Close),
+            _ => None,
+        };
     }
 
     if modifiers.control()
@@ -1585,10 +1848,13 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
         return match ch.as_str().to_ascii_lowercase().as_str() {
             "l" => Some(Message::FocusAddressBar),
             "k" => Some(Message::TogglePalette),
+            "b" => Some(Message::ToggleSidebar),
             "t" => Some(Message::NewTab),
             "w" => Some(Message::CloseActiveTab),
             "r" => Some(Message::Reload),
             "d" => Some(Message::ToggleBookmarkActive),
+            "j" => Some(Message::ToggleDownloadsPopover),
+            "," => Some(Message::NavigateCurrent(String::from("velo://settings"))),
             _ => None,
         };
     }

@@ -18,6 +18,7 @@ pub enum BrowserShortcut {
     NextTab,
     PrevTab,
     BookmarkPage,
+    ToggleFullscreen,
     GoBack,
     GoForward,
     Reload,
@@ -49,6 +50,8 @@ pub enum EngineEvent {
     TitleChanged(String),
     LoadStarted,
     LoadFinished,
+    FullScreenChanged(bool),
+    WebViewFocused,
     Shortcut(BrowserShortcut),
     Download(DownloadUpdate),
 }

@@ -32,23 +32,23 @@ pub struct DwmThemeConfig {
 }
 
 impl DwmThemeConfig {
-    /// Vercel / Geist Dark Mode: `#000000` backdrop, `#222222` crisp 1px border.
+    /// Zen Charcoal Dark Mode: `#1C1C1C` shell backdrop, `#2E2E2E` crisp 1px border.
     #[must_use]
     pub const fn geist_dark() -> Self {
         Self {
             dark_mode: true,
-            border_color: colorref(0x22, 0x22, 0x22),
-            caption_color: colorref(0x00, 0x00, 0x00),
+            border_color: colorref(0x2E, 0x2E, 0x2E),
+            caption_color: colorref(0x1C, 0x1C, 0x1C),
         }
     }
 
-    /// Vercel / Geist Light Mode: `#FFFFFF` backdrop, `#EAEAEA` crisp 1px border.
+    /// Zen Soft Light Mode: `#F2F2F2` shell backdrop, `#DCDCDC` crisp 1px border.
     #[must_use]
     pub const fn geist_light() -> Self {
         Self {
             dark_mode: false,
-            border_color: colorref(0xEA, 0xEA, 0xEA),
-            caption_color: colorref(0xFF, 0xFF, 0xFF),
+            border_color: colorref(0xDC, 0xDC, 0xDC),
+            caption_color: colorref(0xF2, 0xF2, 0xF2),
         }
     }
 }

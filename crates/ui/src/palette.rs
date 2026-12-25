@@ -7,7 +7,7 @@ use crate::theme::{
     FONT_MONO, FONT_SANS, GeistPalette, RADIUS, box_style, hairline_style, input_style,
     palette_row_style,
 };
-use iced::widget::{Id, Space, button, column, container, row, text, text_input};
+use iced::widget::{Id, Space, button, column, container, mouse_area, row, text, text_input};
 use iced::{Alignment, Color, Element, Length, Padding};
 use velo_core::{
     Bookmark, HistoryEntry, PageTarget, SearchEngine, TabId, TabMemoryState, TabMeta,
@@ -32,6 +32,7 @@ pub enum PaletteCommand {
     TogglePinCurrentTab,
     ReopenClosedTab,
     ToggleRamBadge,
+    ToggleLayoutMode,
     ToggleTheme,
     ClearHistory,
     NewTab,
@@ -42,7 +43,7 @@ pub enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::TrimMemoryNow,
         Self::SuspendInactiveTabs,
         Self::DiscardInactiveTabs,
@@ -53,6 +54,7 @@ impl PaletteCommand {
         Self::TogglePinCurrentTab,
         Self::ReopenClosedTab,
         Self::ToggleRamBadge,
+        Self::ToggleLayoutMode,
         Self::ToggleTheme,
         Self::ClearHistory,
         Self::NewTab,
@@ -75,6 +77,7 @@ impl PaletteCommand {
             Self::TogglePinCurrentTab => "Pin / Unpin Current Tab",
             Self::ReopenClosedTab => "Reopen Closed Tab",
             Self::ToggleRamBadge => "Toggle RAM Badge",
+            Self::ToggleLayoutMode => "Switch Layout (Zen Sidebar / Chrome Top)",
             Self::ToggleTheme => "Toggle Theme",
             Self::ClearHistory => "Clear Browsing History",
             Self::NewTab => "New Tab",
@@ -97,7 +100,8 @@ impl PaletteCommand {
             Self::OpenDownloads => "Popover",
             Self::TogglePinCurrentTab => "Protect tab",
             Self::ReopenClosedTab => "Ctrl+Shift+T",
-            Self::ToggleRamBadge => "Topbar metric",
+            Self::ToggleRamBadge => "App RAM metric",
+            Self::ToggleLayoutMode => "Sidebar / Top tabs",
             Self::ToggleTheme => "Dark / Light",
             Self::ClearHistory => "SQLite",
             Self::NewTab => "Ctrl+T",
@@ -405,9 +409,18 @@ pub fn view<'a>(
 
     container(
         column![
-            Space::new().height(Length::Fixed(slide_top)),
-            modal,
-            Space::new().height(Length::Fill),
+            mouse_area(Space::new().width(Length::Fill).height(Length::Fixed(slide_top)))
+                .on_press(Message::EscapePressed),
+            row![
+                mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::EscapePressed),
+                modal,
+                mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::EscapePressed),
+            ]
+            .width(Length::Fill),
+            mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::EscapePressed),
         ]
         .width(Length::Fill)
         .align_x(Alignment::Center),
