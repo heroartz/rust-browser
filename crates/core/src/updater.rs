@@ -4,8 +4,9 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-/// Default automatic update check interval (12 hours) to respect anonymous GitHub API rate limits.
-pub const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: i64 = 12 * 60 * 60;
+/// Default automatic update check interval (4 hours) — paired with `ETag` / `304 Not Modified`
+/// so periodic background checks consume zero GitHub API quota when no new release exists.
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_SECS: i64 = 4 * 60 * 60;
 
 /// Parsed Semantic Version (`MAJOR.MINOR.PATCH[-PRERELEASE]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +122,9 @@ pub struct UpdateCache {
     pub last_checked_unix: i64,
     pub dismissed_version: Option<String>,
     pub latest_release: Option<UpdateReleaseInfo>,
+    /// HTTP `ETag` returned by GitHub Releases API (`If-None-Match` -> `304 Not Modified`).
+    #[serde(default)]
+    pub etag: Option<String>,
 }
 
 impl UpdateCache {
@@ -154,6 +158,8 @@ impl UpdateCache {
 pub enum UpdateCheckOutcome {
     UpdateAvailable(UpdateReleaseInfo),
     UpToDate,
+    /// HTTP `304 Not Modified` returned for a matching `If-None-Match` ETag (zero quota burn).
+    NotModified,
     NoReleases,
     RateLimited,
     Failed(String),
@@ -186,6 +192,7 @@ pub fn parse_github_release_response(
     current_version: &str,
 ) -> UpdateCheckOutcome {
     match status_code {
+        304 => return UpdateCheckOutcome::NotModified,
         404 => return UpdateCheckOutcome::NoReleases,
         403 | 429 => return UpdateCheckOutcome::RateLimited,
         200 => {}
@@ -405,7 +412,11 @@ mod tests {
     }
 
     #[test]
-    fn handles_404_rate_limit_and_invalid_json_gracefully() {
+    fn handles_304_404_rate_limit_and_invalid_json_gracefully() {
+        assert_eq!(
+            parse_github_release_response(304, "", "1.1.0"),
+            UpdateCheckOutcome::NotModified
+        );
         assert_eq!(
             parse_github_release_response(404, "", "0.1.0"),
             UpdateCheckOutcome::NoReleases
@@ -429,6 +440,7 @@ mod tests {
         let mut cache = UpdateCache {
             last_checked_unix: 1000,
             dismissed_version: None,
+            etag: Some(String::from("W/\"abc123\"")),
             latest_release: Some(UpdateReleaseInfo {
                 version: String::from("0.2.0"),
                 tag_name: String::from("v0.2.0"),
@@ -449,6 +461,9 @@ mod tests {
 
         cache.dismissed_version = Some(String::from("0.2.0"));
         assert!(cache.active_update("0.1.0").is_none());
+        // A newer release (0.3.0) automatically re-surfaces even though 0.2.0 was dismissed.
+        cache.latest_release.as_mut().expect("rel").version = String::from("0.3.0");
+        assert!(cache.active_update("0.1.0").is_some());
     }
 
     #[test]

@@ -11,7 +11,7 @@ members = [
 default-members = ["crates/ui"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -56,8 +56,8 @@ raw-window-handle = { version = "0.6", features = ["std"] }
 wry = { version = "0.58", default-features = false, features = ["devtools"] }
 webview2-com = "0.39"
 
-# GPU-Accelerated Native UI (DX12 via wgpu + crisp vector SVG icons)
-iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "svg", "tokio"] }
+# Native UI (tiny-skia software backend by default to eliminate Dual-GPU/VRAM contention with WebView2; wgpu DX12 fallback)
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wgpu", "crisp", "svg", "tokio"] }
 
 # Ad blocking & local SQLite persistence (Stage 4)
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }

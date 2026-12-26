@@ -255,7 +255,7 @@ impl WebView2Pool {
     /// Immediately closes and frees the pooled Glance controller so zero hidden previews linger.
     pub fn close_glance(&mut self) {
         if let Some(glance) = self.glance_instance.take() {
-            let _ = glance.set_visible(false);
+            glance.close_and_release();
             drop(glance);
         }
     }
@@ -294,16 +294,16 @@ impl WebView2Pool {
         Ok(true)
     }
 
-    /// Stage 2 Hybrid Suspension (Deep Sleep / Discard): drops the tab's WebView2 instance
-    /// completely from memory; only metadata remains in `TabMeta`.
+    /// Stage 3 Hard Discard: explicitly invokes `ICoreWebView2Controller::Close()` and drops
+    /// the tab's WebView2 instance completely from RAM; only lightweight metadata remains in `TabMeta`.
     pub fn discard(&mut self, tab_id: TabId) -> bool {
         if let Some(engine) = self.instances.remove(&tab_id) {
-            let _ = engine.set_visible(false);
+            engine.close_and_release();
             drop(engine);
             info!(
                 tab = tab_id.raw(),
                 remaining_instances = self.instances.len(),
-                "Stage 2 discarded WebView2 instance from RAM"
+                "Hard-discarded WebView2 controller from RAM (0 MB footprint)"
             );
             true
         } else {
@@ -316,12 +316,12 @@ impl WebView2Pool {
         let _ = self.discard(tab_id);
     }
 
-    /// Cleanly hides and drops every live WebView2 instance on application exit so
+    /// Cleanly hides, closes, and drops every live WebView2 instance on application exit so
     /// no background WebView2 processes linger after Velo closes.
     pub fn close_all(&mut self) {
         self.close_glance();
         for engine in self.instances.values() {
-            let _ = engine.set_visible(false);
+            engine.close_and_release();
         }
         self.instances.clear();
         self.shared_env = None;

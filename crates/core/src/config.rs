@@ -110,7 +110,7 @@ impl Default for SuspensionPolicy {
 
 impl SuspensionPolicy {
     /// Aggressive low-hardware ("Patates PC" / Eco) suspension budgets:
-    /// 45s soft sleep, 5m discard, max 5 live WebView2 tabs, 700 MB pressure ceiling.
+    /// 45s soft sleep, 5m discard, max 4 live WebView2 tabs, 700 MB pressure ceiling.
     #[must_use]
     pub const fn eco_effective(self) -> Self {
         let soft = if self.soft_suspend_after_secs < 45 {
@@ -123,10 +123,10 @@ impl SuspensionPolicy {
         } else {
             5 * 60
         };
-        let max_live = if self.max_live_tabs < 5 {
+        let max_live = if self.max_live_tabs < 4 {
             self.max_live_tabs
         } else {
-            5
+            4
         };
         let ram_cap = if self.ram_pressure_mb < 700 {
             self.ram_pressure_mb
@@ -269,16 +269,33 @@ impl AppConfig {
         }
     }
 
-    /// Effective WebView2 renderer process cap (`1` in Eco mode, user setting otherwise).
+    /// Effective WebView2 renderer process cap (`2` in Eco mode, user setting otherwise).
     #[must_use]
     pub const fn effective_renderer_limit(&self, hardware_is_low_spec: bool) -> u32 {
-        if self.is_eco_active(hardware_is_low_spec) || self.renderer_process_limit < 1 {
-            1
+        if self.is_eco_active(hardware_is_low_spec) {
+            if self.renderer_process_limit == 1 {
+                1
+            } else {
+                2
+            }
+        } else if self.renderer_process_limit < 1 {
+            2
         } else if self.renderer_process_limit > 8 {
             8
         } else {
             self.renderer_process_limit
         }
+    }
+
+    /// Derives an isolated Private/Incognito configuration that strictly preserves
+    /// the user's UI preferences (`layout`, `theme`, `performance_profile`, `adblock_enabled`,
+    /// `search_engine`, `sidebar_width`) while disabling session restore and background updates.
+    #[must_use]
+    pub fn inherit_for_private(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.startup_behavior = StartupBehavior::NewTab;
+        cloned.auto_check_updates = false;
+        cloned
     }
 }
 
@@ -335,7 +352,7 @@ mod tests {
         assert_eq!(policy.discard_after_secs, 1200);
         let eco = policy.eco_effective();
         assert_eq!(eco.soft_suspend_after_secs, 45);
-        assert_eq!(eco.max_live_tabs, 5);
+        assert_eq!(eco.max_live_tabs, 4);
     }
 
     #[test]
@@ -345,5 +362,26 @@ mod tests {
         assert_eq!(cfg.homepage, "velo://newtab");
         assert!(cfg.is_eco_active(true));
         assert!(!cfg.is_eco_active(false));
+        assert_eq!(cfg.effective_renderer_limit(true), 2);
+    }
+
+    #[test]
+    fn private_window_inherits_classic_top_layout_and_ui_preferences() {
+        let user_cfg = AppConfig {
+            layout: LayoutMode::ClassicTop,
+            theme: ThemeMode::Light,
+            performance_profile: PerformanceProfile::Eco,
+            startup_behavior: StartupBehavior::RestoreSession,
+            show_bookmarks_bar: true,
+            ..AppConfig::default()
+        };
+
+        let private_cfg = user_cfg.inherit_for_private();
+        assert_eq!(private_cfg.layout, LayoutMode::ClassicTop);
+        assert_eq!(private_cfg.theme, ThemeMode::Light);
+        assert_eq!(private_cfg.performance_profile, PerformanceProfile::Eco);
+        assert!(private_cfg.show_bookmarks_bar);
+        assert_eq!(private_cfg.startup_behavior, StartupBehavior::NewTab);
+        assert!(!private_cfg.auto_check_updates);
     }
 }

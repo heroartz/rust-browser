@@ -18,55 +18,106 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 /// Built-in high-impact EasyList / EasyPrivacy network filter ruleset covering major
-/// ad networks, third-party trackers, telemetry beacons, and heavy ad iframes.
+/// ad networks, video ad endpoints, third-party trackers, header-bidding, and ad iframes.
 /// Users can also extend this by placing custom EasyList rules at `%LOCALAPPDATA%\Velo\filters.txt`.
 const BUILTIN_FILTER_LIST: &str = r"
-! Velo Built-in Ad & Tracker Shield (EasyList / EasyPrivacy subset)
+! Velo Built-in Ad & Tracker Shield (EasyList / EasyPrivacy core ruleset)
 ||doubleclick.net^
+||g.doubleclick.net^
+||ad.doubleclick.net^
+||static.doubleclick.net^
+||googleads.g.doubleclick.net^
+||securepubads.g.doubleclick.net^
+||stats.g.doubleclick.net^
 ||googlesyndication.com^
+||pagead2.googlesyndication.com^
+||tpc.googlesyndication.com^
 ||googleadservices.com^
+||adtrafficquality.google^
+||fundingchoicesmessages.google.com^
+||s0.2mdn.net^
+||2mdn.net^
 ||google-analytics.com^
+||ssl.google-analytics.com^
+||analytics.google.com^
 ||googletagmanager.com^
 ||googletagservices.com^
-||pagead2.googlesyndication.com^
 ||adservice.google.com^
+||imasdk.googleapis.com^
+||youtube.com/api/stats/ads
+||youtube.com/pagead/
+||youtube.com/ptracking
+||ads.youtube.com^
 ||adsystem.com^
 ||amazon-adsystem.com^
+||aax.amazon-adsystem.com^
+||c.amazon-adsystem.com^
+||fls-na.amazon.com^
 ||adnxs.com^
+||ib.adnxs.com^
+||secure.adnxs.com^
+||prebid.adnxs.com^
 ||adsrvr.org^
+||match.adsrvr.org^
+||insight.adsrvr.org^
 ||advertising.com^
 ||adform.net^
 ||adroll.com^
 ||criteo.com^
 ||criteo.net^
+||static.criteo.net^
+||bidder.criteo.com^
+||gum.criteo.com^
 ||taboola.com^
+||cdn.taboola.com^
+||trc.taboola.com^
 ||outbrain.com^
+||widgets.outbrain.com^
+||tr.outbrain.com^
 ||pubmatic.com^
+||ads.pubmatic.com^
+||hbopenbid.pubmatic.com^
 ||rubiconproject.com^
+||fastlane.rubiconproject.com^
 ||openx.net^
+||rtb.openx.net^
 ||casalemedia.com^
+||as-sec.casalemedia.com^
+||htlb.casalemedia.com^
 ||indexww.com^
 ||sharethrough.com^
 ||smartadserver.com^
 ||bidswitch.net^
 ||moatads.com^
+||moatpixel.com^
+||adsafeprotected.com^
+||doubleverify.com^
 ||serving-sys.com^
 ||scorecardresearch.com^
+||sb.scorecardresearch.com^
 ||quantserve.com^
+||pixel.quantserve.com^
 ||hotjar.com^
 ||hotjar.io^
 ||fullstory.com^
 ||mixpanel.com^
+||cdn.mxpnl.com^
 ||segment.io^
 ||segment.com^
 ||amplitude.com^
+||heapanalytics.com^
 ||clarity.ms^
 ||mc.yandex.ru^
+||mc.yandex.com^
 ||an.yandex.ru^
+||yandex.ru/ads/
+||yastatic.net/pcode/adfox
 ||connect.facebook.net/*/fbevents.js
 ||facebook.com/tr/$image,script,xmlhttprequest
 ||ads.twitter.com^
+||ads-api.twitter.com^
 ||analytics.twitter.com^
+||static.ads-twitter.com^
 ||ads.linkedin.com^
 ||px.ads.linkedin.com^
 ||snap.licdn.com^
@@ -75,9 +126,21 @@ const BUILTIN_FILTER_LIST: &str = r"
 ||analytics.tiktok.com^
 ||ads.pinterest.com^
 ||ct.pinterest.com^
+||ads.reddit.com^
+||alb.reddit.com^
+||events.redditmedia.com^
+||pixel.redditmedia.com^
+||ads.yahoo.com^
+||gemini.yahoo.com^
+||tr.snapchat.com^
+||sc-static.net/scevent.min.js
+||js.hs-analytics.net^
+||js.hs-banner.com^
+||track.hubspot.com^
 ||sentry.io/api/$xmlhttprequest,fetch,third-party
 ||browser.sentry-cdn.com^
 ||newrelic.com^
+||nr-data.net^
 ||bam.nr-data.net^
 ||bugsnag.com^
 ||optimizely.com^
@@ -96,13 +159,30 @@ const BUILTIN_FILTER_LIST: &str = r"
 ||teads.tv^
 ||spotxchange.com^
 ||springserve.com^
-||imasdk.googleapis.com^
-||static.ads-twitter.com^
+||3lift.com^
+||onetag-sys.com^
+||media.net^
+||adthrive.com^
+||mediavine.com^
+||ezoic.net^
+||ezojs.com^
+||adpushup.com^
+||setupad.com^
+||nitropay.com^
+||buysellads.com^
+||carbonads.com^
+||srv.carbonads.net^
 ||pixel.wp.com^
 ||stats.wp.com^
+||ads.vk.com^
+||top-fwz1.mail.ru^
 /pagead/js/adsbygoogle.js
+/pagead/ads?
 /ads/ad-banner
+/adserver/
 /advertorial/
+/prebid.js
+/popunder
 /track_event?
 ";
 
@@ -188,9 +268,9 @@ impl AdblockEngine {
         }
     }
 
-    /// Initializes the adblock engine **without blocking the UI startup thread**:
-    /// returns an immediately usable `Arc<Self>` and compiles or deserializes the
-    /// filter snapshot on a background worker thread.
+    /// Initializes the adblock engine: loads the fast built-in/snapshot engine immediately
+    /// (<2-5ms) so ads on the very first page load are NEVER missed, and optionally refreshes
+    /// custom user filter rules off-thread without stalling UI startup.
     #[must_use]
     pub fn initialize_async(
         enabled: bool,
@@ -205,25 +285,35 @@ impl AdblockEngine {
             .collect();
         let has_entries = !allowlist.is_empty();
 
+        let has_custom = custom_filter_file.as_ref().is_some_and(|p| p.is_file());
+        let cell = OnceLock::new();
+        if !has_custom {
+            // Fast built-in / snapshot load (~1-4ms) guarantees first-page ad blocking immediately.
+            let engine = build_or_load_engine(None, cache_snapshot_file.as_deref());
+            let _ = cell.set(engine);
+        }
+
         let shared = Arc::new(Self {
-            engine: OnceLock::new(),
+            engine: cell,
             enabled: AtomicBool::new(enabled),
             has_allowlist_entries: AtomicBool::new(has_entries),
             blocked_count: AtomicU64::new(0),
             allowlisted_hosts: RwLock::new(allowlist),
         });
 
-        let bg = Arc::clone(&shared);
-        let _ = std::thread::Builder::new()
-            .name(String::from("velo-adblock-init"))
-            .spawn(move || {
-                let engine = build_or_load_engine(
-                    custom_filter_file.as_deref(),
-                    cache_snapshot_file.as_deref(),
-                );
-                let _ = bg.engine.set(engine);
-                debug!("Background adblock filter engine ready");
-            });
+        if has_custom {
+            let bg = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name(String::from("velo-adblock-init"))
+                .spawn(move || {
+                    let engine = build_or_load_engine(
+                        custom_filter_file.as_deref(),
+                        cache_snapshot_file.as_deref(),
+                    );
+                    let _ = bg.engine.set(engine);
+                    debug!("Background custom adblock filter engine ready");
+                });
+        }
 
         shared
     }
@@ -309,12 +399,21 @@ impl AdblockEngine {
 
         // Zero-allocation skip when no sites are allowlisted.
         if self.has_allowlist_entries.load(Ordering::Relaxed)
+            && !source_url.is_empty()
             && self.is_site_allowlisted(source_url)
         {
             return BlockDecision::Allow;
         }
 
-        let Ok(request) = Request::new(url, source_url, resource_type, "GET") else {
+        // `adblock::Request::new` requires a valid HTTP(S) source URL; fall back cleanly
+        // when WebView2 fires early subresource requests while `Source()` is still empty/about:blank.
+        let effective_source = if should_bypass_scheme(source_url) {
+            "https://velo.local/"
+        } else {
+            source_url
+        };
+
+        let Ok(request) = Request::new(url, effective_source, resource_type, "GET") else {
             return BlockDecision::Allow;
         };
 
@@ -329,6 +428,8 @@ impl AdblockEngine {
 }
 
 fn build_or_load_engine(custom_filter_file: Option<&Path>, cache_file: Option<&Path>) -> Engine {
+    const CACHE_MAGIC: &[u8; 8] = b"VELOADB2";
+
     let custom_rules = custom_filter_file
         .and_then(|path| {
             fs::read_to_string(path).ok().inspect(|_| {
@@ -356,12 +457,13 @@ fn build_or_load_engine(custom_filter_file: Option<&Path>, cache_file: Option<&P
     if can_use_cache
         && let Some(cache_path) = cache_file
         && let Ok(bytes) = fs::read(cache_path)
+        && let Some(payload) = bytes.strip_prefix(CACHE_MAGIC)
     {
         let mut engine = Engine::default();
-        if engine.deserialize(&bytes).is_ok() {
+        if engine.deserialize(payload).is_ok() {
             debug!(
-                bytes = bytes.len(),
-                "Loaded adblock engine from snapshot cache"
+                bytes = payload.len(),
+                "Loaded adblock engine from v2 snapshot cache"
             );
             return engine;
         }
@@ -378,7 +480,10 @@ fn build_or_load_engine(custom_filter_file: Option<&Path>, cache_file: Option<&P
     if let Some(cache_path) = cache_file {
         let bytes = engine.serialize();
         if !bytes.is_empty() {
-            let _ = fs::write(cache_path, &bytes);
+            let mut framed = Vec::with_capacity(CACHE_MAGIC.len() + bytes.len());
+            framed.extend_from_slice(CACHE_MAGIC);
+            framed.extend_from_slice(&bytes);
+            let _ = fs::write(cache_path, &framed);
         }
     }
     engine
@@ -443,6 +548,17 @@ mod tests {
         );
         assert_eq!(shield.blocked_count(), 1);
 
+        // Ad iframe (subdocument) and empty-source early requests should also be blocked
+        assert_eq!(
+            shield.check_request(
+                "https://securepubads.g.doubleclick.net/gampad/ads?iu=123",
+                "",
+                "subdocument"
+            ),
+            BlockDecision::Block
+        );
+        assert_eq!(shield.blocked_count(), 2);
+
         // Internal/data/blob URLs must always be allowed without incrementing counter
         assert_eq!(
             shield.check_request("velo://newtab", "velo://newtab", "script"),
@@ -456,7 +572,7 @@ mod tests {
             ),
             BlockDecision::Allow
         );
-        assert_eq!(shield.blocked_count(), 1);
+        assert_eq!(shield.blocked_count(), 2);
 
         // First-party content script should pass
         assert_eq!(

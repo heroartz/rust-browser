@@ -12,7 +12,9 @@ use crate::theme::{
     FONT_MONO, FONT_SANS, GeistPalette, box_style, hairline_style, icon_button_style, input_style,
     palette_row_style, pill_button_style,
 };
-use iced::widget::{Id, Space, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{
+    Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+};
 use iced::{Alignment, Color, Element, Length};
 use velo_core::{
     Bookmark, SplitOrientation, SplitPane, SplitViewState, TabGroup, TabGroupColor, TabMeta,
@@ -25,7 +27,103 @@ pub const FIND_BAR_HEIGHT: i32 = 38;
 pub const GLANCE_BAR_HEIGHT: i32 = 36;
 pub const SPLIT_BAR_HEIGHT: i32 = 28;
 pub const BOOKMARKS_BAR_HEIGHT: i32 = 28;
+pub const UPDATE_BANNER_HEIGHT: i32 = 34;
 pub const FIND_INPUT_ID: &str = "velo_find_input";
+
+/// Renders a minimalist, zero-Z-order-conflict single-line automatic update bar
+/// positioned directly above the WebView2 viewport (visible in both Classic Top and Zen Sidebar).
+#[must_use]
+pub fn update_banner(
+    palette: GeistPalette,
+    version: &str,
+    can_install: bool,
+    installing: bool,
+    download_percent: Option<u8>,
+) -> Element<'_, Message> {
+    let status_label = if installing {
+        match download_percent {
+            Some(pct) if pct < 100 => format!("Velo v{version} indiriliyor... %{pct}"),
+            Some(_) => format!("Velo v{version} SHA-256 doğrulanıyor..."),
+            None => format!("Velo v{version} hazırlanıyor..."),
+        }
+    } else {
+        format!("Velo v{version} hazır")
+    };
+
+    let primary_label = if installing {
+        "Yükleniyor..."
+    } else if can_install {
+        "Güncelle"
+    } else {
+        "İndir"
+    };
+
+    let primary_btn = button(
+        text(primary_label)
+            .size(11.5)
+            .font(FONT_SANS)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Shrink)
+    .padding([3, 10])
+    .on_press_maybe((!installing).then_some(if can_install {
+        Message::InstallVerifiedUpdate
+    } else {
+        Message::OpenUpdateDownload
+    }))
+    .style(move |_, status| pill_button_style(palette, true, status));
+
+    let notes_btn = button(
+        text("Notlar")
+            .size(11.5)
+            .font(FONT_SANS)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Shrink)
+    .padding([3, 9])
+    .on_press(Message::OpenUpdateDownload)
+    .style(move |_, status| pill_button_style(palette, false, status));
+
+    let close_btn = button(
+        text("Kapat")
+            .size(11.5)
+            .font(FONT_SANS)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Shrink)
+    .padding([3, 8])
+    .on_press(Message::DismissUpdateNotification)
+    .style(move |_, status| icon_button_style(palette, status));
+
+    column![
+        container(
+            row![
+                icons::view(Icon::Upload, 13.0, palette.accent_blue),
+                text(status_label)
+                    .size(12)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::None),
+                primary_btn,
+                notes_btn,
+                close_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding([0, 12]),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed((UPDATE_BANNER_HEIGHT - 1) as f32))
+        .align_y(Alignment::Center)
+        .style(move |_| box_style(palette.bg_elevated, Color::TRANSPARENT, 0.0, 0.0)),
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .style(move |_| hairline_style(palette)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(UPDATE_BANNER_HEIGHT as f32))
+    .into()
+}
 
 /// Renders the ultra-slim Chrome-style Bookmarks Bar (`Ctrl+Shift+B`).
 #[must_use]
@@ -34,22 +132,27 @@ pub fn bookmarks_bar(palette: GeistPalette, bookmarks: &[Bookmark]) -> Element<'
 
     for bm in bookmarks.iter().take(12) {
         let label = short_label(&bm.title, 20);
-        let url = bm.url.clone();
+        let url_click = bm.url.clone();
+        let url_mid = bm.url.clone();
         strip = strip.push(
-            button(
-                row![
-                    icons::view(Icon::Globe, 11.5, palette.text_secondary),
-                    text(label)
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
+            mouse_area(
+                button(
+                    row![
+                        icons::view(Icon::Globe, 11.5, palette.text_secondary),
+                        text(label)
+                            .size(11.5)
+                            .font(FONT_SANS)
+                            .color(palette.text_primary)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .on_press(Message::NavigateCurrent(url_click))
+                .style(move |_, status| icon_button_style(palette, status)),
             )
-            .padding([3, 8])
-            .on_press(Message::NavigateCurrent(url))
-            .style(move |_, status| icon_button_style(palette, status)),
+            .on_middle_press(Message::OpenUrlInNewTab(url_mid)),
         );
     }
 

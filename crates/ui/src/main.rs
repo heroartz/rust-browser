@@ -19,7 +19,8 @@ use app::{BrowserApp, LaunchOptions, set_launch_options, set_single_instance_rx}
 use iced::futures::channel::mpsc;
 use iced::{Size, window};
 use tracing_subscriber::EnvFilter;
-use velo_storage::StoragePaths;
+use velo_core::{LayoutMode, PerformanceProfile};
+use velo_storage::{StoragePaths, VeloDatabase};
 use velo_win_platform::single_instance::{SingleInstanceOutcome, acquire_or_forward};
 use velo_win_platform::system::{
     SystemHardwareProfile, install_crash_log_panic_hook, is_webview2_runtime_installed,
@@ -28,12 +29,22 @@ use velo_win_platform::system::{
 
 fn parse_launch_options() -> LaunchOptions {
     let mut opts = LaunchOptions::default();
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--portable" => opts.portable = true,
             "--fresh" => opts.fresh = true,
             "--reset-profile" => opts.reset_profile = true,
             "--private" | "--incognito" => opts.in_private = true,
+            "--layout" => {
+                if let Some(val) = args.next() {
+                    opts.layout_override = match val.to_ascii_lowercase().as_str() {
+                        "classic" | "chrome" => Some(LayoutMode::ClassicTop),
+                        "zen" | "sidebar" => Some(LayoutMode::ZenSidebar),
+                        _ => None,
+                    };
+                }
+            }
             other if !other.starts_with('-') && opts.initial_url.is_none() => {
                 opts.initial_url = Some(other.to_owned());
             }
@@ -89,10 +100,25 @@ fn main() -> iced::Result {
         install_crash_log_panic_hook(paths.logs_dir);
     }
 
-    // 4. Configure DX12 backend + low-power GPU hint on low-spec ("Patates PC") hardware.
+    // 4. Eliminate Dual-GPU/VRAM contention with WebView2:
+    // Prefer `tiny-skia` software renderer by default (Auto / Eco / low-spec hardware).
+    // Because Velo performs 0 idle redraws, static browser chrome uses ~0% CPU while leaving
+    // 100% of GPU/VRAM budget to WebView2! Users on Standard profile or overriding `ICED_BACKEND`
+    // can still run hardware-accelerated DX12 (`wgpu`).
     let hw = SystemHardwareProfile::detect();
+    let saved_profile = StoragePaths::existing_database_file(launch_opts.portable)
+        .and_then(|db_path| VeloDatabase::open_read_only(&db_path).ok())
+        .and_then(|db| db.load_config().ok().flatten())
+        .map_or(PerformanceProfile::Auto, |c| c.performance_profile);
+    let prefer_tiny_skia = matches!(
+        saved_profile,
+        PerformanceProfile::Auto | PerformanceProfile::Eco
+    ) || hw.is_low_spec;
     // SAFETY: Called on main thread at startup before iced/wgpu worker threads are spawned.
     unsafe {
+        if std::env::var_os("ICED_BACKEND").is_none() && prefer_tiny_skia {
+            std::env::set_var("ICED_BACKEND", "tiny-skia");
+        }
         if std::env::var_os("WGPU_BACKEND").is_none() {
             std::env::set_var("WGPU_BACKEND", "dx12");
         }

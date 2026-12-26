@@ -85,6 +85,7 @@ pub enum EngineEvent {
         active_match: u32,
         total_matches: u32,
     },
+    AdBlocked,
     WebViewFocused,
     Shortcut(BrowserShortcut),
     Download(DownloadUpdate),

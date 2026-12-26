@@ -21,6 +21,7 @@ pub enum Icon {
     Settings,
     Search,
     Globe,
+    Star,
     StarFilled,
     Shield,
     ShieldOff,
@@ -55,7 +56,7 @@ pub enum Icon {
     ChevronDown,
 }
 
-const ICON_COUNT: usize = 42;
+const ICON_COUNT: usize = 43;
 
 const ALL_ICONS: [Icon; ICON_COUNT] = [
     Icon::ArrowLeft,
@@ -68,6 +69,7 @@ const ALL_ICONS: [Icon; ICON_COUNT] = [
     Icon::Settings,
     Icon::Search,
     Icon::Globe,
+    Icon::Star,
     Icon::StarFilled,
     Icon::Shield,
     Icon::ShieldOff,
@@ -125,6 +127,7 @@ impl Icon {
             Self::Settings => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.5M8 12.5V14M3.8 3.8l1 1M11.2 11.2l1 1M2 8h1.5M12.5 8H14M3.8 12.2l1-1M11.2 4.8l1-1"/></svg>"#,
             Self::Search => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.2" cy="7.2" r="4.2"/><path d="M13.5 13.5l-3.1-3.1"/></svg>"#,
             Self::Globe => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11"/><path d="M8 2.5a8.5 8.5 0 0 1 0 11a8.5 8.5 0 0 1 0-11z"/></svg>"#,
+            Self::Star => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2z"/></svg>"#,
             Self::StarFilled => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="white" stroke="white" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2z"/></svg>"#,
             Self::Shield => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4.2v3.6c0 3 2.1 5.3 5 6.2 2.9-.9 5-3.2 5-6.2V4.2L8 2z"/></svg>"#,
             Self::ShieldOff => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4.2v3.6c0 3 2.1 5.3 5 6.2 2.9-.9 5-3.2 5-6.2V4.2L8 2z"/><path d="M3 3l10 10"/></svg>"#,

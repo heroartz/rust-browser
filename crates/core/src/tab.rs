@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn stage3_discards_lru_when_exceeding_eco_live_tab_budget() {
-        let policy = SuspensionPolicy::default().eco_effective(); // max_live_tabs = 5
+        let policy = SuspensionPolicy::default().eco_effective(); // max_live_tabs = 4
         let mut tabs = Vec::new();
         for i in 0..7_u64 {
             let mut t = TabMeta::new(format!("https://site{i}.example.com"));
@@ -324,13 +324,27 @@ mod tests {
             tabs.push(t);
         }
         let active_id = tabs[6].id;
-        // Elapsed only 10s (below soft-suspend), but 7 live > 5 cap -> 2 oldest evicted.
+        // Elapsed only 10s (below soft-suspend), but 7 live > 4 cap -> 3 oldest evicted.
         let actions = evaluate_suspension_with_pressure(&tabs, Some(active_id), 116, policy, 400);
         assert_eq!(
             actions,
             vec![
                 SuspensionAction::Discard(tabs[0].id),
                 SuspensionAction::Discard(tabs[1].id),
+                SuspensionAction::Discard(tabs[2].id),
+            ]
+        );
+
+        // Both Split View panes stay protected from hard discard even when oldest.
+        let split_visible = [tabs[0].id, tabs[6].id];
+        let actions_split =
+            evaluate_suspension_for_visible(&tabs, &split_visible, 116, policy, 400);
+        assert_eq!(
+            actions_split,
+            vec![
+                SuspensionAction::Discard(tabs[1].id),
+                SuspensionAction::Discard(tabs[2].id),
+                SuspensionAction::Discard(tabs[3].id),
             ]
         );
     }

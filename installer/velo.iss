@@ -2,7 +2,7 @@
 ; Synchronized with workspace Cargo.toml version via `/DAppVersion=X.Y.Z` (or fallback below).
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 
 #ifndef BinaryPath
@@ -45,7 +45,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-RestartApplications=no
+RestartApplications=yes
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} Installer
@@ -90,7 +90,7 @@ Root: HKA; Subkey: "Software\Classes\VeloURL\DefaultIcon"; ValueType: string; Va
 Root: HKA; Subkey: "Software\Classes\VeloURL\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall runasoriginaluser
 
 [Code]
 const

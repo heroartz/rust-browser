@@ -9,10 +9,11 @@ use std::mem::size_of;
 use std::path::Path;
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows_core::{HSTRING, PCWSTR};
 
@@ -40,14 +41,32 @@ pub fn https_get_json(
     user_agent: &str,
     timeout_ms: i32,
 ) -> Result<(u16, String), String> {
+    let (status, body, _etag) = https_get_json_with_etag(host, path, user_agent, None, timeout_ms)?;
+    Ok((status, body))
+}
+
+/// Performs an HTTPS `GET` with optional `If-None-Match` ETag header and returns
+/// `(http_status_code, utf8_body, response_etag)`. A `304 Not Modified` response
+/// burns zero GitHub API rate-limit quota and returns an empty body.
+pub fn https_get_json_with_etag(
+    host: &str,
+    path: &str,
+    user_agent: &str,
+    if_none_match: Option<&str>,
+    timeout_ms: i32,
+) -> Result<(u16, String, Option<String>), String> {
     let ua_w = HSTRING::from(user_agent);
     let host_w = HSTRING::from(host);
     let path_w = HSTRING::from(path);
     let verb_w = HSTRING::from("GET");
-    let headers_wide: Vec<u16> =
-        "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
-            .encode_utf16()
-            .collect();
+    let mut header_str =
+        String::from("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        header_str.push_str("If-None-Match: ");
+        header_str.push_str(etag);
+        header_str.push_str("\r\n");
+    }
+    let headers_wide: Vec<u16> = header_str.encode_utf16().collect();
 
     // SAFETY: All HSTRING pointers remain valid for the duration of each WinHTTP call,
     // and every non-null handle is wrapped in `WinHttpHandle` for RAII cleanup.
@@ -115,6 +134,34 @@ pub fn https_get_json(
         )
         .map_err(|e| format!("WinHttpQueryHeaders failed: {e}"))?;
 
+        // Extract optional `ETag` response header for subsequent `If-None-Match` requests.
+        let mut etag_buf = [0_u16; 128];
+        let mut etag_bytes = (etag_buf.len() * size_of::<u16>()) as u32;
+        let response_etag = if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_ETAG,
+            PCWSTR::null(),
+            Some(etag_buf.as_mut_ptr().cast::<c_void>()),
+            &raw mut etag_bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && etag_bytes > 0
+        {
+            let wide_len = (etag_bytes as usize) / size_of::<u16>();
+            let s = String::from_utf16_lossy(&etag_buf[..wide_len.min(etag_buf.len())])
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+
+        if status_code == 304 {
+            return Ok((304, String::new(), response_etag));
+        }
+
         let mut body = Vec::new();
         loop {
             let mut avail: u32 = 0;
@@ -145,7 +192,7 @@ pub fn https_get_json(
         }
 
         let text = String::from_utf8_lossy(&body).into_owned();
-        Ok((status_code as u16, text))
+        Ok((status_code as u16, text, response_etag))
     }
 }
 
@@ -187,6 +234,21 @@ pub fn https_download_to_file(
     user_agent: &str,
     timeout_ms: i32,
 ) -> Result<u64, String> {
+    https_download_to_file_with_progress(url, dest_path, user_agent, timeout_ms, |_| {})
+}
+
+/// Streams a binary file from an `https://` URL directly to `dest_path`, invoking `on_progress`
+/// with percentage `0..=100` whenever percentage changes by >= 2%.
+pub fn https_download_to_file_with_progress<F>(
+    url: &str,
+    dest_path: &Path,
+    user_agent: &str,
+    timeout_ms: i32,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u8),
+{
     let (host, path) = split_https_url(url)?;
     let ua_w = HSTRING::from(user_agent);
     let host_w = HSTRING::from(host);
@@ -255,9 +317,36 @@ pub fn https_download_to_file(
             return Err(format!("Unexpected HTTP status {status_code}"));
         }
 
+        // Read optional `Content-Length` to compute download percentage cleanly.
+        let mut cl_buf = [0_u16; 32];
+        let mut cl_bytes = (cl_buf.len() * size_of::<u16>()) as u32;
+        let content_length: Option<u64> = if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(cl_buf.as_mut_ptr().cast::<c_void>()),
+            &raw mut cl_bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && cl_bytes > 0
+        {
+            let wlen = (cl_bytes as usize) / size_of::<u16>();
+            String::from_utf16_lossy(&cl_buf[..wlen.min(cl_buf.len())])
+                .trim_end_matches('\0')
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0)
+        } else {
+            None
+        };
+
         let mut file = File::create(dest_path).map_err(|e| format!("create file failed: {e}"))?;
         let mut total_written = 0_u64;
+        let mut last_pct = 0_u8;
         let mut chunk = vec![0_u8; 64 * 1024];
+        on_progress(0);
 
         loop {
             let mut avail: u32 = 0;
@@ -285,10 +374,19 @@ pub fn https_download_to_file(
             }
             file.write_all(&chunk[..read as usize])
                 .map_err(|e| format!("disk write failed: {e}"))?;
+
+            if let Some(total) = content_length {
+                let pct = ((total_written.saturating_mul(100)) / total).min(99) as u8;
+                if pct >= last_pct.saturating_add(2) {
+                    last_pct = pct;
+                    on_progress(pct);
+                }
+            }
         }
 
         file.flush()
             .map_err(|e| format!("disk flush failed: {e}"))?;
+        on_progress(100);
         Ok(total_written)
     }
 }

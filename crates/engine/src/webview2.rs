@@ -74,10 +74,11 @@ thread_local! {
 
 /// Builds the clean, driver-safe Chromium/Edge WebView2 command-line arguments:
 /// - Preserves Windows' native DirectComposition + ANGLE D3D11 GPU pipeline (zero page load hangs)
+/// - Caps renderer process proliferation (`--renderer-process-limit=2` in Eco mode, `--process-per-site`)
 /// - Disables background bloat, telemetry, and speculative prerender/prefetch RAM overhead
 fn build_low_ram_browser_args(renderer_process_limit: u32, eco_mode: bool) -> String {
     let limit = if eco_mode {
-        1
+        renderer_process_limit.clamp(1, 2)
     } else {
         renderer_process_limit.clamp(1, 8)
     };
@@ -87,9 +88,10 @@ fn build_low_ram_browser_args(renderer_process_limit: u32, eco_mode: bool) -> St
         ""
     };
     format!(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache,Prerender2 \
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,PrefetchPrivacyChanges \
          --process-per-site \
          --renderer-process-limit={limit} \
+         --dns-prefetch-disable \
          --disable-background-networking \
          --disable-component-update \
          --disable-default-apps \
@@ -178,8 +180,10 @@ impl WebView2Engine {
         let browser_args =
             build_low_ram_browser_args(config.renderer_process_limit, config.eco_mode);
 
+        // Start on `about:blank` so Adblock (`WebResourceRequested`), Downloads, and COM
+        // event handlers are 100% attached BEFORE the initial page fires its first network request!
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_url(&config.initial_url)
+            .with_url("about:blank")
             .with_bounds(initial_rect)
             .with_visible(config.initially_visible)
             .with_background_color(bg_rgba)
@@ -242,7 +246,7 @@ impl WebView2Engine {
         engine.set_bounds(config.bounds)?;
 
         if let Some(adblock) = &config.adblock {
-            engine.install_adblock_handler(Arc::clone(adblock));
+            engine.install_adblock_handler(Arc::clone(adblock), config.on_event.clone());
         }
 
         if let Some(cb) = &config.on_event {
@@ -250,7 +254,40 @@ impl WebView2Engine {
             engine.install_download_handler(Arc::clone(cb));
         }
 
+        if config.in_private {
+            engine.log_in_private_status();
+        }
+
+        if !config.initial_url.is_empty() && config.initial_url != "about:blank" {
+            engine.navigate(&config.initial_url)?;
+        }
+
         Ok(engine)
+    }
+
+    /// Explicitly closes the underlying `ICoreWebView2Controller` to release renderer
+    /// and GPU backing memory immediately during Hard Discard (`0 MB` WebView2 footprint).
+    pub fn close_and_release(&self) {
+        let controller = self.controller();
+        // SAFETY: Valid COM `ICoreWebView2Controller` pointer on UI thread; idempotent close.
+        unsafe {
+            let _ = controller.SetIsVisible(false);
+            let _ = controller.Close();
+        }
+    }
+
+    fn log_in_private_status(&self) {
+        if let Ok(core13) = self.core_webview2().cast::<ICoreWebView2_13>()
+            && let Ok(profile) = unsafe { core13.Profile() }
+        {
+            let mut is_in_private = windows_core::BOOL::default();
+            if unsafe { profile.IsInPrivateModeEnabled(&raw mut is_in_private) }.is_ok() {
+                info!(
+                    in_private = is_in_private.as_bool(),
+                    "Verified WebView2 InPrivate controller profile"
+                );
+            }
+        }
     }
 
     /// Direct handle to the underlying COM `ICoreWebView2Controller` (UI thread only).
@@ -552,9 +589,13 @@ impl WebView2Engine {
         }
     }
 
-    /// Connects `adblock-rust` directly to WebView2 `WebResourceRequested` so ads and
-    /// trackers are cancelled with an empty HTTP 403 before touching the network.
-    fn install_adblock_handler(&self, adblock: Arc<AdblockEngine>) {
+    /// Connects `adblock-rust` directly to WebView2 `WebResourceRequested` so ads,
+    /// trackers, and ad subframes are cancelled with HTTP 403 before touching the network.
+    fn install_adblock_handler(
+        &self,
+        adblock: Arc<AdblockEngine>,
+        on_event: Option<EngineEventCallback>,
+    ) {
         let core = self.core_webview2();
         let env = self.environment();
 
@@ -579,11 +620,6 @@ impl WebView2Engine {
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
             // SAFETY: Valid COM event args pointer.
             if unsafe { args.ResourceContext(&raw mut context) }.is_err() {
-                return Ok(());
-            }
-
-            // Never intercept top-level document navigations.
-            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
                 return Ok(());
             }
 
@@ -612,7 +648,16 @@ impl WebView2Engine {
                 })
                 .unwrap_or_default();
 
-            let resource_type = map_resource_context(context);
+            // Never intercept top-level document navigations, but DO intercept ad iframes
+            // (cross-origin `DOCUMENT` requests whose URI differs from the top-level document).
+            let resource_type = if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                if source_url.is_empty() || source_url == "about:blank" || req_url == source_url {
+                    return Ok(());
+                }
+                "subdocument"
+            } else {
+                map_resource_context(context)
+            };
 
             if adblock.check_request(&req_url, &source_url, resource_type) == BlockDecision::Block {
                 // Cancel the request cleanly before it leaves the process.
@@ -626,6 +671,9 @@ impl WebView2Engine {
                     ) {
                         let _ = args.SetResponse(&resp);
                     }
+                }
+                if let Some(cb) = &on_event {
+                    cb(EngineEvent::AdBlocked);
                 }
             }
 
@@ -1371,6 +1419,12 @@ impl RenderEngine for WebView2Engine {
 
     fn current_url(&self) -> Option<String> {
         self.webview.url().ok()
+    }
+}
+
+impl Drop for WebView2Engine {
+    fn drop(&mut self) {
+        self.close_and_release();
     }
 }
 

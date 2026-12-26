@@ -8,7 +8,7 @@ pub mod writer;
 pub use writer::{AsyncDbWriter, DbWriteOp};
 
 use chrome_import::{RawAccountImport, RawBookmarkImport, RawEmailImport, RawHistoryImport};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,6 +145,24 @@ impl StoragePaths {
         })
     }
 
+    /// Locates an existing `velo.db` path without creating directories or modifying disk
+    /// (used at startup for backend selection and by Private windows to inherit UI preferences read-only).
+    #[must_use]
+    pub fn existing_database_file(force_portable: bool) -> Option<PathBuf> {
+        let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
+        let exe_dir = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let root = resolve_storage_root(
+            &base,
+            exe_dir.as_deref(),
+            cfg!(debug_assertions),
+            force_portable,
+        );
+        let db = root.join("velo.db");
+        db.is_file().then_some(db)
+    }
+
     /// Deletes local database, WAL sidecars, adblock cache, and WebView2 profile files cleanly.
     pub fn reset_profile_on_disk(&self) {
         Self::wipe_profile_files(
@@ -182,6 +200,16 @@ impl VeloDatabase {
         db.configure_and_migrate()?;
         info!(path = %path.display(), "Opened Velo SQLite WAL database");
         Ok(db)
+    }
+
+    /// Opens an existing `velo.db` strictly read-only (never creates files or mutates state).
+    pub fn open_read_only(path: &Path) -> StorageResult<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 1000;");
+        Ok(Self { conn })
     }
 
     /// Opens an in-memory SQLite database (for unit tests).
@@ -1264,5 +1292,96 @@ mod tests {
                 .expect("session load")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn imports_chrome_bookmarks_and_history_into_velo_db_and_preserves_private_readonly_config() {
+        let root = env::temp_dir().join(format!("velo_e2e_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let chrome_dir = root.join("ChromeDefault");
+        fs::create_dir_all(&chrome_dir).expect("create mock chrome dir");
+
+        // 1. Seed mock Chrome Bookmarks JSON with nested folder
+        let bookmarks_json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "children": [
+                        { "type": "url", "name": "Vercel", "url": "https://vercel.com", "date_added": "13348540800000000" },
+                        {
+                            "type": "folder",
+                            "name": "Rust",
+                            "children": [
+                                { "type": "url", "name": "Docs.rs", "url": "https://docs.rs", "date_added": "13348540800000000" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        fs::write(chrome_dir.join("Bookmarks"), bookmarks_json).expect("write Bookmarks");
+
+        // 2. Seed mock Chrome History SQLite
+        let hist_conn = Connection::open(chrome_dir.join("History")).expect("create History");
+        hist_conn
+            .execute_batch(
+                "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER, hidden INTEGER);
+                 INSERT INTO urls VALUES (1, 'https://github.com/heroartz/rust-browser', 'Velo Repo', 12, 13348540800000000, 0);",
+            )
+            .expect("seed History");
+        drop(hist_conn);
+
+        let velo_db_path = root.join("velo.db");
+        {
+            let db = VeloDatabase::open(&velo_db_path).expect("open velo.db");
+            let cfg = AppConfig {
+                layout: velo_core::LayoutMode::ClassicTop,
+                ..AppConfig::default()
+            };
+            db.save_config(&cfg).expect("save ClassicTop config");
+        }
+
+        let profile = velo_core::DetectedBrowserProfile {
+            browser: velo_core::BrowserSourceKind::Chrome,
+            profile_dir: String::from("Default"),
+            display_name: String::from("Person 1"),
+            google_email: None,
+            path: chrome_dir,
+            has_history: true,
+            has_bookmarks: true,
+            has_logins: false,
+            has_web_data: false,
+        };
+
+        let report = chrome_import::import_chrome_profile_into_db(
+            &velo_db_path,
+            &profile,
+            velo_core::ImportOptions {
+                history: true,
+                bookmarks: true,
+                emails_and_accounts: false,
+            },
+        )
+        .expect("import into velo.db");
+        assert_eq!(report.bookmarks_imported, 2);
+        assert_eq!(report.history_imported, 1);
+
+        // Verify persistence across reopen AND read-only Private config inheritance!
+        let ro = VeloDatabase::open_read_only(&velo_db_path).expect("open read-only");
+        let inherited = ro
+            .load_config()
+            .expect("load cfg")
+            .expect("cfg exists")
+            .inherit_for_private();
+        assert_eq!(inherited.layout, velo_core::LayoutMode::ClassicTop);
+        assert!(
+            ro.is_bookmarked("https://docs.rs")
+                .expect("docs.rs bookmarked")
+        );
+        assert_eq!(ro.list_bookmark_folders().expect("folders"), vec!["Rust"]);
+        assert_eq!(ro.search_history("heroartz", 5).expect("history").len(), 1);
+
+        drop(ro);
+        let _ = fs::remove_dir_all(&root);
     }
 }

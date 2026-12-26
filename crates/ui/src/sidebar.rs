@@ -758,7 +758,7 @@ fn sidebar_omnibox<'a>(
         let ic = if is_bookmarked {
             Icon::StarFilled
         } else {
-            Icon::Link
+            Icon::Star
         };
         let col = if is_bookmarked {
             palette.accent_blue

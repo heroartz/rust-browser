@@ -767,7 +767,7 @@ fn classic_pill_omnibox<'a>(
         let ic = if is_bookmarked {
             Icon::StarFilled
         } else {
-            Icon::Link
+            Icon::Star
         };
         let col = if is_bookmarked {
             palette.accent_blue
@@ -847,7 +847,7 @@ fn classic_pill_omnibox<'a>(
     .on_press(Message::ToggleSiteInfoPopover)
     .style(move |_, status| icon_button_style(palette, status));
 
-    let mut bar_items = row![site_lock_btn, middle]
+    let mut bar_items = row![site_lock_btn]
         .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center)
@@ -857,6 +857,22 @@ fn classic_pill_omnibox<'a>(
             bottom: 0.0,
             left: 8.0,
         });
+
+    if in_private {
+        bar_items = bar_items.push(
+            container(
+                text("Private")
+                    .size(10.5)
+                    .font(FONT_MONO)
+                    .color(palette.accent_blue)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([2, 7])
+            .style(move |_| box_style(palette.bg_elevated, palette.border, 1.0, 999.0)),
+        );
+    }
+
+    bar_items = bar_items.push(middle);
 
     if zoom_percent != 100 && can_navigate_web {
         bar_items = bar_items.push(

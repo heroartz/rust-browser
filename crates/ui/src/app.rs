@@ -11,7 +11,7 @@ use crate::downloads::{self, DOWNLOADS_PANEL_WIDTH, DownloadItem};
 use crate::menu::{self, MENU_PANEL_WIDTH};
 use crate::overlays::{
     self, BOOKMARKS_BAR_HEIGHT, CONTEXT_PANEL_WIDTH, FIND_BAR_HEIGHT, FIND_INPUT_ID,
-    GLANCE_BAR_HEIGHT, SITE_INFO_PANEL_WIDTH, SPLIT_BAR_HEIGHT,
+    GLANCE_BAR_HEIGHT, SITE_INFO_PANEL_WIDTH, SPLIT_BAR_HEIGHT, UPDATE_BANNER_HEIGHT,
 };
 use crate::pages::history::HistoryFilter;
 use crate::pages::settings::SettingsSection;
@@ -64,7 +64,9 @@ use velo_win_platform::frameless::{
     minimize_window, restore_window_bounds, set_edge_hover_callback, set_move_callback,
     set_resize_callback, set_window_fullscreen, toggle_maximize_window, update_titlebar_metrics,
 };
-use velo_win_platform::http::{https_download_to_file, https_get_json, https_get_url_text};
+use velo_win_platform::http::{
+    https_download_to_file_with_progress, https_get_json_with_etag, https_get_url_text,
+};
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
 use velo_win_platform::single_instance::SingleInstanceCommand;
 use velo_win_platform::system::{SystemHardwareProfile, sha256_file_hex};
@@ -89,6 +91,7 @@ pub struct LaunchOptions {
     pub fresh: bool,
     pub reset_profile: bool,
     pub in_private: bool,
+    pub layout_override: Option<LayoutMode>,
     pub initial_url: Option<String>,
 }
 
@@ -98,6 +101,7 @@ static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>
 static SINGLE_INSTANCE_RX: OnceLock<Mutex<Option<UnboundedReceiver<SingleInstanceCommand>>>> =
     OnceLock::new();
 static EDGE_HOVER_RX: OnceLock<Mutex<Option<UnboundedReceiver<bool>>>> = OnceLock::new();
+static UPDATE_PROGRESS_RX: OnceLock<Mutex<Option<UnboundedReceiver<u8>>>> = OnceLock::new();
 
 pub fn set_launch_options(opts: LaunchOptions) {
     let _ = LAUNCH_OPTIONS.set(opts);
@@ -237,10 +241,13 @@ pub enum Message {
     EscapePressed,
     ToggleAutoCheckUpdates,
     CheckForUpdatesManual,
+    PeriodicUpdateTick,
     UpdateCheckCompleted {
         manual: bool,
         outcome: UpdateCheckOutcome,
+        etag: Option<String>,
     },
+    UpdateDownloadProgress(u8),
     OpenUpdateDownload,
     InstallVerifiedUpdate,
     UpdateInstallCompleted(Result<PathBuf, String>),
@@ -329,6 +336,7 @@ pub struct BrowserApp {
     db_writer: Option<AsyncDbWriter>,
     db_path_display: String,
     adblock: Arc<AdblockEngine>,
+    adblock_ui_seq: u64,
 
     hwnd: Option<HWND>,
     window_width_logical: f32,
@@ -340,6 +348,7 @@ pub struct BrowserApp {
     split_layout_shared: Rc<RefCell<Option<(SplitOrientation, f32)>>>,
     event_tx: UnboundedSender<TabEngineEvent>,
     edge_hover_tx: UnboundedSender<bool>,
+    update_progress_tx: UnboundedSender<u8>,
 
     sidebar_collapsed: bool,
     compact_revealed: bool,
@@ -408,6 +417,7 @@ pub struct BrowserApp {
     update_cache: UpdateCache,
     update_checking: bool,
     update_installing: bool,
+    update_download_percent: Option<u8>,
     update_status_text: Option<String>,
 }
 
@@ -467,15 +477,36 @@ impl BrowserApp {
                 .map(|paths| AsyncDbWriter::spawn(paths.database_file.clone()))
         };
 
-        let config = db
-            .as_ref()
-            .and_then(|d| d.load_config().ok().flatten())
-            .unwrap_or_default();
-
-        let allowlist = db
-            .as_ref()
-            .map(|d| d.load_adblock_allowlist().unwrap_or_default())
-            .unwrap_or_default();
+        // InPrivate windows inherit user UI preferences (`LayoutMode`, `Theme`, `PerformanceProfile`,
+        // `Adblock`, `SearchEngine`) strictly read-only from the normal profile DB, then immediately
+        // drop the read-only handle so zero history/session/cookies are ever written.
+        let (mut config, allowlist) = if in_private {
+            let ro_db = StoragePaths::existing_database_file(launch_opts.portable)
+                .and_then(|p| VeloDatabase::open_read_only(&p).ok());
+            let inherited = ro_db
+                .as_ref()
+                .and_then(|d| d.load_config().ok().flatten())
+                .unwrap_or_default()
+                .inherit_for_private();
+            let list = ro_db
+                .as_ref()
+                .map(|d| d.load_adblock_allowlist().unwrap_or_default())
+                .unwrap_or_default();
+            (inherited, list)
+        } else {
+            let cfg = db
+                .as_ref()
+                .and_then(|d| d.load_config().ok().flatten())
+                .unwrap_or_default();
+            let list = db
+                .as_ref()
+                .map(|d| d.load_adblock_allowlist().unwrap_or_default())
+                .unwrap_or_default();
+            (cfg, list)
+        };
+        if let Some(layout) = launch_opts.layout_override {
+            config.layout = layout;
+        }
 
         let custom_filters = storage.as_ref().map(|p| p.custom_filters_file.clone());
         let adblock_cache = storage.as_ref().map(|p| p.adblock_cache_file.clone());
@@ -567,14 +598,17 @@ impl BrowserApp {
             .as_ref()
             .and_then(|d| d.load_update_cache().ok())
             .unwrap_or_default();
-        let should_auto_check = !in_private
-            && config.auto_check_updates
-            && update_cache.is_stale(unix_now(), DEFAULT_UPDATE_CHECK_INTERVAL_SECS);
+        // Always perform a lightweight startup check (using saved ETag / `304 Not Modified`)
+        // 4 seconds after launch so users get updates automatically without manual clicks.
+        let should_auto_check = !in_private && config.auto_check_updates;
+        let startup_etag = update_cache.etag.clone();
 
         let (event_tx, event_rx) = mpsc::unbounded();
         let _ = ENGINE_EVENT_RX.set(Mutex::new(Some(event_rx)));
         let (edge_hover_tx, edge_hover_rx) = mpsc::unbounded();
         let _ = EDGE_HOVER_RX.set(Mutex::new(Some(edge_hover_rx)));
+        let (update_progress_tx, update_progress_rx) = mpsc::unbounded();
+        let _ = UPDATE_PROGRESS_RX.set(Mutex::new(Some(update_progress_rx)));
 
         let homepage_draft = config.homepage.clone();
         let eco_active = config.is_eco_active(hardware.is_low_spec);
@@ -594,6 +628,7 @@ impl BrowserApp {
             db_writer,
             db_path_display,
             adblock,
+            adblock_ui_seq: 0,
             hwnd: None,
             window_width_logical: 1340.0,
             is_fullscreen: false,
@@ -604,6 +639,7 @@ impl BrowserApp {
             split_layout_shared: Rc::new(RefCell::new(None)),
             event_tx,
             edge_hover_tx,
+            update_progress_tx,
             sidebar_collapsed: false,
             compact_revealed: false,
             menu_open: false,
@@ -660,6 +696,7 @@ impl BrowserApp {
             update_cache,
             update_checking: false,
             update_installing: false,
+            update_download_percent: None,
             update_status_text: None,
         };
 
@@ -673,6 +710,7 @@ impl BrowserApp {
             startup_tasks.push(check_updates_async(
                 false,
                 Duration::from_secs(UPDATE_STARTUP_DELAY_SECS),
+                startup_etag,
             ));
         }
 
@@ -706,6 +744,16 @@ impl BrowserApp {
         subs.push(Subscription::run(engine_event_stream).map(Message::EngineEvent));
         subs.push(Subscription::run(single_instance_stream).map(Message::SingleInstance));
         subs.push(Subscription::run(edge_hover_stream).map(Message::CompactEdgeHovered));
+        subs.push(Subscription::run(update_progress_stream).map(Message::UpdateDownloadProgress));
+
+        if !self.in_private && self.config.auto_check_updates {
+            subs.push(
+                time::every(Duration::from_secs(
+                    DEFAULT_UPDATE_CHECK_INTERVAL_SECS as u64,
+                ))
+                .map(|_| Message::PeriodicUpdateTick),
+            );
+        }
 
         // Strictly on-demand frame ticks ONLY while a micro-animation is running (0% idle CPU/GPU!).
         if self.anim.is_active() {
@@ -1475,8 +1523,16 @@ impl BrowserApp {
                 self.import_in_progress = false;
                 match result {
                     Ok(report) => {
+                        let summary = format!(
+                            "{} bookmarks, {} history entries, {} emails, and {} accounts imported from {}.",
+                            report.bookmarks_imported,
+                            report.history_imported,
+                            report.emails_imported,
+                            report.accounts_imported,
+                            report.source_label
+                        );
                         self.last_import_report = Some(report);
-                        self.import_status_banner = None;
+                        self.import_status_banner = Some(summary);
                         self.refresh_newtab_caches();
                         self.refresh_import_caches();
                         self.refresh_history_page_cache();
@@ -1620,12 +1676,40 @@ impl BrowserApp {
                 if !self.update_checking {
                     self.update_checking = true;
                     self.update_status_text = Some(String::from("Checking GitHub Releases..."));
-                    return check_updates_async(true, Duration::ZERO);
+                    // Manual check sends `None` ETag so the user always sees fresh release details.
+                    return check_updates_async(true, Duration::ZERO, None);
                 }
             }
-            Message::UpdateCheckCompleted { manual, outcome } => {
+            Message::PeriodicUpdateTick => {
+                if !self.in_private && self.config.auto_check_updates && !self.update_checking {
+                    self.update_checking = true;
+                    return check_updates_async(
+                        false,
+                        Duration::ZERO,
+                        self.update_cache.etag.clone(),
+                    );
+                }
+            }
+            Message::UpdateDownloadProgress(pct) => {
+                self.update_download_percent = Some(pct);
+                if self.update_installing {
+                    self.update_status_text = Some(if pct < 100 {
+                        format!("Downloading update... {pct}%")
+                    } else {
+                        String::from("Verifying SHA-256 checksum...")
+                    });
+                }
+            }
+            Message::UpdateCheckCompleted {
+                manual,
+                outcome,
+                etag,
+            } => {
                 self.update_checking = false;
                 let now = unix_now();
+                if let Some(tag) = etag {
+                    self.update_cache.etag = Some(tag);
+                }
                 match outcome {
                     UpdateCheckOutcome::UpdateAvailable(info) => {
                         info!(version = %info.version, "New Velo release detected");
@@ -1636,18 +1720,25 @@ impl BrowserApp {
                         if manual {
                             self.update_cache.dismissed_version = None;
                         }
-                        if let Some(db) = &self.db {
-                            let _ = db.save_update_cache(&self.update_cache);
-                        }
+                        self.persist_update_cache();
                         self.sync_titlebar_hit_test();
                         self.sync_active_webview();
+                    }
+                    UpdateCheckOutcome::NotModified => {
+                        debug!("GitHub Releases ETag matched (304 Not Modified; 0 quota used)");
+                        self.update_cache.last_checked_unix = now;
+                        self.persist_update_cache();
+                        if manual {
+                            self.update_status_text = Some(format!(
+                                "You are up to date (v{})",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                        }
                     }
                     UpdateCheckOutcome::UpToDate => {
                         self.update_cache.last_checked_unix = now;
                         self.update_cache.latest_release = None;
-                        if let Some(db) = &self.db {
-                            let _ = db.save_update_cache(&self.update_cache);
-                        }
+                        self.persist_update_cache();
                         if manual {
                             self.update_status_text = Some(format!(
                                 "You are up to date (v{})",
@@ -1658,9 +1749,7 @@ impl BrowserApp {
                     UpdateCheckOutcome::NoReleases => {
                         debug!("GitHub repository has no published releases yet (404)");
                         self.update_cache.last_checked_unix = now;
-                        if let Some(db) = &self.db {
-                            let _ = db.save_update_cache(&self.update_cache);
-                        }
+                        self.persist_update_cache();
                         if manual {
                             self.update_status_text =
                                 Some(String::from("No published GitHub releases yet"));
@@ -1669,9 +1758,7 @@ impl BrowserApp {
                     UpdateCheckOutcome::RateLimited => {
                         debug!("GitHub API rate limit hit; deferring update check silently");
                         self.update_cache.last_checked_unix = now;
-                        if let Some(db) = &self.db {
-                            let _ = db.save_update_cache(&self.update_cache);
-                        }
+                        self.persist_update_cache();
                         if manual {
                             self.update_status_text =
                                 Some(String::from("GitHub API rate limit reached; try later"));
@@ -1699,24 +1786,29 @@ impl BrowserApp {
                 let Some(rel) = self.active_update_release().cloned() else {
                     return Task::none();
                 };
-                if !rel.is_installer || rel.sha256sums_url.is_none() || rel.asset_name.is_none() {
+                let is_portable = self.storage.as_ref().is_some_and(|s| s.is_portable);
+                if is_portable
+                    || !rel.is_installer
+                    || rel.sha256sums_url.is_none()
+                    || rel.asset_name.is_none()
+                {
                     let url = rel.release_page_url;
                     return self.open_new_tab(PageTarget::Web(url));
                 }
                 self.update_installing = true;
-                self.update_status_text = Some(format!(
-                    "Downloading & verifying SHA-256 for v{}...",
-                    rel.version
-                ));
-                return download_and_verify_update_async(rel);
+                self.update_download_percent = Some(0);
+                self.update_status_text =
+                    Some(format!("Downloading v{} installer (0%)...", rel.version));
+                return download_and_verify_update_async(rel, self.update_progress_tx.clone());
             }
             Message::UpdateInstallCompleted(result) => {
                 self.update_installing = false;
+                self.update_download_percent = None;
                 match result {
                     Ok(installer_path) => {
                         info!(path = %installer_path.display(), "SHA-256 verified; launching silent installer");
                         match std::process::Command::new(&installer_path)
-                            .args(["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"])
+                            .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
                             .spawn()
                         {
                             Ok(_) => return self.update(Message::Close),
@@ -1801,8 +1893,22 @@ impl BrowserApp {
                 self.menu_open = false;
                 self.sync_titlebar_hit_test();
                 self.sync_active_webview();
+                // Synchronously persist latest config so the spawned InPrivate window inherits
+                // the exact active LayoutMode (`ClassicTop` vs `ZenSidebar`) and Theme!
+                if let Some(db) = &self.db {
+                    let _ = db.save_config(&self.config);
+                }
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("--private").spawn();
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--private");
+                    cmd.arg("--layout").arg(match self.config.layout {
+                        LayoutMode::ClassicTop => "classic",
+                        LayoutMode::ZenSidebar => "zen",
+                    });
+                    if self.storage.as_ref().is_some_and(|s| s.is_portable) {
+                        cmd.arg("--portable");
+                    }
+                    let _ = cmd.spawn();
                 }
             }
 
@@ -2288,6 +2394,20 @@ impl BrowserApp {
         // Compose top context bars above the live viewport (zero Z-order overlap with WebView2!).
         let mut viewport_col = column![].width(Length::Fill).height(Length::Fill);
         if !self.palette.is_open {
+            if let Some(rel) = self.active_update_release() {
+                let is_portable = self.storage.as_ref().is_some_and(|s| s.is_portable);
+                let can_install = !is_portable
+                    && rel.is_installer
+                    && rel.sha256sums_url.is_some()
+                    && rel.asset_name.is_some();
+                viewport_col = viewport_col.push(overlays::update_banner(
+                    palette,
+                    &rel.version,
+                    can_install,
+                    self.update_installing,
+                    self.update_download_percent,
+                ));
+            }
             if let Some(glance_url) = self.glance.active_url.as_deref() {
                 viewport_col = viewport_col.push(overlays::glance_header(palette, glance_url));
             } else {
@@ -2624,6 +2744,9 @@ impl BrowserApp {
         };
 
         if !self.palette.is_open {
+            if self.active_update_release().is_some() {
+                metrics.viewport_top_logical += UPDATE_BANNER_HEIGHT;
+            }
             if self.glance.is_open() {
                 metrics.viewport_top_logical += GLANCE_BAR_HEIGHT;
             } else {
@@ -3454,6 +3577,9 @@ impl BrowserApp {
                     self.find_active_match = active_match;
                     self.find_total_matches = total_matches;
                 }
+            }
+            EngineEvent::AdBlocked => {
+                self.adblock_ui_seq = self.adblock_ui_seq.wrapping_add(1);
             }
             EngineEvent::WebViewFocused => {
                 if self.address_focused {
@@ -4289,7 +4415,11 @@ fn sample_memory_async(wv_pid: Option<u32>) -> Task<Message> {
     )
 }
 
-fn check_updates_async(manual: bool, initial_delay: Duration) -> Task<Message> {
+fn check_updates_async(
+    manual: bool,
+    initial_delay: Duration,
+    etag: Option<String>,
+) -> Task<Message> {
     Task::perform(
         async move {
             let (tx, rx) = oneshot::channel();
@@ -4299,29 +4429,43 @@ fn check_updates_async(manual: bool, initial_delay: Duration) -> Task<Message> {
                 }
                 let current_version = env!("CARGO_PKG_VERSION");
                 let repo_url = env!("CARGO_PKG_REPOSITORY");
-                let outcome = match parse_github_owner_repo(repo_url) {
+                let (outcome, new_etag) = match parse_github_owner_repo(repo_url) {
                     Some((owner, repo)) => {
                         let path = format!("/repos/{owner}/{repo}/releases/latest");
                         let ua = format!("Velo/{current_version}");
-                        match https_get_json("api.github.com", &path, &ua, UPDATE_HTTP_TIMEOUT_MS) {
-                            Ok((status, body)) => {
-                                parse_github_release_response(status, &body, current_version)
-                            }
-                            Err(err) => UpdateCheckOutcome::Failed(err),
+                        match https_get_json_with_etag(
+                            "api.github.com",
+                            &path,
+                            &ua,
+                            etag.as_deref(),
+                            UPDATE_HTTP_TIMEOUT_MS,
+                        ) {
+                            Ok((status, body, resp_etag)) => (
+                                parse_github_release_response(status, &body, current_version),
+                                resp_etag,
+                            ),
+                            Err(err) => (UpdateCheckOutcome::Failed(err), None),
                         }
                     }
-                    None => UpdateCheckOutcome::Failed(String::from(
-                        "Invalid repository URL in Cargo.toml",
-                    )),
+                    None => (
+                        UpdateCheckOutcome::Failed(String::from(
+                            "Invalid repository URL in Cargo.toml",
+                        )),
+                        None,
+                    ),
                 };
-                let _ = tx.send(outcome);
+                let _ = tx.send((outcome, new_etag));
             });
-            let outcome = rx
+            let (outcome, etag) = rx
                 .await
-                .unwrap_or_else(|_| UpdateCheckOutcome::Failed(String::from("Cancelled")));
-            (manual, outcome)
+                .unwrap_or_else(|_| (UpdateCheckOutcome::Failed(String::from("Cancelled")), None));
+            (manual, outcome, etag)
         },
-        |(manual, outcome)| Message::UpdateCheckCompleted { manual, outcome },
+        |(manual, outcome, etag)| Message::UpdateCheckCompleted {
+            manual,
+            outcome,
+            etag,
+        },
     )
 }
 
@@ -4529,6 +4673,25 @@ fn split_bounds_pair(
     )
 }
 
+fn update_progress_stream() -> impl Stream<Item = u8> {
+    stream::channel(32, async |mut output| {
+        let maybe_rx = UPDATE_PROGRESS_RX
+            .get()
+            .and_then(|lock| lock.lock().ok())
+            .and_then(|mut guard| guard.take());
+
+        if let Some(mut rx) = maybe_rx {
+            while let Some(pct) = rx.next().await {
+                if output.send(pct).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
 fn edge_hover_stream() -> impl Stream<Item = bool> {
     stream::channel(16, async |mut output| {
         let maybe_rx = EDGE_HOVER_RX
@@ -4636,12 +4799,15 @@ fn crashed_tab_view(palette: GeistPalette, url: &str) -> Element<'_, Message> {
         .into()
 }
 
-fn download_and_verify_update_async(rel: UpdateReleaseInfo) -> Task<Message> {
+fn download_and_verify_update_async(
+    rel: UpdateReleaseInfo,
+    progress_tx: UnboundedSender<u8>,
+) -> Task<Message> {
     Task::perform(
         async move {
             let (tx, rx) = oneshot::channel();
             std::thread::spawn(move || {
-                let res = perform_verified_update_download(&rel);
+                let res = perform_verified_update_download(&rel, &progress_tx);
                 let _ = tx.send(res);
             });
             rx.await
@@ -4651,7 +4817,10 @@ fn download_and_verify_update_async(rel: UpdateReleaseInfo) -> Task<Message> {
     )
 }
 
-fn perform_verified_update_download(rel: &UpdateReleaseInfo) -> Result<PathBuf, String> {
+fn perform_verified_update_download(
+    rel: &UpdateReleaseInfo,
+    progress_tx: &UnboundedSender<u8>,
+) -> Result<PathBuf, String> {
     let sums_url = rel
         .sha256sums_url
         .as_deref()
@@ -4671,15 +4840,18 @@ fn perform_verified_update_download(rel: &UpdateReleaseInfo) -> Result<PathBuf, 
     let expected_hash = parse_sha256_for_asset(&sums_text, asset_name)
         .ok_or_else(|| format!("Asset `{asset_name}` missing from SHA256SUMS.txt"))?;
 
-    // 2. Download installer binary to isolated temp directory.
+    // 2. Download installer binary to isolated temp directory with live progress percentage.
     let update_dir = std::env::temp_dir().join("velo-update");
     std::fs::create_dir_all(&update_dir).map_err(|e| format!("create temp dir failed: {e}"))?;
     let dest_path = update_dir.join(safe_name);
-    let _ = https_download_to_file(
+    let _ = https_download_to_file_with_progress(
         &rel.download_url,
         &dest_path,
         &ua,
         UPDATE_DOWNLOAD_TIMEOUT_MS,
+        |pct| {
+            let _ = progress_tx.unbounded_send(pct);
+        },
     )?;
 
     // 3. Strictly verify SHA-256 via Windows CNG BCrypt before ever executing.

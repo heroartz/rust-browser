@@ -200,12 +200,13 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     let right_pane = container(
         scrollable(
             container(content_panel)
-                .width(Length::Fixed(680.0))
+                .width(Length::Fill)
+                .max_width(720.0)
                 .padding(Padding {
                     top: 28.0 + section_top_offset,
-                    right: 32.0,
+                    right: 28.0,
                     bottom: 48.0,
-                    left: 32.0,
+                    left: 28.0,
                 }),
         )
         .width(Length::Fill)
@@ -254,7 +255,7 @@ fn general_panel<'a>(
             row![
                 icons::view(Icon::Cpu, 16.0, palette.accent_blue),
                 text(format!(
-                    "Velo DX12 + WebView2 · {} MB Total · {} ({} GB RAM, {} threads)",
+                    "Velo + WebView2 · {} MB Total · {} ({} GB RAM, {} threads)",
                     memory.total_megabytes(),
                     mode_tag,
                     hardware.total_ram_mb / 1024,
@@ -262,8 +263,8 @@ fn general_panel<'a>(
                 ))
                 .size(12.5)
                 .font(FONT_SANS)
-                .color(palette.text_primary),
-                Space::new().width(Length::Fill),
+                .color(palette.text_primary)
+                .width(Length::Fill),
                 option_pill(
                     "Import from Chrome",
                     true,
@@ -271,8 +272,9 @@ fn general_panel<'a>(
                     palette,
                 ),
             ]
-            .spacing(8)
+            .spacing(12)
             .align_y(Alignment::Center)
+            .width(Length::Fill)
             .into(),
         ],
         palette,
@@ -280,94 +282,80 @@ fn general_panel<'a>(
 
     let startup_card = grouped_card(
         vec![
-            row![
-                column![
-                    text("Performance Profile")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text(
-                        "Eco disables animations/DWM extras and tightens tab sleep for low-spec PCs"
-                    )
-                    .size(11.5)
-                    .font(FONT_SANS)
-                    .color(palette.text_secondary),
+            stacked_setting_row(
+                "Performance Profile",
+                Some(
+                    "Eco uses tiny-skia, disables animations/DWM extras, and tightens tab sleep for low-spec PCs",
+                ),
+                row![
+                    option_pill(
+                        "Auto",
+                        config.performance_profile == PerformanceProfile::Auto,
+                        Message::SetPerformanceProfile(PerformanceProfile::Auto),
+                        palette,
+                    ),
+                    option_pill(
+                        "Eco (Low-Spec)",
+                        config.performance_profile == PerformanceProfile::Eco,
+                        Message::SetPerformanceProfile(PerformanceProfile::Eco),
+                        palette,
+                    ),
+                    option_pill(
+                        "Standard",
+                        config.performance_profile == PerformanceProfile::Standard,
+                        Message::SetPerformanceProfile(PerformanceProfile::Standard),
+                        palette,
+                    ),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Auto",
-                    config.performance_profile == PerformanceProfile::Auto,
-                    Message::SetPerformanceProfile(PerformanceProfile::Auto),
-                    palette,
-                ),
-                option_pill(
-                    "Eco (Low-Spec)",
-                    config.performance_profile == PerformanceProfile::Eco,
-                    Message::SetPerformanceProfile(PerformanceProfile::Eco),
-                    palette,
-                ),
-                option_pill(
-                    "Standard",
-                    config.performance_profile == PerformanceProfile::Standard,
-                    Message::SetPerformanceProfile(PerformanceProfile::Standard),
-                    palette,
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                column![
-                    text("On Startup")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Clean New Tab prevents leftover tabs from opening on launch")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
+            setting_row(
+                "On Startup",
+                Some("Clean New Tab prevents leftover tabs from opening on launch"),
+                row![
+                    option_pill(
+                        "Clean New Tab",
+                        config.startup_behavior == StartupBehavior::NewTab,
+                        Message::SetStartupBehavior(StartupBehavior::NewTab),
+                        palette,
+                    ),
+                    option_pill(
+                        "Restore Session",
+                        config.startup_behavior == StartupBehavior::RestoreSession,
+                        Message::SetStartupBehavior(StartupBehavior::RestoreSession),
+                        palette,
+                    ),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Clean New Tab",
-                    config.startup_behavior == StartupBehavior::NewTab,
-                    Message::SetStartupBehavior(StartupBehavior::NewTab),
-                    palette,
-                ),
-                option_pill(
-                    "Restore Session",
-                    config.startup_behavior == StartupBehavior::RestoreSession,
-                    Message::SetStartupBehavior(StartupBehavior::RestoreSession),
-                    palette,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                text("Browser Layout Style")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Zen Sidebar",
-                    config.layout == LayoutMode::ZenSidebar,
-                    Message::SetLayoutMode(LayoutMode::ZenSidebar),
-                    palette,
-                ),
-                option_pill(
-                    "Classic Top (Chrome)",
-                    config.layout == LayoutMode::ClassicTop,
-                    Message::SetLayoutMode(LayoutMode::ClassicTop),
-                    palette,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
+            setting_row(
+                "Browser Layout Style",
+                None,
+                row![
+                    option_pill(
+                        "Zen Sidebar",
+                        config.layout == LayoutMode::ZenSidebar,
+                        Message::SetLayoutMode(LayoutMode::ZenSidebar),
+                        palette,
+                    ),
+                    option_pill(
+                        "Classic Top (Chrome)",
+                        config.layout == LayoutMode::ClassicTop,
+                        Message::SetLayoutMode(LayoutMode::ClassicTop),
+                        palette,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
             toggle_row(
                 "Show bottom-right RAM & FPS status badge",
                 config.show_metrics_badge,
@@ -380,39 +368,32 @@ fn general_panel<'a>(
                 Message::ToggleAdblockGlobal,
                 palette,
             ),
-            row![
-                column![
-                    text("Homepage")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Page opened by Alt+Home")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
+            setting_row(
+                "Homepage",
+                Some("Page opened by Alt+Home"),
+                row![
+                    text_input("velo://newtab", homepage_draft)
+                        .on_input(Message::HomepageDraftChanged)
+                        .on_submit(Message::ApplyHomepage)
+                        .font(FONT_MONO)
+                        .size(12)
+                        .width(Length::Fixed(180.0))
+                        .padding([6, 10])
+                        .style(move |_, status| input_style(palette, true, status)),
+                    option_pill("Save", true, Message::ApplyHomepage, palette),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                text_input("velo://newtab", homepage_draft)
-                    .on_input(Message::HomepageDraftChanged)
-                    .on_submit(Message::ApplyHomepage)
-                    .font(FONT_MONO)
-                    .size(12)
-                    .width(Length::Fixed(200.0))
-                    .padding([6, 10])
-                    .style(move |_, status| input_style(palette, true, status)),
-                option_pill("Save", true, Message::ApplyHomepage, palette),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
         ],
         palette,
     );
 
     let mut update_rows: Vec<Element<'a, Message>> = vec![
         toggle_row(
-            "Automatically check for updates on startup (12h cache)",
+            "Automatically check for updates in background (ETag / 4h cycle)",
             config.auto_check_updates,
             Message::ToggleAutoCheckUpdates,
             palette,
@@ -428,33 +409,41 @@ fn general_panel<'a>(
                 .color(palette.text_primary),
                 text(
                     update_status_text
-                        .unwrap_or("Checks GitHub Releases silently in the background")
+                        .unwrap_or("Checks GitHub Releases silently with ETag caching")
                 )
                 .size(11.5)
                 .font(FONT_MONO)
                 .color(palette.text_secondary),
             ]
-            .spacing(2),
-            Space::new().width(Length::Fill),
-            option_pill(
-                if update_checking {
-                    "Checking..."
-                } else {
-                    "Check for updates"
-                },
-                false,
-                Message::CheckForUpdatesManual,
-                palette,
-            ),
-            option_pill(
-                "Telemetry",
-                false,
-                Message::NavigateCurrent(String::from("velo://about")),
-                palette,
-            ),
+            .spacing(2)
+            .width(Length::Fill),
+            container(
+                row![
+                    option_pill(
+                        if update_checking {
+                            "Checking..."
+                        } else {
+                            "Check for updates"
+                        },
+                        false,
+                        Message::CheckForUpdatesManual,
+                        palette,
+                    ),
+                    option_pill(
+                        "Telemetry",
+                        false,
+                        Message::NavigateCurrent(String::from("velo://about")),
+                        palette,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Shrink),
         ]
-        .spacing(8)
+        .spacing(12)
         .align_y(Alignment::Center)
+        .width(Length::Fill)
         .into(),
     ];
 
@@ -492,12 +481,13 @@ fn general_panel<'a>(
                         .font(FONT_MONO)
                         .color(palette.text_secondary),
                 ]
-                .spacing(1),
-                Space::new().width(Length::Fill),
-                actions,
+                .spacing(1)
+                .width(Length::Fill),
+                container(actions).width(Length::Shrink),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
+            .width(Length::Fill)
             .into(),
         );
     }
@@ -519,85 +509,78 @@ fn general_panel<'a>(
 fn appearance_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message> {
     let theme_card = grouped_card(
         vec![
-            row![
-                text("Navigation Layout")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Zen Vertical Sidebar",
-                    config.layout == LayoutMode::ZenSidebar,
-                    Message::SetLayoutMode(LayoutMode::ZenSidebar),
-                    palette,
-                ),
-                option_pill(
-                    "Classic Top Tabs (Chrome)",
-                    config.layout == LayoutMode::ClassicTop,
-                    Message::SetLayoutMode(LayoutMode::ClassicTop),
-                    palette,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                text("Browser Chrome Theme")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Zen Charcoal Dark",
-                    config.theme == ThemeMode::Dark,
-                    Message::SetTheme(ThemeMode::Dark),
-                    palette,
-                ),
-                option_pill(
-                    "Soft Light",
-                    config.theme == ThemeMode::Light,
-                    Message::SetTheme(ThemeMode::Light),
-                    palette,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                column![
-                    text("Website Color Scheme")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Keeps websites in their default light appearance even when Velo is Dark")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
+            setting_row(
+                "Navigation Layout",
+                None,
+                row![
+                    option_pill(
+                        "Zen Sidebar",
+                        config.layout == LayoutMode::ZenSidebar,
+                        Message::SetLayoutMode(LayoutMode::ZenSidebar),
+                        palette,
+                    ),
+                    option_pill(
+                        "Classic Top (Chrome)",
+                        config.layout == LayoutMode::ClassicTop,
+                        Message::SetLayoutMode(LayoutMode::ClassicTop),
+                        palette,
+                    ),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Default",
-                    config.web_theme == WebThemePreference::Light,
-                    Message::SetWebThemePreference(WebThemePreference::Light),
-                    palette,
-                ),
-                option_pill(
-                    "System",
-                    config.web_theme == WebThemePreference::System,
-                    Message::SetWebThemePreference(WebThemePreference::System),
-                    palette,
-                ),
-                option_pill(
-                    "Match UI",
-                    config.web_theme == WebThemePreference::MatchBrowser,
-                    Message::SetWebThemePreference(WebThemePreference::MatchBrowser),
-                    palette,
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
+            setting_row(
+                "Browser Chrome Theme",
+                None,
+                row![
+                    option_pill(
+                        "Zen Dark",
+                        config.theme == ThemeMode::Dark,
+                        Message::SetTheme(ThemeMode::Dark),
+                        palette,
+                    ),
+                    option_pill(
+                        "Soft Light",
+                        config.theme == ThemeMode::Light,
+                        Message::SetTheme(ThemeMode::Light),
+                        palette,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
+            stacked_setting_row(
+                "Website Color Scheme",
+                Some("Keeps websites in their default light appearance even when Velo is Dark"),
+                row![
+                    option_pill(
+                        "Default",
+                        config.web_theme == WebThemePreference::Light,
+                        Message::SetWebThemePreference(WebThemePreference::Light),
+                        palette,
+                    ),
+                    option_pill(
+                        "System",
+                        config.web_theme == WebThemePreference::System,
+                        Message::SetWebThemePreference(WebThemePreference::System),
+                        palette,
+                    ),
+                    option_pill(
+                        "Match UI",
+                        config.web_theme == WebThemePreference::MatchBrowser,
+                        Message::SetWebThemePreference(WebThemePreference::MatchBrowser),
+                        palette,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
             toggle_row(
                 "Show bottom-right RAM & FPS badge",
                 config.show_metrics_badge,
@@ -623,83 +606,69 @@ fn tabs_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message>
 
     let card = grouped_card(
         vec![
-            row![
-                column![
-                    text("Stage 1 · SoftSleep (TrySuspend)")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Puts idle tabs into low memory target + WebView2 TrySuspend")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
+            stacked_setting_row(
+                "Stage 1 · SoftSleep (TrySuspend)",
+                Some("Puts idle tabs into low memory target + WebView2 TrySuspend"),
+                row![
+                    option_pill(
+                        "1m",
+                        soft_mins == 1,
+                        Message::SetSoftSuspendMins(1),
+                        palette
+                    ),
+                    option_pill(
+                        "3m",
+                        soft_mins == 3,
+                        Message::SetSoftSuspendMins(3),
+                        palette
+                    ),
+                    option_pill(
+                        "5m",
+                        soft_mins == 5,
+                        Message::SetSoftSuspendMins(5),
+                        palette
+                    ),
+                    option_pill(
+                        "15m",
+                        soft_mins == 15,
+                        Message::SetSoftSuspendMins(15),
+                        palette
+                    ),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "1m",
-                    soft_mins == 1,
-                    Message::SetSoftSuspendMins(1),
-                    palette
-                ),
-                option_pill(
-                    "5m",
-                    soft_mins == 5,
-                    Message::SetSoftSuspendMins(5),
-                    palette
-                ),
-                option_pill(
-                    "10m",
-                    soft_mins == 10,
-                    Message::SetSoftSuspendMins(10),
-                    palette
-                ),
-                option_pill(
-                    "15m",
-                    soft_mins == 15,
-                    Message::SetSoftSuspendMins(15),
-                    palette
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                column![
-                    text("Stage 2 · Discarded (0 MB WebView2)")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Destroys idle WebView2 controller completely until clicked")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
+            stacked_setting_row(
+                "Stage 2 · Hard Discard (0 MB WebView2)",
+                Some("Calls Controller::Close() on idle tabs until clicked"),
+                row![
+                    option_pill("5m", discard_mins == 5, Message::SetDiscardMins(5), palette),
+                    option_pill(
+                        "20m",
+                        discard_mins == 20,
+                        Message::SetDiscardMins(20),
+                        palette
+                    ),
+                    option_pill(
+                        "30m",
+                        discard_mins == 30,
+                        Message::SetDiscardMins(30),
+                        palette
+                    ),
+                    option_pill(
+                        "60m",
+                        discard_mins == 60,
+                        Message::SetDiscardMins(60),
+                        palette
+                    ),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                option_pill("5m", discard_mins == 5, Message::SetDiscardMins(5), palette),
-                option_pill(
-                    "20m",
-                    discard_mins == 20,
-                    Message::SetDiscardMins(20),
-                    palette
-                ),
-                option_pill(
-                    "30m",
-                    discard_mins == 30,
-                    Message::SetDiscardMins(30),
-                    palette
-                ),
-                option_pill(
-                    "60m",
-                    discard_mins == 60,
-                    Message::SetDiscardMins(60),
-                    palette
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
         ],
         palette,
     );
@@ -715,13 +684,10 @@ fn tabs_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message>
 
 fn search_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message> {
     let card = grouped_card(
-        vec![
+        vec![setting_row(
+            "Default Search Engine",
+            Some("Used for non-URL omnibox and Command Palette searches"),
             row![
-                text("Default Search Engine")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                Space::new().width(Length::Fill),
                 option_pill(
                     "Google",
                     config.search_engine == SearchEngine::Google,
@@ -741,10 +707,11 @@ fn search_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Messag
                     palette,
                 ),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center)
             .into(),
-        ],
+            palette,
+        )],
         palette,
     );
 
@@ -834,47 +801,40 @@ fn memory_panel(
     let limit = config.renderer_process_limit;
     let card = grouped_card(
         vec![
-            row![
-                column![
-                    text("WebView2 Renderer Process Limit")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Applies --renderer-process-limit on next launch")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
+            stacked_setting_row(
+                "WebView2 Renderer Process Limit",
+                Some("Applies --renderer-process-limit on next launch (Eco caps at 2)"),
+                row![
+                    option_pill(
+                        "1",
+                        limit == 1,
+                        Message::SetRendererProcessLimit(1),
+                        palette
+                    ),
+                    option_pill(
+                        "2",
+                        limit == 2,
+                        Message::SetRendererProcessLimit(2),
+                        palette
+                    ),
+                    option_pill(
+                        "3",
+                        limit == 3,
+                        Message::SetRendererProcessLimit(3),
+                        palette
+                    ),
+                    option_pill(
+                        "4",
+                        limit == 4,
+                        Message::SetRendererProcessLimit(4),
+                        palette
+                    ),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "1",
-                    limit == 1,
-                    Message::SetRendererProcessLimit(1),
-                    palette
-                ),
-                option_pill(
-                    "2",
-                    limit == 2,
-                    Message::SetRendererProcessLimit(2),
-                    palette
-                ),
-                option_pill(
-                    "3",
-                    limit == 3,
-                    Message::SetRendererProcessLimit(3),
-                    palette
-                ),
-                option_pill(
-                    "4",
-                    limit == 4,
-                    Message::SetRendererProcessLimit(4),
-                    palette
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
             row![
                 text(format!(
                     "Current Working Set: {} MB (Chrome {} MB · WebView2 {} MB)",
@@ -884,34 +844,36 @@ fn memory_panel(
                 ))
                 .size(12)
                 .font(FONT_MONO)
-                .color(palette.text_secondary),
-                Space::new().width(Length::Fill),
+                .color(palette.text_secondary)
+                .width(Length::Fill),
                 option_pill("Trim Memory Now", true, Message::TrimMemoryNow, palette),
             ]
+            .spacing(12)
             .align_y(Alignment::Center)
+            .width(Length::Fill)
             .into(),
-            row![
-                text("Immediate Background Tab Actions")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                Space::new().width(Length::Fill),
-                option_pill(
-                    "Suspend Inactive",
-                    false,
-                    Message::SuspendInactiveTabs,
-                    palette
-                ),
-                option_pill(
-                    "Discard Inactive",
-                    false,
-                    Message::DiscardInactiveTabs,
-                    palette
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
+            setting_row(
+                "Immediate Background Tab Actions",
+                None,
+                row![
+                    option_pill(
+                        "Suspend Inactive",
+                        false,
+                        Message::SuspendInactiveTabs,
+                        palette
+                    ),
+                    option_pill(
+                        "Discard Inactive",
+                        false,
+                        Message::DiscardInactiveTabs,
+                        palette
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
         ],
         palette,
     );
@@ -989,62 +951,31 @@ fn privacy_panel<'a>(
 
     let data_card = grouped_card(
         vec![
-            row![
-                column![
-                    text("Local SQLite (WAL) Storage")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text(db_path_display)
-                        .size(11)
-                        .font(FONT_MONO)
-                        .color(palette.text_secondary),
-                ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
+            setting_row(
+                "Local SQLite (WAL) Storage",
+                Some(db_path_display),
                 option_pill("Clear History", false, Message::ClearHistory, palette),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                column![
-                    text("Clear Browsing Data")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Clears history, saved session, downloads, and WebView2 cookies/cache")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
-                ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
+                palette,
+            ),
+            setting_row(
+                "Clear Browsing Data",
+                Some("Clears history, saved session, downloads, and WebView2 cookies/cache"),
                 option_pill(
                     "Clear Browsing Data",
                     false,
                     Message::ClearBrowsingData,
                     palette,
                 ),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
-            row![
-                column![
-                    text("Reset Browser")
-                        .size(13)
-                        .font(FONT_SANS)
-                        .color(palette.text_primary),
-                    text("Resets all settings, tabs, history, and WebView2 data to a clean first launch")
-                        .size(11.5)
-                        .font(FONT_SANS)
-                        .color(palette.text_secondary),
-                ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
+                palette,
+            ),
+            setting_row(
+                "Reset Browser",
+                Some(
+                    "Resets all settings, tabs, history, and WebView2 data to a clean first launch",
+                ),
                 option_pill("Reset Browser", false, Message::ResetBrowser, palette),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
+                palette,
+            ),
         ],
         palette,
     );
@@ -1139,25 +1070,12 @@ fn import_panel<'a>(
     }
 
     // 1. Detected Chrome / Edge / Brave Profiles
-    let mut profile_rows: Vec<Element<'a, Message>> = vec![
-        row![
-            column![
-                text("Detected Local Browser Profiles")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                text("Reads safe temp copies so you can migrate even while Chrome is open")
-                    .size(11.5)
-                    .font(FONT_SANS)
-                    .color(palette.text_secondary),
-            ]
-            .spacing(2),
-            Space::new().width(Length::Fill),
-            option_pill("Rescan", false, Message::RescanBrowserProfiles, palette),
-        ]
-        .align_y(Alignment::Center)
-        .into(),
-    ];
+    let mut profile_rows: Vec<Element<'a, Message>> = vec![setting_row(
+        "Detected Local Browser Profiles",
+        Some("Reads safe temp copies so you can migrate even while Chrome is open"),
+        option_pill("Rescan", false, Message::RescanBrowserProfiles, palette),
+        palette,
+    )];
 
     if profiles.is_empty() {
         profile_rows.push(
@@ -1201,8 +1119,8 @@ fn import_panel<'a>(
                             .font(FONT_MONO)
                             .color(palette.text_secondary),
                     ]
-                    .spacing(2),
-                    Space::new().width(Length::Fill),
+                    .spacing(2)
+                    .width(Length::Fill),
                     option_pill(
                         if is_selected { "Selected" } else { "Select" },
                         is_selected,
@@ -1210,8 +1128,9 @@ fn import_panel<'a>(
                         palette,
                     ),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .align_y(Alignment::Center)
+                .width(Length::Fill)
                 .into(),
             );
         }
@@ -1281,15 +1200,18 @@ fn import_panel<'a>(
                 Message::ToggleImportEmailsAccounts,
                 palette,
             ),
-            row![
+            column![
                 text("Chrome encrypts live session cookies with Windows App-Bound protection. Use your imported emails below to sign in once in Velo.")
                     .size(11.5)
                     .font(FONT_SANS)
-                    .color(palette.text_secondary),
-                Space::new().width(Length::Fixed(12.0)),
-                action_btns,
+                    .color(palette.text_secondary)
+                    .width(Length::Fill),
+                row![Space::new().width(Length::Fill), action_btns]
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
             ]
-            .align_y(Alignment::Center)
+            .spacing(10)
+            .width(Length::Fill)
             .into(),
         ],
         palette,
@@ -1312,8 +1234,8 @@ fn import_panel<'a>(
                     .font(FONT_SANS)
                     .color(palette.text_secondary),
             ]
-            .spacing(2),
-            Space::new().width(Length::Fill),
+            .spacing(2)
+            .width(Length::Fill),
             option_pill(
                 "Import CSV...",
                 false,
@@ -1321,8 +1243,9 @@ fn import_panel<'a>(
                 palette,
             ),
         ]
-        .spacing(10)
+        .spacing(12)
         .align_y(Alignment::Center)
+        .width(Length::Fill)
         .into()],
         palette,
     );
@@ -1555,6 +1478,70 @@ fn grouped_card(rows: Vec<Element<'_, Message>>, palette: GeistPalette) -> Eleme
         .into()
 }
 
+fn setting_row<'a>(
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    control: Element<'a, Message>,
+    palette: GeistPalette,
+) -> Element<'a, Message> {
+    let mut left = column![
+        text(title)
+            .size(13)
+            .font(FONT_SANS)
+            .color(palette.text_primary),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    if let Some(sub) = subtitle {
+        left = left.push(
+            text(sub)
+                .size(11.5)
+                .font(FONT_SANS)
+                .color(palette.text_secondary),
+        );
+    }
+    row![left, container(control).width(Length::Shrink)]
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+fn stacked_setting_row<'a>(
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    control: Element<'a, Message>,
+    palette: GeistPalette,
+) -> Element<'a, Message> {
+    let mut col = column![
+        text(title)
+            .size(13)
+            .font(FONT_SANS)
+            .color(palette.text_primary),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+    if let Some(sub) = subtitle {
+        col = col.push(
+            text(sub)
+                .size(11.5)
+                .font(FONT_SANS)
+                .color(palette.text_secondary),
+        );
+    }
+    col.push(
+        container(control)
+            .padding(Padding {
+                top: 4.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Shrink),
+    )
+    .into()
+}
+
 fn toggle_row<'a>(
     label: &'static str,
     is_on: bool,
@@ -1565,11 +1552,13 @@ fn toggle_row<'a>(
         text(label)
             .size(13)
             .font(FONT_SANS)
-            .color(palette.text_primary),
-        Space::new().width(Length::Fill),
-        toggle_switch(is_on, msg, palette),
+            .color(palette.text_primary)
+            .width(Length::Fill),
+        container(toggle_switch(is_on, msg, palette)).width(Length::Shrink),
     ]
+    .spacing(14)
     .align_y(Alignment::Center)
+    .width(Length::Fill)
     .into()
 }
 
@@ -1696,9 +1685,15 @@ fn option_pill(
     msg: Message,
     palette: GeistPalette,
 ) -> Element<'static, Message> {
-    button(text(label).size(12).font(FONT_SANS))
-        .padding([6, 13])
-        .on_press(msg)
-        .style(move |_, status| pill_button_style(palette, selected, status))
-        .into()
+    button(
+        text(label)
+            .size(12)
+            .font(FONT_SANS)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Shrink)
+    .padding([6, 12])
+    .on_press(msg)
+    .style(move |_, status| pill_button_style(palette, selected, status))
+    .into()
 }

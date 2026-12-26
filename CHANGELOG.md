@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-26
+
+### Performance
+- **Single-GPU Architecture (`tiny-skia`)**: Enabled `iced` software `tiny-skia` backend by default for `Auto` and `Eco` profiles (eliminating Dual-GPU/VRAM contention with WebView2 while keeping ~0% idle CPU via zero idle redraws).
+- **Hard Discard (`ICoreWebView2Controller::Close()`)**: Explicitly closes WebView2 controllers on Hard Discard, Glance close, and shutdown so discarded tabs drop to 0 MB WebView2 RAM; tightened Eco live-tab cap to `4` tabs and `--renderer-process-limit=2` with `--process-per-site` and `--dns-prefetch-disable`.
+
+### Fixed
+- **Settings UI Overflow & Crushed Buttons**: Replaced unconstrained row layouts in `velo://settings` with consistent `setting_row` / `stacked_setting_row` helpers (`Length::Fill` descriptions, `Length::Shrink` non-wrapping pills, responsive `max_width(720)` container), eliminating the crushed `Standard` button in `Performance Profile` and off-screen `Import Selected Data` button across 800px, 1024px, and 1440px widths.
+- **InPrivate / Private Mode Layout Reset**: Private windows (`Ctrl+Shift+N` / `--private`) now read user UI preferences (`LayoutMode::ClassicTop`, `Theme`, `PerformanceProfile`, `Adblock`, `SearchEngine`) strictly read-only from `velo.db` (plus `--layout` CLI sync) without ever writing history, session, or cookies, and display a clear `Private` badge in both Chrome Classic Top and Zen Sidebar layouts.
+- **Adblock First-Page & Subframe Blocking**: WebView2 tabs now initialize on `about:blank`, attach `AddWebResourceRequestedFilter` + `adblock-rust` + COM handlers BEFORE navigating to the target URL, block cross-origin ad `subdocument` iframes, handle empty early `source_url` cleanly, expand the built-in EasyList/EasyPrivacy filter list (`VELOADB2` snapshot cache), and refresh the omnibox shield counter live via `EngineEvent::AdBlocked`.
+- **Bookmarks & Chrome Import Polish**: Replaced the unbookmarked `Link` icon with a crisp outline `Star` icon (`Icon::Star`), added middle-click new-tab support to the Bookmarks Bar, fixed the Chrome Import action button layout, and added clear import count summary banners.
+
+### Added
+- **Zero-Effort ETag Auto-Updater**: Automatic background GitHub Releases check 4 seconds after launch and every 4 hours thereafter using `If-None-Match` / `ETag` (`304 Not Modified` burns zero API quota), minimalist non-overlapping top update banner (`Velo vX.Y.Z hazır` + `Güncelle` / `Notlar` / `Kapat`) in both Classic Top and Zen Sidebar layouts, live `%` download progress streaming, CNG BCrypt SHA-256 verification, and silent Inno Setup auto-relaunch (`/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`).
+
 ## [1.1.0] - 2026-12-26
 
 ### Added
