@@ -777,7 +777,12 @@ fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
         ),
         shortcut_row("Glance Link Preview", "Alt + Left Click", palette),
         shortcut_row("Fullscreen", "F11", palette),
-        shortcut_row("Developer Tools", "F12 / Ctrl + Shift + I", palette),
+        shortcut_row(
+            "Developer Tools (Inspect)",
+            "F12 / Ctrl + Shift + I / J / C",
+            palette,
+        ),
+        shortcut_row("View Page Source", "Ctrl + U", palette),
         shortcut_row("Settings / Exit", "Ctrl + , / Ctrl + Shift + Q", palette),
     ];
 

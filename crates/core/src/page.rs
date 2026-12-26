@@ -126,7 +126,10 @@ pub fn resolve_input(raw: &str, search_engine: &SearchEngine) -> PageTarget {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("view-source:")
+    {
         return PageTarget::Web(trimmed.to_owned());
     }
 
@@ -307,6 +310,10 @@ mod tests {
         assert_eq!(
             resolve_input("https://vercel.com", &se),
             PageTarget::Web("https://vercel.com".to_owned())
+        );
+        assert_eq!(
+            resolve_input("view-source:https://vercel.com", &se),
+            PageTarget::Web("view-source:https://vercel.com".to_owned())
         );
     }
 

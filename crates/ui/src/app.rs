@@ -228,6 +228,9 @@ pub enum Message {
     ZoomOut,
     ZoomReset,
     OpenDevTools,
+    ViewPageSource,
+    InspectTab(TabId),
+    ViewTabSource(TabId),
     OpenHistory,
     AddressChanged(String),
     AddressSubmitted,
@@ -1365,11 +1368,62 @@ impl BrowserApp {
                 self.adjust_active_zoom(None);
             }
             Message::OpenDevTools => {
-                let id = self.active_tab().id;
+                self.menu_open = false;
+                self.downloads_open = false;
+                self.context_menu_tab = None;
+                self.palette.close();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+                let id = self
+                    .split_view
+                    .map_or_else(|| self.active_tab().id, |s| s.active_tab_id());
                 if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
                     && let Err(err) = engine.open_devtools()
                 {
                     warn!(?err, "WebView2 open_devtools failed");
+                }
+            }
+            Message::ViewPageSource => {
+                self.menu_open = false;
+                self.downloads_open = false;
+                self.context_menu_tab = None;
+                self.palette.close();
+                let id = self
+                    .split_view
+                    .map_or_else(|| self.active_tab().id, |s| s.active_tab_id());
+                if let Some(url) = self.tabs.iter().find(|t| t.id == id).and_then(|t| {
+                    let u = t.display_url();
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        Some(format!("view-source:{u}"))
+                    } else {
+                        None
+                    }
+                }) {
+                    return self.open_new_tab(PageTarget::Web(url));
+                }
+            }
+            Message::InspectTab(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.activate_tab_index(idx);
+                }
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id))
+                    && let Err(err) = engine.open_devtools()
+                {
+                    warn!(?err, "WebView2 inspect tab failed");
+                }
+            }
+            Message::ViewTabSource(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(url) = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+                    let u = t.display_url();
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        Some(format!("view-source:{u}"))
+                    } else {
+                        None
+                    }
+                }) {
+                    return self.open_new_tab(PageTarget::Web(url));
                 }
             }
             Message::OpenHistory => {
@@ -4262,6 +4316,7 @@ impl BrowserApp {
                     BrowserShortcut::ZoomOut => Message::ZoomOut,
                     BrowserShortcut::ZoomReset => Message::ZoomReset,
                     BrowserShortcut::OpenDevTools => Message::OpenDevTools,
+                    BrowserShortcut::ViewPageSource => Message::ViewPageSource,
                     BrowserShortcut::QuitApp => Message::Close,
                 };
                 return self.update(msg);
@@ -4731,6 +4786,8 @@ impl BrowserApp {
             PaletteCommand::OpenExtensions => {
                 self.open_or_focus_internal_page(InternalPage::Extensions)
             }
+            PaletteCommand::OpenDevTools => self.update(Message::OpenDevTools),
+            PaletteCommand::ViewPageSource => self.update(Message::ViewPageSource),
             PaletteCommand::TogglePinCurrentTab => {
                 self.toggle_pin_active_tab();
                 self.sync_active_webview();
@@ -5000,7 +5057,7 @@ impl BrowserApp {
         let mut pool = WebView2Pool::new(
             hwnd,
             user_data_dir,
-            cfg!(debug_assertions),
+            true,
             self.config.effective_renderer_limit_for_hardware(
                 self.hardware.total_ram_mb,
                 self.hardware.logical_cores,
@@ -5207,7 +5264,7 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
         return match ch.as_str().to_ascii_lowercase().as_str() {
             "t" => Some(Message::ReopenClosedTab),
             "r" => Some(Message::HardReload),
-            "i" => Some(Message::OpenDevTools),
+            "i" | "j" | "c" => Some(Message::OpenDevTools),
             "o" => Some(Message::OpenBookmarksPage),
             "a" => Some(Message::OpenTabSearch),
             "b" => Some(Message::ToggleBookmarksBar),
@@ -5234,6 +5291,7 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
             "d" => Some(Message::ToggleBookmarkActive),
             "h" => Some(Message::OpenHistory),
             "j" => Some(Message::OpenDownloadsPage),
+            "u" => Some(Message::ViewPageSource),
             "," => Some(Message::NavigateCurrent(String::from("velo://settings"))),
             "+" | "=" => Some(Message::ZoomIn),
             "-" | "_" => Some(Message::ZoomOut),

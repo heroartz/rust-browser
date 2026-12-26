@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-26
+
+### Added
+- **Full Developer Tools & Inspect Element Support in Release Builds**:
+  - Enabled Edge WebView2 DevTools (`AreDevToolsEnabled = true`) and native right-click context menus (`AreDefaultContextMenusEnabled = true`) in both Release and Debug builds so right-clicking any page element natively displays **"Inspect" ("İncele")** and **"View page source" ("Sayfa kaynağını görüntüle")** with zero idle memory overhead.
+  - Added full Chrome DevTools keyboard shortcuts (`F12`, `Ctrl+Shift+I`, `Ctrl+Shift+J`, `Ctrl+Shift+C`) and **View Page Source** (`Ctrl+U` + `view-source:` omnibox URL support).
+  - Added **Developer Tools (Inspect)** and **View Page Source** actions to the `[•••]` App Menu, Tab Right-Click Context Menu, `Ctrl+K` Command Palette, and `velo://settings` Shortcuts reference.
+
 ## [1.4.1] - 2026-12-26
 
 ### Performance

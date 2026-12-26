@@ -176,6 +176,22 @@ pub fn view_panel(
             palette,
         ),
         menu_row(
+            Icon::Sliders,
+            "Developer Tools (Inspect)",
+            Some("F12"),
+            false,
+            Message::OpenDevTools,
+            palette,
+        ),
+        menu_row(
+            Icon::Eye,
+            "View Page Source",
+            Some("Ctrl+U"),
+            false,
+            Message::ViewPageSource,
+            palette,
+        ),
+        menu_row(
             Icon::Upload,
             "Import from Chrome",
             None,

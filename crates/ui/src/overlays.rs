@@ -703,10 +703,27 @@ pub fn tab_context_menu_panel<'a>(
             Message::DiscardSpecificTab(tab_id),
             palette,
         ),
-        hairline(palette),
     ]
     .spacing(2)
     .padding([4, 6]);
+
+    if tab.target.is_web() {
+        col = col
+            .push(ctx_row(
+                Icon::Sliders,
+                "Inspect (DevTools)",
+                Message::InspectTab(tab_id),
+                palette,
+            ))
+            .push(ctx_row(
+                Icon::Eye,
+                "View Page Source",
+                Message::ViewTabSource(tab_id),
+                palette,
+            ));
+    }
+
+    col = col.push(hairline(palette));
 
     // Tab Group actions
     if tab.group_id.is_some() {

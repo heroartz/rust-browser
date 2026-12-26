@@ -39,6 +39,8 @@ pub enum PaletteCommand {
     NewPrivateWindow,
     OpenBookmarks,
     OpenExtensions,
+    OpenDevTools,
+    ViewPageSource,
     ToggleTheme,
     ClearHistory,
     NewTab,
@@ -50,7 +52,7 @@ pub enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::TrimMemoryNow,
         Self::SuspendInactiveTabs,
         Self::DiscardInactiveTabs,
@@ -60,6 +62,8 @@ impl PaletteCommand {
         Self::OpenBookmarks,
         Self::OpenDownloads,
         Self::OpenExtensions,
+        Self::OpenDevTools,
+        Self::ViewPageSource,
         Self::TogglePinCurrentTab,
         Self::ReopenClosedTab,
         Self::ToggleRamBadge,
@@ -90,6 +94,8 @@ impl PaletteCommand {
             Self::OpenBookmarks => "Open Bookmarks Manager",
             Self::OpenDownloads => "Open Downloads",
             Self::OpenExtensions => "Manage Chrome Extensions",
+            Self::OpenDevTools => "Open Developer Tools (Inspect)",
+            Self::ViewPageSource => "View Page Source",
             Self::TogglePinCurrentTab => "Pin / Unpin Current Tab",
             Self::ReopenClosedTab => "Reopen Closed Tab",
             Self::ToggleRamBadge => "Toggle RAM Badge",
@@ -121,6 +127,8 @@ impl PaletteCommand {
             Self::OpenBookmarks => "velo://bookmarks",
             Self::OpenDownloads => "Ctrl+J",
             Self::OpenExtensions => "Ctrl+Shift+E",
+            Self::OpenDevTools => "F12 / Ctrl+Shift+I",
+            Self::ViewPageSource => "Ctrl+U",
             Self::TogglePinCurrentTab => "Protect tab",
             Self::ReopenClosedTab => "Ctrl+Shift+T",
             Self::ToggleRamBadge => "App RAM metric",

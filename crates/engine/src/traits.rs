@@ -45,6 +45,7 @@ pub enum BrowserShortcut {
     ZoomOut,
     ZoomReset,
     OpenDevTools,
+    ViewPageSource,
     QuitApp,
 }
 

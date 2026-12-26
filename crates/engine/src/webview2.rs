@@ -54,7 +54,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_C, VK_CONTROL, VK_D, VK_E, VK_F, VK_F4, VK_F5, VK_F6, VK_F11, VK_F12, VK_H, VK_HOME, VK_I,
     VK_J, VK_K, VK_L, VK_LEFT, VK_MENU, VK_N, VK_NEXT, VK_NUMPAD0, VK_O, VK_OEM_COMMA,
     VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_Q, VK_R, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T,
-    VK_TAB, VK_V, VK_W,
+    VK_TAB, VK_U, VK_V, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
@@ -730,7 +730,8 @@ impl WebView2Engine {
     }
 
     /// Disables unused WebView2 features (`StatusBar`, `Autofill`, `PasswordAutosave`,
-    /// `PinchZoom`, `SwipeNavigation`, and release `DevTools`) to reduce overhead.
+    /// `PinchZoom`, `SwipeNavigation`) while keeping native right-click context menus
+    /// ("Inspect / İncele", "View page source") and DevTools enabled.
     fn configure_minimal_settings(&self, devtools_enabled: bool) {
         let core = self.core_webview2();
         // SAFETY: Valid COM `ICoreWebView2` pointer on the UI thread.
@@ -739,6 +740,7 @@ impl WebView2Engine {
                 return;
             };
             let _ = settings.SetIsStatusBarEnabled(false);
+            let _ = settings.SetAreDefaultContextMenusEnabled(true);
             let _ = settings.SetAreDevToolsEnabled(devtools_enabled);
 
             if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
@@ -1308,7 +1310,7 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
         if vk == u32::from(VK_R.0) {
             return Some(BrowserShortcut::HardReload);
         }
-        if vk == u32::from(VK_I.0) {
+        if vk == u32::from(VK_I.0) || vk == u32::from(VK_J.0) || vk == u32::from(VK_C.0) {
             return Some(BrowserShortcut::OpenDevTools);
         }
         if vk == u32::from(VK_O.0) {
@@ -1346,6 +1348,9 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
         }
         if vk == u32::from(VK_J.0) {
             return Some(BrowserShortcut::OpenDownloads);
+        }
+        if vk == u32::from(VK_U.0) {
+            return Some(BrowserShortcut::ViewPageSource);
         }
         if vk == u32::from(VK_B.0) {
             return Some(BrowserShortcut::ToggleSidebar);
