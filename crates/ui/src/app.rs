@@ -58,7 +58,7 @@ use windows::Win32::Foundation::HWND;
 
 const BLUR_TARGET_ID: &str = "__velo_blur_sink";
 const MAX_CLOSED_TAB_HISTORY: usize = 25;
-const MAINTENANCE_INTERVAL_SECS: u64 = 15;
+const MAINTENANCE_INTERVAL_SECS: u64 = 30;
 
 static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>>> =
     OnceLock::new();
@@ -117,6 +117,7 @@ pub enum Message {
     OpenDownloadedFile(PathBuf),
     DeleteDownloadRecord(i64),
     ClearDownloadsHistory,
+    CancelDownload(u64),
     RevealDownloadInFolder(PathBuf),
     HistorySearchChanged(String),
     SelectHistoryFilter(HistoryFilter),
@@ -444,7 +445,11 @@ impl BrowserApp {
             Message::WindowResized(width) => {
                 self.window_width_logical = width.max(720.0);
                 self.sync_titlebar_hit_test();
-                // Ensure WebView2 matches exact physical client rect right after maximize/restore.
+                // Restore NORMAL memory target on the active tab after un-minimizing and
+                // keep WebView2 bounds synced with exact physical client rect.
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(self.active_tab().id)) {
+                    let _ = engine.set_low_memory_mode(false);
+                }
                 self.sync_active_webview_bounds_only();
             }
 
@@ -458,6 +463,9 @@ impl BrowserApp {
             }
 
             Message::Minimize => {
+                if let Some(pool) = &self.pool {
+                    pool.set_all_low_memory(true);
+                }
                 let task = self.trim_memory_async();
                 if let Some(hwnd) = self.hwnd {
                     minimize_window(hwnd);
@@ -476,6 +484,7 @@ impl BrowserApp {
             }
             Message::Close => {
                 self.persist_session();
+                WebView2Engine::clear_download_handles();
                 if let Some(pool) = &mut self.pool {
                     pool.close_all();
                 }
@@ -676,6 +685,25 @@ impl BrowserApp {
                 self.downloads
                     .retain(|d| d.status == DownloadStatus::InProgress);
                 self.downloads_history_cache.clear();
+            }
+            Message::CancelDownload(download_id) => {
+                let _ = WebView2Engine::cancel_download(download_id);
+                let mut cancelled_snapshot = None;
+                if let Some(item) = self.downloads.iter_mut().find(|d| d.id == download_id) {
+                    item.status = DownloadStatus::Interrupted;
+                    cancelled_snapshot = Some(item.clone());
+                }
+                if let (Some(db), Some(snap)) = (&self.db, cancelled_snapshot) {
+                    let bytes = snap.total_bytes.unwrap_or(snap.received_bytes);
+                    let _ = db.upsert_download_record(
+                        &snap.url,
+                        &snap.filename,
+                        &snap.file_path,
+                        bytes,
+                        "interrupted",
+                    );
+                }
+                self.refresh_downloads_history_cache();
             }
             Message::RevealDownloadInFolder(path) => {
                 if let Err(err) = reveal_in_explorer(&path) {
@@ -1588,10 +1616,7 @@ impl BrowserApp {
             }
         }
 
-        let high_memory_pressure = self.memory.engine_working_set_bytes > 130 * 1024 * 1024
-            || self.memory.browser_working_set_bytes > 45 * 1024 * 1024;
-
-        if freed_any || high_memory_pressure {
+        if freed_any {
             self.trim_memory_async()
         } else if self.config.show_metrics_badge {
             sample_memory_async(self.webview_pid())
@@ -1700,26 +1725,33 @@ impl BrowserApp {
         match tab_event.event {
             EngineEvent::UrlChanged(url) => {
                 let mut tab_title = url.clone();
+                let mut changed = false;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id)
                     && tab.target.is_web()
                 {
-                    tab.target = PageTarget::Web(url.clone());
+                    changed = tab.display_url() != url;
+                    if changed {
+                        tab.target = PageTarget::Web(url.clone());
+                    }
                     tab_title.clone_from(&tab.title);
                     if tab.id == active_id && !self.address_focused {
                         self.address_input = url.clone();
                     }
                 }
-                if let Some(db) = &self.db {
-                    let _ = db.record_visit(&url, &tab_title);
+                if changed {
+                    if let Some(db) = &self.db {
+                        let _ = db.record_visit(&url, &tab_title);
+                    }
+                    self.refresh_active_bookmark_flag();
+                    self.persist_session();
                 }
-                self.refresh_active_bookmark_flag();
-                self.persist_session();
             }
             EngineEvent::TitleChanged(title) => {
                 if !title.trim().is_empty() {
                     let mut maybe_url = None;
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id)
                         && tab.target.is_web()
+                        && tab.title != title
                     {
                         tab.title = title.clone();
                         maybe_url = Some(tab.display_url().to_owned());
@@ -1727,7 +1759,6 @@ impl BrowserApp {
                     if let (Some(db), Some(url)) = (&self.db, maybe_url) {
                         let _ = db.update_history_title(&url, &title);
                     }
-                    self.persist_session();
                 }
             }
             EngineEvent::LoadStarted => {
@@ -1875,7 +1906,6 @@ impl BrowserApp {
 
         let was_active = pos == self.active_index;
         let removed_tab = self.tabs.remove(pos);
-        let closed_was_web = removed_tab.target.is_web();
         self.anim.trigger_tab_close(removed_tab, pos, Instant::now());
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len() - 1;
@@ -1888,11 +1918,7 @@ impl BrowserApp {
         }
         self.sync_titlebar_hit_test();
         self.persist_session();
-        if closed_was_web {
-            self.trim_memory_async()
-        } else {
-            Task::none()
-        }
+        Task::none()
     }
 
     fn reopen_last_closed_tab(&mut self) -> Task<Message> {

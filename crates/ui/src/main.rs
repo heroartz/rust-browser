@@ -26,18 +26,15 @@ fn main() -> iced::Result {
         .with_target(false)
         .init();
 
-    // Force DX12 backend, low-latency Mailbox presentation (120+ FPS tear-free on high-refresh
-    // monitors), and low-power GPU adapter selection to keep chrome VRAM/RAM minimal.
+    // Use hardware-accelerated DX12 + native AutoVsync so wgpu adapts seamlessly to the
+    // monitor's native refresh rate (120Hz / 144Hz / 165Hz) without tearing or a 60 FPS cap.
     // SAFETY: Called at startup before any worker threads are spawned.
     unsafe {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             std::env::set_var("WGPU_BACKEND", "dx12");
         }
-        if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
-            std::env::set_var("WGPU_POWER_PREFERENCE", "low_power");
-        }
         if std::env::var_os("ICED_PRESENT_MODE").is_none() {
-            std::env::set_var("ICED_PRESENT_MODE", "mailbox");
+            std::env::set_var("ICED_PRESENT_MODE", "auto_vsync");
         }
     }
 

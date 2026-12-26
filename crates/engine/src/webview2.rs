@@ -12,6 +12,8 @@ use crate::traits::{
     EngineEventCallback, EngineResult, RenderEngine, ViewportBounds,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,22 +61,24 @@ use wry::{
 
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Builds the low-memory Chromium/Edge WebView2 command-line argument string with
-/// configurable `--renderer-process-limit`.
+thread_local! {
+    /// UI-thread (COM STA) registry of in-flight `ICoreWebView2DownloadOperation` handles
+    /// so the user can cancel active downloads from the Downloads popover or `velo://downloads`.
+    static ACTIVE_DOWNLOADS: RefCell<HashMap<u64, ICoreWebView2DownloadOperation>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Builds the 120Hz-smooth, background-lean Chromium/Edge WebView2 command-line arguments:
+/// - Keeps full DirectComposition VSync (native 120Hz/144Hz/165Hz) + GPU rasterization + zero-copy
+/// - Keeps only zero-FPS-impact background memory flags (`SpareRendererForSitePerProcess`, `BackForwardCache`, etc.)
 fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
     let limit = renderer_process_limit.clamp(1, 8);
     format!(
-        "--enable-low-end-device-mode \
+        "--enable-gpu-rasterization \
+         --enable-zero-copy \
          --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache \
-         --force-gpu-mem-available-mb=64 \
-         --num-raster-threads=1 \
-         --disable-gpu-shader-disk-cache \
-         --disable-software-rasterizer \
          --process-per-site \
          --renderer-process-limit={limit} \
-         --disk-cache-size=16777216 \
-         --media-cache-size=16777216 \
-         --js-flags=--max-old-space-size=192 \
          --disable-background-networking \
          --disable-component-update \
          --disable-default-apps \
@@ -211,7 +215,9 @@ impl WebView2Engine {
             _context: context,
         };
         engine.configure_minimal_settings(config.devtools_enabled);
-        let _ = engine.set_low_memory_mode(true);
+        // Active/visible tabs run at NORMAL memory target for full 120Hz smoothness;
+        // LOW is applied only to background/passive tabs or when minimized.
+        let _ = engine.set_low_memory_mode(!config.initially_visible);
         engine.set_bounds(config.bounds)?;
 
         if let Some(adblock) = &config.adblock {
@@ -293,6 +299,33 @@ impl WebView2Engine {
         self.reload()
     }
 
+    /// Cancels an active WebView2 download by `download_id` on the UI thread.
+    /// Returns `true` if a live `ICoreWebView2DownloadOperation` was found and cancelled.
+    #[must_use]
+    pub fn cancel_download(download_id: u64) -> bool {
+        let op = ACTIVE_DOWNLOADS.with(|map| map.borrow_mut().remove(&download_id));
+        if let Some(operation) = op {
+            // SAFETY: Valid COM `ICoreWebView2DownloadOperation` on the UI STA thread.
+            match unsafe { operation.Cancel() } {
+                Ok(()) => {
+                    info!(download_id, "Cancelled active WebView2 download");
+                    true
+                }
+                Err(err) => {
+                    debug!(?err, download_id, "ICoreWebView2DownloadOperation::Cancel failed");
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Releases all tracked download COM handles on application shutdown.
+    pub fn clear_download_handles() {
+        ACTIVE_DOWNLOADS.with(|map| map.borrow_mut().clear());
+    }
+
     /// Brings this tab's `WRY_WEBVIEW` child container to top of Z-order, applies exact
     /// physical viewport bounds, shows it, switches memory target to NORMAL, and notifies WebView2.
     pub fn show_at_bounds(&self, bounds: ViewportBounds) -> EngineResult<()> {
@@ -304,7 +337,7 @@ impl WebView2Engine {
         };
         let controller = self.controller();
         Self::apply_controller_viewport(&controller, rect, true);
-        let _ = self.set_low_memory_mode(true);
+        let _ = self.set_low_memory_mode(false);
         self.set_visible(true)?;
         Self::notify_parent_moved(&controller);
         Ok(())
@@ -406,6 +439,11 @@ impl WebView2Engine {
         }
 
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |webview, args| {
+            // Fast-path exit when shield is off: zero COM calls or heap allocations.
+            if !adblock.is_enabled() {
+                return Ok(());
+            }
+
             let Some(args) = args else {
                 return Ok(());
             };
@@ -492,6 +530,9 @@ impl WebView2Engine {
             };
 
             let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+            ACTIVE_DOWNLOADS.with(|map| {
+                map.borrow_mut().insert(download_id, operation.clone());
+            });
             let url = read_download_uri(&operation);
             let file_path = read_download_path(&operation);
             let total_bytes = read_download_total(&operation);
@@ -529,13 +570,19 @@ impl WebView2Engine {
             let state_cb = Arc::clone(&on_event);
             let state_handler = StateChangedEventHandler::create(Box::new(move |op, _unk| {
                 if let Some(op) = op {
+                    let status = read_download_status(&op);
+                    if status != DownloadStatus::InProgress {
+                        ACTIVE_DOWNLOADS.with(|map| {
+                            map.borrow_mut().remove(&download_id);
+                        });
+                    }
                     state_cb(EngineEvent::Download(DownloadUpdate {
                         download_id,
                         url: url.clone(),
                         file_path: file_path.clone(),
                         received_bytes: read_download_received(&op),
                         total_bytes: read_download_total(&op),
-                        status: read_download_status(&op),
+                        status,
                     }));
                 }
                 Ok(())
@@ -1014,7 +1061,7 @@ impl RenderEngine for WebView2Engine {
                 source,
             })?;
         }
-        let _ = self.set_low_memory_mode(true);
+        let _ = self.set_low_memory_mode(false);
         Ok(())
     }
 

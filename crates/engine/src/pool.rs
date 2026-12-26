@@ -157,6 +157,14 @@ impl WebView2Pool {
         }
     }
 
+    /// Sets `MemoryUsageTargetLevel` (`LOW` / `NORMAL`) across all live WebView2 tabs
+    /// (used to drop all tabs to `LOW` when the browser window is minimized).
+    pub fn set_all_low_memory(&self, low_memory: bool) {
+        for engine in self.instances.values() {
+            let _ = engine.set_low_memory_mode(low_memory);
+        }
+    }
+
     /// Stage 1 Hybrid Suspension: hides the tab and invokes `TrySuspend` + low-memory target.
     pub fn soft_suspend(&self, tab_id: TabId) -> EngineResult<bool> {
         let Some(engine) = self.instances.get(&tab_id) else {

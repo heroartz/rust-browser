@@ -244,10 +244,32 @@ fn download_row<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Element<'a
     };
 
     let reveal_path = item.file_path.clone();
-    let reveal_btn = button(text("Show in Folder").size(11).font(FONT_MONO))
-        .padding([3, 8])
-        .on_press(Message::RevealDownloadInFolder(reveal_path))
-        .style(move |_, status| pill_button_style(palette, false, status));
+    let mut actions = row![].spacing(6).align_y(Alignment::Center);
+    if item.status == DownloadStatus::InProgress {
+        actions = actions.push(
+            button(
+                row![
+                    icons::view(Icon::Close, 10.0, palette.badge_red),
+                    text("Cancel")
+                        .size(11)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .on_press(Message::CancelDownload(item.id))
+            .style(move |_, status| pill_button_style(palette, false, status)),
+        );
+    } else {
+        actions = actions.push(
+            button(text("Show in Folder").size(11).font(FONT_MONO))
+                .padding([3, 8])
+                .on_press(Message::RevealDownloadInFolder(reveal_path))
+                .style(move |_, status| pill_button_style(palette, false, status)),
+        );
+    }
 
     container(
         column![
@@ -257,7 +279,7 @@ fn download_row<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Element<'a
                     .font(FONT_SANS)
                     .color(palette.text_primary),
                 Space::new().width(Length::Fill),
-                reveal_btn,
+                actions,
             ]
             .spacing(8)
             .align_y(Alignment::Center),

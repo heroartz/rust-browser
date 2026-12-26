@@ -318,11 +318,23 @@ fn live_download_card<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Elem
                 .font(FONT_MONO)
                 .color(palette.text_secondary),
             Space::new().width(Length::Fill),
+            button(
+                row![
+                    icons::view(Icon::Close, 11.0, palette.badge_red),
+                    text("Cancel").size(11.5).font(FONT_SANS),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 11])
+            .on_press(Message::CancelDownload(item.id))
+            .style(move |_, status| pill_button_style(palette, false, status)),
             button(text("Show in folder").size(11.5).font(FONT_SANS))
-                .padding([4, 10])
+                .padding([5, 11])
                 .on_press(Message::RevealDownloadInFolder(reveal_path))
                 .style(move |_, status| pill_button_style(palette, false, status)),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
     ]
     .spacing(3)
