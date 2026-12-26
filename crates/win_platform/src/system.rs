@@ -21,6 +21,10 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
 use windows_core::{HSTRING, PCWSTR};
 
@@ -33,6 +37,8 @@ const WEBVIEW2_BOOTSTRAPPER_URL: &str = "https://go.microsoft.com/fwlink/p/?Link
 /// Thresholds for automatic Low-Hardware ("Patates PC" / Eco) detection.
 pub const LOW_SPEC_RAM_THRESHOLD_MB: u64 = 8 * 1024;
 pub const LOW_SPEC_CORES_THRESHOLD: usize = 4;
+pub const ULTRA_LOW_SPEC_RAM_THRESHOLD_MB: u64 = 4 * 1024;
+pub const ULTRA_LOW_SPEC_CORES_THRESHOLD: usize = 2;
 
 /// Physical host hardware profile detected at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +46,8 @@ pub struct SystemHardwareProfile {
     pub total_ram_mb: u64,
     pub logical_cores: usize,
     pub is_low_spec: bool,
+    /// True on 2–4 GB RAM or dual-core (<= 2 logical core) systems requiring tight process pacing.
+    pub is_ultra_low_spec: bool,
 }
 
 impl SystemHardwareProfile {
@@ -51,11 +59,34 @@ impl SystemHardwareProfile {
             std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
         let is_low_spec =
             total_ram_mb <= LOW_SPEC_RAM_THRESHOLD_MB || logical_cores <= LOW_SPEC_CORES_THRESHOLD;
+        let is_ultra_low_spec = total_ram_mb <= ULTRA_LOW_SPEC_RAM_THRESHOLD_MB
+            || logical_cores <= ULTRA_LOW_SPEC_CORES_THRESHOLD;
 
         Self {
             total_ram_mb,
             logical_cores,
             is_low_spec,
+            is_ultra_low_spec,
+        }
+    }
+}
+
+/// Lowers the calling background worker thread's Windows scheduling priority so UI input
+/// and active WebView2 rendering never stutter on 2-core CPUs.
+pub fn set_current_thread_below_normal() {
+    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for the calling thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Places a heavy background worker (adblock compile, Chrome import, CRX unzip) into
+/// Windows background/idle scheduling priority (low CPU + low I/O priority).
+pub fn set_current_thread_background() {
+    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for the calling thread.
+    unsafe {
+        if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_err() {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
         }
     }
 }

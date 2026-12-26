@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+### Added
+- **Chrome Extension Support (MV3 & WebView2-compatible MV2)**:
+  - Enabled `SetAreBrowserExtensionsEnabled(TRUE)` and safe Rust COM wrappers for `ICoreWebView2Profile7` (`AddBrowserExtension`, `GetBrowserExtensions`, `Enable`, `Remove`).
+  - Built pure-Rust CRX3/CRX2 header parser, zip-slip guarded ZIP extractor (`flate2`), Chrome Web Store URL / 32-char Extension ID installer, unpacked folder loader, and `manifest.json` (`_locales` `__MSG_` + `action.default_popup` + `options_ui`) parser.
+  - Added `velo://extensions` management page (`Ctrl+Shift+E`), permissions approval card, toolbar Puzzle popover + pinned extension shortcuts, and a single pooled WebView2 popup host (`Close()` on dismiss for 0 MB idle footprint).
+- **Chrome-Level Unmistakable Incognito Mode**:
+  - Distinct dark slate `GeistPalette::INCOGNITO` palette overriding both Light and Dark themes, `— Gizli · Velo` window title, permanent high-contrast `Icon::Incognito` + `Gizli` / `Gizli (N)` badge in both Classic Top and Zen Sidebar layouts, and click-to-close `"Gizli moddasınız"` popover.
+  - Dedicated Chrome-style Incognito New Tab page (`"Gizli moda geçtiniz"`, two-column privacy summary, default-on third-party cookie toggle) while strictly preserving the user's `Classic Top` / `Zen Sidebar` layout and filtering extensions by `allow_in_incognito`.
+
+### Performance
+- **Unrestricted Dynamic Memory Pressure Engine (2–4 GB RAM / 2-Core CPU Safe)**:
+  - Added Win32 `GlobalMemoryStatusEx` OS memory pressure monitor (`Normal`, `Moderate`, `Critical`) driving transparent `TrySuspend` and Hard Discard (`Controller::Close()` -> 0 MB) with zero artificial tab limits while strictly protecting active, Split View, audible, downloading, and pinned/essential tabs.
+  - Smart `EmptyWorkingSet` trimming triggered only on memory reclamation, minimize, or `Moderate`/`Critical` OS pressure (preventing page-fault thrashing during normal browsing).
+  - Universal default `tiny-skia` software UI backend (`<0.5%` idle CPU, 100% GPU/VRAM reserved for WebView2) and Windows `SetThreadPriority` (`BELOW_NORMAL` / `BACKGROUND_BEGIN`) on all background worker threads.
+
 ## [1.2.0] - 2026-12-26
 
 ### Performance

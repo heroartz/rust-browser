@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use velo_core::{AppConfig, TabMeta, UpdateCache, WorkspaceSessionMeta};
+use velo_core::{AppConfig, ExtensionRecord, TabMeta, UpdateCache, WorkspaceSessionMeta};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(350);
 
@@ -30,6 +30,7 @@ pub enum DbWriteOp {
     SaveAdblockAllowlist(Vec<String>),
     SaveUpdateCache(UpdateCache),
     SaveWorkspaceMeta(WorkspaceSessionMeta),
+    SaveExtensions(Vec<ExtensionRecord>),
     UpsertDownload {
         url: String,
         filename: String,
@@ -95,6 +96,7 @@ struct PendingBatch {
     allowlist: Option<Vec<String>>,
     update_cache: Option<UpdateCache>,
     workspace_meta: Option<WorkspaceSessionMeta>,
+    extensions: Option<Vec<ExtensionRecord>>,
     downloads: Vec<(String, String, PathBuf, u64, String)>,
 }
 
@@ -107,6 +109,7 @@ impl PendingBatch {
             && self.allowlist.is_none()
             && self.update_cache.is_none()
             && self.workspace_meta.is_none()
+            && self.extensions.is_none()
             && self.downloads.is_empty()
     }
 
@@ -129,6 +132,9 @@ impl PendingBatch {
             }
             DbWriteOp::SaveWorkspaceMeta(meta) => {
                 self.workspace_meta = Some(meta);
+            }
+            DbWriteOp::SaveExtensions(exts) => {
+                self.extensions = Some(exts);
             }
             DbWriteOp::UpsertDownload {
                 url,
@@ -190,6 +196,11 @@ impl PendingBatch {
             && let Err(err) = db.save_workspace_meta(&meta)
         {
             warn!(?err, "Async DB save_workspace_meta failed");
+        }
+        if let Some(exts) = self.extensions.take()
+            && let Err(err) = db.save_extensions(&exts)
+        {
+            warn!(?err, "Async DB save_extensions failed");
         }
         for (url, filename, file_path, total_bytes, status) in self.downloads.drain(..) {
             if let Err(err) =

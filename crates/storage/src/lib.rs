@@ -16,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing::{info, warn};
 use velo_core::{
-    AppConfig, Bookmark, DownloadRecord, HistoryEntry, ImportedEmail, PageTarget, SavedAccount,
-    SearchEngine, TabGroupId, TabLifecycle, TabMeta, UpdateCache, WorkspaceId,
+    AppConfig, Bookmark, DownloadRecord, ExtensionRecord, HistoryEntry, ImportedEmail, PageTarget,
+    SavedAccount, SearchEngine, TabGroupId, TabLifecycle, TabMeta, UpdateCache, WorkspaceId,
     WorkspaceSessionMeta, resolve_input,
 };
 
@@ -29,6 +29,7 @@ const KEY_APP_CONFIG: &str = "app_config_json";
 const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
 const KEY_UPDATE_CACHE: &str = "update_cache_json";
 const KEY_WORKSPACE_META: &str = "workspace_meta_json";
+const KEY_EXTENSIONS: &str = "extensions_json";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -84,6 +85,7 @@ pub struct StoragePaths {
     pub database_file: PathBuf,
     pub custom_filters_file: PathBuf,
     pub adblock_cache_file: PathBuf,
+    pub extensions_dir: PathBuf,
     pub logs_dir: PathBuf,
     /// True when this profile had no existing `velo.db` prior to launch (guaranteed clean first run).
     pub is_first_run: bool,
@@ -118,6 +120,7 @@ impl StoragePaths {
         let database_file = root.join("velo.db");
         let custom_filters_file = root.join("filters.txt");
         let adblock_cache_file = root.join("adblock-cache.dat");
+        let extensions_dir = root.join("extensions");
         let logs_dir = root.join("logs");
 
         if reset_profile && root.exists() {
@@ -126,7 +129,7 @@ impl StoragePaths {
 
         let is_first_run = !database_file.exists();
 
-        for dir in [&root, &webview2_data, &logs_dir] {
+        for dir in [&root, &webview2_data, &extensions_dir, &logs_dir] {
             fs::create_dir_all(dir).map_err(|source| StorageError::CreateDir {
                 path: dir.clone(),
                 source,
@@ -139,6 +142,7 @@ impl StoragePaths {
             database_file,
             custom_filters_file,
             adblock_cache_file,
+            extensions_dir,
             logs_dir,
             is_first_run,
             is_portable,
@@ -902,6 +906,31 @@ impl VeloDatabase {
         Ok(())
     }
 
+    pub fn save_extensions(&self, extensions: &[ExtensionRecord]) -> StorageResult<()> {
+        let json = serde_json::to_string(extensions)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY_EXTENSIONS, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_extensions(&self) -> StorageResult<Vec<ExtensionRecord>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![KEY_EXTENSIONS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn load_workspace_meta(&self) -> StorageResult<Option<WorkspaceSessionMeta>> {
         let raw: Option<String> = self
             .conn
@@ -1383,5 +1412,34 @@ mod tests {
 
         drop(ro);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persists_extension_metadata_and_incognito_flags() {
+        let db = VeloDatabase::open_in_memory().expect("in-memory sqlite");
+        let rec = ExtensionRecord {
+            id: String::from("cjpalhdlnbpafiamejdnhcphjbkeiagm"),
+            runtime_id: Some(String::from("runtime-ext-1")),
+            name: String::from("uBlock Origin Lite"),
+            version: String::from("1.2.3"),
+            description: String::from("Content blocker"),
+            enabled: true,
+            pinned_to_toolbar: true,
+            allow_in_incognito: true,
+            install_source: velo_core::ExtensionInstallSource::ChromeWebStore {
+                store_id: String::from("cjpalhdlnbpafiamejdnhcphjbkeiagm"),
+            },
+            install_dir: PathBuf::from("C:\\Velo\\extensions\\ublock"),
+            popup_path: Some(String::from("popup.html")),
+            options_path: Some(String::from("options.html")),
+            icon_path: Some(String::from("icon48.png")),
+            permissions: vec![String::from("storage")],
+            host_permissions: vec![String::from("<all_urls>")],
+            runtime_warning: None,
+        };
+        db.save_extensions(std::slice::from_ref(&rec))
+            .expect("save exts");
+        let loaded = db.load_extensions().expect("load exts");
+        assert_eq!(loaded, vec![rec]);
     }
 }

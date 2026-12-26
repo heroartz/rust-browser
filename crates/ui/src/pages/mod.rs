@@ -4,6 +4,7 @@
 pub mod about;
 pub mod bookmarks;
 pub mod downloads;
+pub mod extensions;
 pub mod history;
 pub mod newtab;
 pub mod settings;
@@ -15,8 +16,8 @@ use history::HistoryFilter;
 use iced::Element;
 use settings::SettingsSection;
 use velo_core::{
-    AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, HistoryEntry, ImportOptions,
-    ImportReport, ImportedEmail, InternalPage, SavedAccount, UpdateReleaseInfo,
+    AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, ExtensionRecord, HistoryEntry,
+    ImportOptions, ImportReport, ImportedEmail, InternalPage, SavedAccount, UpdateReleaseInfo,
 };
 use velo_win_platform::memory::MemorySnapshot;
 use velo_win_platform::system::SystemHardwareProfile;
@@ -24,6 +25,7 @@ use velo_win_platform::system::SystemHardwareProfile;
 /// Shared context passed to internal page renderers.
 pub struct InternalPageContext<'a> {
     pub palette: GeistPalette,
+    pub in_private: bool,
     pub config: &'a AppConfig,
     pub settings_section: SettingsSection,
     pub settings_search: &'a str,
@@ -62,13 +64,26 @@ pub struct InternalPageContext<'a> {
     pub available_update: Option<&'a UpdateReleaseInfo>,
     pub hardware: SystemHardwareProfile,
     pub eco_active: bool,
+    pub extensions: &'a [ExtensionRecord],
+    pub ext_store_input: &'a str,
+    pub ext_install_in_progress: bool,
+    pub ext_status_banner: Option<&'a str>,
+    pub pending_ext_install: Option<&'a ExtensionRecord>,
 }
 
 /// Renders the requested `InternalPage` using the active Zen/Geist palette.
 pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     match page {
         InternalPage::NewTab => {
-            newtab::view(ctx.palette, ctx.newtab_query, ctx.bookmarks, ctx.top_sites)
+            if ctx.in_private {
+                newtab::view_incognito(
+                    ctx.palette,
+                    ctx.newtab_query,
+                    ctx.config.block_third_party_cookies_in_private,
+                )
+            } else {
+                newtab::view(ctx.palette, ctx.newtab_query, ctx.bookmarks, ctx.top_sites)
+            }
         }
         InternalPage::History => history::view(
             ctx.palette,
@@ -88,6 +103,14 @@ pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a
             ctx.active_downloads,
             ctx.saved_downloads,
             ctx.downloads_search,
+        ),
+        InternalPage::Extensions => extensions::view(
+            ctx.palette,
+            ctx.extensions,
+            ctx.ext_store_input,
+            ctx.ext_install_in_progress,
+            ctx.ext_status_banner,
+            ctx.pending_ext_install,
         ),
         InternalPage::Settings => settings::view(ctx),
         InternalPage::About => about::view(

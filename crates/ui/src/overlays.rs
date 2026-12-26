@@ -17,18 +17,240 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Length};
 use velo_core::{
-    Bookmark, SplitOrientation, SplitPane, SplitViewState, TabGroup, TabGroupColor, TabMeta,
-    Workspace,
+    Bookmark, ExtensionRecord, SplitOrientation, SplitPane, SplitViewState, TabGroup,
+    TabGroupColor, TabMeta, Workspace, filter_extensions_for_mode,
 };
 
 pub const CONTEXT_PANEL_WIDTH: i32 = 256;
 pub const SITE_INFO_PANEL_WIDTH: i32 = 292;
+pub const INCOGNITO_PANEL_WIDTH: i32 = 276;
+pub const EXTENSIONS_PANEL_WIDTH: i32 = 296;
 pub const FIND_BAR_HEIGHT: i32 = 38;
 pub const GLANCE_BAR_HEIGHT: i32 = 36;
 pub const SPLIT_BAR_HEIGHT: i32 = 28;
 pub const BOOKMARKS_BAR_HEIGHT: i32 = 28;
 pub const UPDATE_BANNER_HEIGHT: i32 = 34;
+pub const EXT_POPUP_BAR_HEIGHT: i32 = 34;
 pub const FIND_INPUT_ID: &str = "velo_find_input";
+
+/// Renders the slim header strip above the pooled Chrome Extension popup WebView2 panel.
+#[must_use]
+pub fn extension_popup_header(
+    palette: GeistPalette,
+    ext_name: &str,
+    options_url: Option<String>,
+) -> Element<'_, Message> {
+    let mut header_row = row![
+        icons::view(Icon::Puzzle, 13.0, palette.accent_blue),
+        text(short_label(ext_name, 26))
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_primary)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .padding([0, 10]);
+
+    if let Some(opts) = options_url {
+        header_row = header_row.push(
+            button(
+                text("Options")
+                    .size(11)
+                    .font(FONT_SANS)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Shrink)
+            .padding([3, 8])
+            .on_press(Message::OpenUrlInNewTab(opts))
+            .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
+    header_row = header_row.push(
+        button(icons::view(Icon::Close, 12.0, palette.text_secondary))
+            .padding([4, 6])
+            .on_press(Message::CloseExtensionPopup)
+            .style(move |_, status| icon_button_style(palette, status)),
+    );
+
+    column![
+        container(header_row)
+            .width(Length::Fill)
+            .height(Length::Fixed((EXT_POPUP_BAR_HEIGHT - 1) as f32))
+            .align_y(Alignment::Center)
+            .style(move |_| box_style(palette.bg_surface, Color::TRANSPARENT, 0.0, 0.0)),
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .style(move |_| hairline_style(palette)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(EXT_POPUP_BAR_HEIGHT as f32))
+    .into()
+}
+
+/// Renders the Chrome-style Incognito summary popover when clicking the permanent "Gizli" pill.
+#[must_use]
+pub fn incognito_popover_panel(
+    palette: GeistPalette,
+    tab_count: usize,
+) -> Element<'static, Message> {
+    let body = column![
+        row![
+            icons::view(Icon::Incognito, 16.0, palette.accent_blue),
+            text("Gizli moddasınız")
+                .size(13.5)
+                .font(FONT_SANS)
+                .color(palette.text_primary)
+                .width(Length::Fill),
+            button(icons::view(Icon::Close, 11.5, palette.text_secondary))
+                .padding([3, 5])
+                .on_press(Message::ToggleIncognitoPopover)
+                .style(move |_, status| icon_button_style(palette, status)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        text(format!(
+            "{tab_count} gizli sekme açık. Bu oturumun geçmişi, çerezleri ve site verileri cihazda saklanmaz."
+        ))
+        .size(11.5)
+        .font(FONT_SANS)
+        .color(palette.text_secondary),
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .style(move |_| hairline_style(palette)),
+        button(
+            row![
+                icons::view(Icon::Close, 12.0, Color::WHITE),
+                text("Gizli oturumu kapat")
+                    .size(12)
+                    .font(FONT_SANS)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([7, 12])
+        .on_press(Message::Close)
+        .style(move |_, status| pill_button_style(palette, true, status)),
+    ]
+    .spacing(10)
+    .padding([12, 12]);
+
+    container(body)
+        .width(Length::Fixed(INCOGNITO_PANEL_WIDTH as f32))
+        .height(Length::Fill)
+        .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, 0.0))
+        .into()
+}
+
+/// Renders the docked Extensions puzzle popover listing active extensions & pin toggles.
+#[must_use]
+pub fn extensions_popover_panel(
+    palette: GeistPalette,
+    extensions: &[ExtensionRecord],
+    in_private: bool,
+) -> Element<'_, Message> {
+    let active_exts = filter_extensions_for_mode(extensions, in_private);
+    let mut list = column![].spacing(4).width(Length::Fill);
+
+    if active_exts.is_empty() {
+        list = list.push(
+            text(if in_private {
+                "Gizli modda izin verilen eklenti yok."
+            } else {
+                "Henüz etkin Chrome eklentisi yok."
+            })
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+        );
+    } else {
+        for ext in active_exts {
+            let id_trigger = ext.id.clone();
+            let id_pin = ext.id.clone();
+            let pin_tint = if ext.pinned_to_toolbar {
+                palette.accent_blue
+            } else {
+                palette.text_secondary
+            };
+            list = list.push(
+                row![
+                    button(
+                        row![
+                            icons::view(Icon::Puzzle, 13.0, palette.accent_blue),
+                            text(short_label(&ext.name, 22))
+                                .size(12)
+                                .font(FONT_SANS)
+                                .color(palette.text_primary)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .on_press(Message::TriggerExtensionAction(id_trigger))
+                    .style(move |_, status| palette_row_style(palette, false, status)),
+                    button(icons::view(Icon::Pin, 12.0, pin_tint))
+                        .padding([5, 6])
+                        .on_press(Message::ToggleExtensionPinned(id_pin))
+                        .style(move |_, status| icon_button_style(palette, status)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
+        }
+    }
+
+    let body = column![
+        row![
+            icons::view(Icon::Puzzle, 14.0, palette.accent_blue),
+            text("Extensions")
+                .size(13)
+                .font(FONT_SANS)
+                .color(palette.text_primary)
+                .width(Length::Fill),
+            button(icons::view(Icon::Close, 11.5, palette.text_secondary))
+                .padding([3, 5])
+                .on_press(Message::ToggleExtensionsPopover)
+                .style(move |_, status| icon_button_style(palette, status)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .style(move |_| hairline_style(palette)),
+        scrollable(list).height(Length::Fill),
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .style(move |_| hairline_style(palette)),
+        button(
+            row![
+                icons::view(Icon::Settings, 12.5, palette.text_secondary),
+                text("Manage Extensions")
+                    .size(12)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([7, 10])
+        .on_press(Message::OpenExtensionsPage)
+        .style(move |_, status| pill_button_style(palette, false, status)),
+    ]
+    .spacing(8)
+    .padding([12, 12]);
+
+    container(body)
+        .width(Length::Fixed(EXTENSIONS_PANEL_WIDTH as f32))
+        .height(Length::Fill)
+        .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, 0.0))
+        .into()
+}
 
 /// Renders a minimalist, zero-Z-order-conflict single-line automatic update bar
 /// positioned directly above the WebView2 viewport (visible in both Classic Top and Zen Sidebar).

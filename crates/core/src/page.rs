@@ -11,6 +11,7 @@ pub enum InternalPage {
     History,
     Bookmarks,
     Downloads,
+    Extensions,
     Settings,
     About,
 }
@@ -24,6 +25,7 @@ impl InternalPage {
             Self::History => "velo://history",
             Self::Bookmarks => "velo://bookmarks",
             Self::Downloads => "velo://downloads",
+            Self::Extensions => "velo://extensions",
             Self::Settings => "velo://settings",
             Self::About => "velo://about",
         }
@@ -37,6 +39,7 @@ impl InternalPage {
             Self::History => "History",
             Self::Bookmarks => "Bookmarks",
             Self::Downloads => "Downloads",
+            Self::Extensions => "Extensions",
             Self::Settings => "Settings",
             Self::About => "About Velo",
         }
@@ -51,6 +54,9 @@ impl InternalPage {
             "velo://history" | "app://history" | "chrome://history" => Some(Self::History),
             "velo://bookmarks" | "app://bookmarks" | "chrome://bookmarks" => Some(Self::Bookmarks),
             "velo://downloads" | "app://downloads" | "chrome://downloads" => Some(Self::Downloads),
+            "velo://extensions" | "app://extensions" | "chrome://extensions" => {
+                Some(Self::Extensions)
+            }
             "velo://settings" | "app://settings" | "chrome://settings" => Some(Self::Settings),
             "velo://about" | "app://about" => Some(Self::About),
             _ => None,

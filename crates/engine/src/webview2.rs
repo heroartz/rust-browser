@@ -34,16 +34,19 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19,
     ICoreWebView2Controller, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
-    ICoreWebView2Profile2, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings4, ICoreWebView2Settings5,
+    ICoreWebView2Settings6,
 };
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    BrowserExtensionRemoveCompletedHandler, BytesReceivedChangedEventHandler,
     ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     DownloadStartingEventHandler, FocusChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NewWindowRequestedEventHandler,
-    ProcessFailedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -95,7 +98,6 @@ fn build_low_ram_browser_args(renderer_process_limit: u32, eco_mode: bool) -> St
          --disable-background-networking \
          --disable-component-update \
          --disable-default-apps \
-         --disable-extensions \
          --disable-component-extensions-with-background-pages \
          --disable-sync \
          --disable-translate \
@@ -190,6 +192,7 @@ impl WebView2Engine {
             .with_theme(wry_theme)
             .with_devtools(config.devtools_enabled)
             .with_incognito(config.in_private)
+            .with_browser_extensions_enabled(true)
             .with_additional_browser_args(browser_args)
             .with_browser_accelerator_keys(true)
             .with_focused(false);
@@ -263,6 +266,168 @@ impl WebView2Engine {
         }
 
         Ok(engine)
+    }
+
+    /// Loads an unpacked/extracted Chrome extension directory into the shared WebView2 profile
+    /// via `ICoreWebView2Profile7::AddBrowserExtension`, reporting the runtime extension ID or error.
+    pub fn add_browser_extension(
+        &self,
+        local_id: String,
+        extension_dir: &std::path::Path,
+        on_event: Option<EngineEventCallback>,
+    ) {
+        let Ok(core13) = self.core_webview2().cast::<ICoreWebView2_13>() else {
+            if let Some(cb) = on_event {
+                cb(EngineEvent::ExtensionLoaded {
+                    local_id,
+                    runtime_id: None,
+                    error: Some(String::from(
+                        "WebView2 Runtime does not expose ICoreWebView2_13",
+                    )),
+                });
+            }
+            return;
+        };
+        let Ok(profile) = (unsafe { core13.Profile() }) else {
+            return;
+        };
+        let Ok(profile7) = profile.cast::<ICoreWebView2Profile7>() else {
+            if let Some(cb) = on_event {
+                cb(EngineEvent::ExtensionLoaded {
+                    local_id,
+                    runtime_id: None,
+                    error: Some(String::from(
+                        "Installed WebView2 Runtime is too old for Browser Extensions (needs Profile7)",
+                    )),
+                });
+            }
+            return;
+        };
+
+        let path_w = windows_core::HSTRING::from(extension_dir.as_os_str());
+        let local_id_cb = local_id.clone();
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+            move |hr, ext| {
+                if hr.is_ok()
+                    && let Some(ext) = ext
+                {
+                    let mut pwstr = PWSTR::null();
+                    let rt_id = if unsafe { ext.Id(&raw mut pwstr) }.is_ok() {
+                        Some(take_pwstr(pwstr))
+                    } else {
+                        None
+                    };
+                    info!(local_id = %local_id_cb, runtime_id = ?rt_id, "Loaded WebView2 browser extension");
+                    if let Some(cb) = &on_event {
+                        cb(EngineEvent::ExtensionLoaded {
+                            local_id: local_id_cb.clone(),
+                            runtime_id: rt_id,
+                            error: None,
+                        });
+                    }
+                } else {
+                    let msg = format!(
+                        "WebView2 rejected extension ({hr:?}; unsupported Chrome-only API or invalid manifest)"
+                    );
+                    debug!(local_id = %local_id_cb, %msg, "AddBrowserExtension failed");
+                    if let Some(cb) = &on_event {
+                        cb(EngineEvent::ExtensionLoaded {
+                            local_id: local_id_cb.clone(),
+                            runtime_id: None,
+                            error: Some(msg),
+                        });
+                    }
+                }
+                Ok(())
+            },
+        ));
+
+        // SAFETY: Valid `ICoreWebView2Profile7` COM pointer and null-terminated HSTRING on UI thread.
+        if let Err(err) = unsafe { profile7.AddBrowserExtension(&path_w, &handler) } {
+            debug!(?err, local_id = %local_id, "AddBrowserExtension call failed");
+        }
+    }
+
+    /// Enables or disables a loaded WebView2 browser extension by its `runtime_id`.
+    pub fn set_browser_extension_enabled(&self, runtime_id: &str, enabled: bool) {
+        let Ok(core13) = self.core_webview2().cast::<ICoreWebView2_13>() else {
+            return;
+        };
+        let Ok(profile) = (unsafe { core13.Profile() }) else {
+            return;
+        };
+        let Ok(profile7) = profile.cast::<ICoreWebView2Profile7>() else {
+            return;
+        };
+        let target = runtime_id.to_owned();
+        let handler =
+            ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+                if hr.is_ok()
+                    && let Some(list) = list
+                {
+                    let mut count = 0_u32;
+                    if unsafe { list.Count(&raw mut count) }.is_ok() {
+                        for i in 0..count {
+                            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                                let mut pwstr = PWSTR::null();
+                                if unsafe { ext.Id(&raw mut pwstr) }.is_ok()
+                                    && take_pwstr(pwstr) == target
+                                {
+                                    let done = BrowserExtensionEnableCompletedHandler::create(
+                                        Box::new(|_| Ok(())),
+                                    );
+                                    let _ = unsafe { ext.Enable(enabled, &done) };
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        // SAFETY: Valid `ICoreWebView2Profile7` COM pointer on UI thread.
+        let _ = unsafe { profile7.GetBrowserExtensions(&handler) };
+    }
+
+    /// Unloads and removes a WebView2 browser extension by its `runtime_id`.
+    pub fn remove_browser_extension(&self, runtime_id: &str) {
+        let Ok(core13) = self.core_webview2().cast::<ICoreWebView2_13>() else {
+            return;
+        };
+        let Ok(profile) = (unsafe { core13.Profile() }) else {
+            return;
+        };
+        let Ok(profile7) = profile.cast::<ICoreWebView2Profile7>() else {
+            return;
+        };
+        let target = runtime_id.to_owned();
+        let handler =
+            ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+                if hr.is_ok()
+                    && let Some(list) = list
+                {
+                    let mut count = 0_u32;
+                    if unsafe { list.Count(&raw mut count) }.is_ok() {
+                        for i in 0..count {
+                            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                                let mut pwstr = PWSTR::null();
+                                if unsafe { ext.Id(&raw mut pwstr) }.is_ok()
+                                    && take_pwstr(pwstr) == target
+                                {
+                                    let done = BrowserExtensionRemoveCompletedHandler::create(
+                                        Box::new(|_| Ok(())),
+                                    );
+                                    let _ = unsafe { ext.Remove(&done) };
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        // SAFETY: Valid `ICoreWebView2Profile7` COM pointer on UI thread.
+        let _ = unsafe { profile7.GetBrowserExtensions(&handler) };
     }
 
     /// Explicitly closes the underlying `ICoreWebView2Controller` to release renderer
@@ -1133,6 +1298,9 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
         }
         if vk == u32::from(VK_N.0) {
             return Some(BrowserShortcut::NewPrivateWindow);
+        }
+        if vk == u32::from(VK_E.0) {
+            return Some(BrowserShortcut::OpenExtensions);
         }
         if vk == u32::from(VK_TAB.0) {
             return Some(BrowserShortcut::PrevTab);

@@ -10,8 +10,9 @@ use crate::classic_bar::{self, ClassicBarProps};
 use crate::downloads::{self, DOWNLOADS_PANEL_WIDTH, DownloadItem};
 use crate::menu::{self, MENU_PANEL_WIDTH};
 use crate::overlays::{
-    self, BOOKMARKS_BAR_HEIGHT, CONTEXT_PANEL_WIDTH, FIND_BAR_HEIGHT, FIND_INPUT_ID,
-    GLANCE_BAR_HEIGHT, SITE_INFO_PANEL_WIDTH, SPLIT_BAR_HEIGHT, UPDATE_BANNER_HEIGHT,
+    self, BOOKMARKS_BAR_HEIGHT, CONTEXT_PANEL_WIDTH, EXT_POPUP_BAR_HEIGHT, EXTENSIONS_PANEL_WIDTH,
+    FIND_BAR_HEIGHT, FIND_INPUT_ID, GLANCE_BAR_HEIGHT, INCOGNITO_PANEL_WIDTH,
+    SITE_INFO_PANEL_WIDTH, SPLIT_BAR_HEIGHT, UPDATE_BANNER_HEIGHT,
 };
 use crate::pages::history::HistoryFilter;
 use crate::pages::settings::SettingsSection;
@@ -39,14 +40,16 @@ use tracing::{debug, error, info, warn};
 use velo_adblock::AdblockEngine;
 use velo_core::{
     AppConfig, Bookmark, ClosedEntry, ClosedTabStack, DEFAULT_UPDATE_CHECK_INTERVAL_SECS,
-    DetectedBrowserProfile, DownloadRecord, GlanceState, HistoryEntry, ImportOptions, ImportReport,
-    ImportedEmail, InternalPage, LayoutMode, PageTarget, PerformanceProfile, SavedAccount,
-    SearchEngine, SplitOrientation, SplitPane, SplitViewState, StartupBehavior, SuspensionAction,
-    TabGroup, TabGroupColor, TabGroupId, TabId, TabMemoryState, TabMeta, ThemeMode, UpdateCache,
-    UpdateCheckOutcome, UpdateReleaseInfo, WebThemePreference, WindowBoundsConfig, Workspace,
-    WorkspaceId, WorkspaceSessionMeta, evaluate_suspension_for_visible, parse_github_owner_repo,
-    parse_github_release_response, parse_sha256_for_asset, resolve_input,
-    tabs_to_demote_on_workspace_switch, verify_sha256_hex,
+    DetectedBrowserProfile, DownloadRecord, ExtensionInstallSource, ExtensionRecord, GlanceState,
+    HistoryEntry, ImportOptions, ImportReport, ImportedEmail, InternalPage, LayoutMode,
+    MemoryPressure, PageTarget, PerformanceProfile, SavedAccount, SearchEngine, SplitOrientation,
+    SplitPane, SplitViewState, StartupBehavior, SuspensionAction, TabGroup, TabGroupColor,
+    TabGroupId, TabId, TabMemoryState, TabMeta, ThemeMode, UpdateCache, UpdateCheckOutcome,
+    UpdateReleaseInfo, WebThemePreference, WindowBoundsConfig, Workspace, WorkspaceId,
+    WorkspaceSessionMeta, chrome_web_store_crx_url, evaluate_dynamic_memory_pressure,
+    filter_extensions_for_mode, install_extension_from_archive_bytes, install_unpacked_extension,
+    parse_chrome_web_store_id, parse_github_owner_repo, parse_github_release_response,
+    parse_sha256_for_asset, resolve_input, tabs_to_demote_on_workspace_switch, verify_sha256_hex,
 };
 use velo_engine::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
@@ -56,7 +59,9 @@ use velo_storage::chrome_import::{
     discover_browser_profiles, import_chrome_csv_into_db, import_chrome_profile_into_db,
 };
 use velo_storage::{AsyncDbWriter, DbWriteOp, StoragePaths, VeloDatabase};
-use velo_win_platform::dialog::pick_csv_file;
+use velo_win_platform::dialog::{
+    pick_csv_file, pick_extension_folder, pick_extension_package_file,
+};
 use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, sample_dwm_timing, set_dwm_theme};
 use velo_win_platform::frameless::{
     TitlebarMetrics, bring_window_to_foreground, client_geometry, close_window, focus_window,
@@ -65,11 +70,17 @@ use velo_win_platform::frameless::{
     set_resize_callback, set_window_fullscreen, toggle_maximize_window, update_titlebar_metrics,
 };
 use velo_win_platform::http::{
-    https_download_to_file_with_progress, https_get_json_with_etag, https_get_url_text,
+    https_download_bytes, https_download_to_file_with_progress, https_get_json_with_etag,
+    https_get_url_text,
 };
-use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
+use velo_win_platform::memory::{
+    MemoryPressureLevel, MemorySnapshot, measure_browser_memory_tree, trim_working_set,
+};
 use velo_win_platform::single_instance::SingleInstanceCommand;
-use velo_win_platform::system::{SystemHardwareProfile, sha256_file_hex};
+use velo_win_platform::system::{
+    SystemHardwareProfile, set_current_thread_background, set_current_thread_below_normal,
+    sha256_file_hex,
+};
 use velo_win_platform::vault::{protect_secret, unprotect_secret};
 use velo_win_platform::{open_downloads_folder, open_path_default, reveal_in_explorer};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -321,6 +332,27 @@ pub enum Message {
         seq: u64,
         entries: Vec<HistoryEntry>,
     },
+
+    // Incognito popover & privacy controls
+    ToggleIncognitoPopover,
+    ToggleIncognitoThirdPartyCookies,
+
+    // Chrome Extensions (`velo://extensions`, CRX3/ZIP/Unpacked/Web Store, toolbar popup)
+    OpenExtensionsPage,
+    ToggleExtensionsPopover,
+    ExtensionStoreInputChanged(String),
+    InstallExtensionFromStore,
+    InstallExtensionFromFile,
+    InstallExtensionFromFolder,
+    ExtensionPackagePrepared(Result<ExtensionRecord, String>),
+    ConfirmPendingExtensionInstall,
+    CancelPendingExtensionInstall,
+    ToggleExtensionEnabled(String),
+    ToggleExtensionPinned(String),
+    ToggleExtensionIncognito(String),
+    RemoveExtension(String),
+    TriggerExtensionAction(String),
+    CloseExtensionPopup,
 }
 
 pub struct BrowserApp {
@@ -345,6 +377,7 @@ pub struct BrowserApp {
     active_controller: Rc<RefCell<Option<WebView2Controller>>>,
     secondary_controller: Rc<RefCell<Option<WebView2Controller>>>,
     glance_controller: Rc<RefCell<Option<WebView2Controller>>>,
+    ext_popup_controller: Rc<RefCell<Option<WebView2Controller>>>,
     split_layout_shared: Rc<RefCell<Option<(SplitOrientation, f32)>>>,
     event_tx: UnboundedSender<TabEngineEvent>,
     edge_hover_tx: UnboundedSender<bool>,
@@ -354,7 +387,17 @@ pub struct BrowserApp {
     compact_revealed: bool,
     menu_open: bool,
     site_info_open: bool,
+    incognito_popover_open: bool,
+    extensions_popover_open: bool,
     context_menu_tab: Option<TabId>,
+
+    // Chrome Extensions state & pooled toolbar popup host
+    extensions: Vec<ExtensionRecord>,
+    ext_store_input: String,
+    ext_install_in_progress: bool,
+    ext_status_banner: Option<String>,
+    pending_ext_install: Option<ExtensionRecord>,
+    active_ext_popup: Option<(String, String, Option<String>)>,
 
     workspaces: Vec<Workspace>,
     active_workspace: WorkspaceId,
@@ -480,7 +523,7 @@ impl BrowserApp {
         // InPrivate windows inherit user UI preferences (`LayoutMode`, `Theme`, `PerformanceProfile`,
         // `Adblock`, `SearchEngine`) strictly read-only from the normal profile DB, then immediately
         // drop the read-only handle so zero history/session/cookies are ever written.
-        let (mut config, allowlist) = if in_private {
+        let (mut config, allowlist, extensions) = if in_private {
             let ro_db = StoragePaths::existing_database_file(launch_opts.portable)
                 .and_then(|p| VeloDatabase::open_read_only(&p).ok());
             let inherited = ro_db
@@ -492,7 +535,11 @@ impl BrowserApp {
                 .as_ref()
                 .map(|d| d.load_adblock_allowlist().unwrap_or_default())
                 .unwrap_or_default();
-            (inherited, list)
+            let exts = ro_db
+                .as_ref()
+                .and_then(|d| d.load_extensions().ok())
+                .unwrap_or_default();
+            (inherited, list, exts)
         } else {
             let cfg = db
                 .as_ref()
@@ -502,7 +549,11 @@ impl BrowserApp {
                 .as_ref()
                 .map(|d| d.load_adblock_allowlist().unwrap_or_default())
                 .unwrap_or_default();
-            (cfg, list)
+            let exts = db
+                .as_ref()
+                .and_then(|d| d.load_extensions().ok())
+                .unwrap_or_default();
+            (cfg, list, exts)
         };
         if let Some(layout) = launch_opts.layout_override {
             config.layout = layout;
@@ -636,6 +687,7 @@ impl BrowserApp {
             active_controller: Rc::new(RefCell::new(None)),
             secondary_controller: Rc::new(RefCell::new(None)),
             glance_controller: Rc::new(RefCell::new(None)),
+            ext_popup_controller: Rc::new(RefCell::new(None)),
             split_layout_shared: Rc::new(RefCell::new(None)),
             event_tx,
             edge_hover_tx,
@@ -644,7 +696,15 @@ impl BrowserApp {
             compact_revealed: false,
             menu_open: false,
             site_info_open: false,
+            incognito_popover_open: false,
+            extensions_popover_open: false,
             context_menu_tab: None,
+            extensions,
+            ext_store_input: String::new(),
+            ext_install_in_progress: false,
+            ext_status_banner: None,
+            pending_ext_install: None,
+            active_ext_popup: None,
             workspaces,
             active_workspace,
             next_workspace_id,
@@ -720,14 +780,14 @@ impl BrowserApp {
     pub fn title(&self) -> String {
         let active = self.active_tab();
         if self.in_private {
-            format!("{} - Velo [Private]", active.title)
+            format!("{} — Gizli · Velo", active.title)
         } else {
             format!("{} - Velo", active.title)
         }
     }
 
     pub fn theme(&self) -> Theme {
-        GeistPalette::iced_theme(self.config.theme)
+        GeistPalette::iced_theme_for(self.config.theme, self.in_private)
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -896,6 +956,7 @@ impl BrowserApp {
                 *self.active_controller.borrow_mut() = None;
                 *self.secondary_controller.borrow_mut() = None;
                 *self.glance_controller.borrow_mut() = None;
+                *self.ext_popup_controller.borrow_mut() = None;
                 if let Some(tmp) = self.private_temp_dir.take() {
                     let _ = std::fs::remove_dir_all(tmp);
                 }
@@ -1331,6 +1392,7 @@ impl BrowserApp {
                 *self.active_controller.borrow_mut() = None;
                 *self.secondary_controller.borrow_mut() = None;
                 *self.glance_controller.borrow_mut() = None;
+                *self.ext_popup_controller.borrow_mut() = None;
                 *self.split_layout_shared.borrow_mut() = None;
 
                 if let Some(db) = &mut self.db {
@@ -1392,8 +1454,10 @@ impl BrowserApp {
                         hwnd,
                         user_data_dir,
                         cfg!(debug_assertions),
-                        self.config
-                            .effective_renderer_limit(self.hardware.is_low_spec),
+                        self.config.effective_renderer_limit_for_hardware(
+                            self.hardware.total_ram_mb,
+                            self.hardware.logical_cores,
+                        ),
                         eco,
                         self.in_private,
                         Arc::clone(&self.adblock),
@@ -1635,7 +1699,9 @@ impl BrowserApp {
                 ]);
             }
             Message::EscapePressed => {
-                if self.glance.is_open() {
+                if self.active_ext_popup.is_some() {
+                    self.close_extension_popup();
+                } else if self.glance.is_open() {
                     self.close_glance_and_release();
                 } else if self.palette.is_open {
                     self.palette.close();
@@ -1648,8 +1714,13 @@ impl BrowserApp {
                     self.context_menu_tab = None;
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
-                } else if self.site_info_open {
+                } else if self.site_info_open
+                    || self.incognito_popover_open
+                    || self.extensions_popover_open
+                {
                     self.site_info_open = false;
+                    self.incognito_popover_open = false;
+                    self.extensions_popover_open = false;
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 } else if self.menu_open {
@@ -2312,13 +2383,216 @@ impl BrowserApp {
                     self.palette_history = entries;
                 }
             }
+
+            // Incognito popover & third-party cookie toggle
+            Message::ToggleIncognitoPopover => {
+                self.incognito_popover_open = !self.incognito_popover_open;
+                if self.incognito_popover_open {
+                    self.menu_open = false;
+                    self.downloads_open = false;
+                    self.site_info_open = false;
+                    self.extensions_popover_open = false;
+                    self.context_menu_tab = None;
+                    self.palette.close();
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ToggleIncognitoThirdPartyCookies => {
+                self.config.block_third_party_cookies_in_private =
+                    !self.config.block_third_party_cookies_in_private;
+                if !self.in_private {
+                    self.persist_config();
+                }
+            }
+
+            // Chrome Extensions (`velo://extensions`, CRX3/ZIP/Unpacked/Web Store, toolbar popup)
+            Message::OpenExtensionsPage => {
+                self.extensions_popover_open = false;
+                self.incognito_popover_open = false;
+                return self.open_or_focus_internal_page(InternalPage::Extensions);
+            }
+            Message::ToggleExtensionsPopover => {
+                self.extensions_popover_open = !self.extensions_popover_open;
+                if self.extensions_popover_open {
+                    self.menu_open = false;
+                    self.downloads_open = false;
+                    self.site_info_open = false;
+                    self.incognito_popover_open = false;
+                    self.context_menu_tab = None;
+                    self.palette.close();
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ExtensionStoreInputChanged(val) => {
+                self.ext_store_input = val;
+            }
+            Message::InstallExtensionFromStore => {
+                if self.ext_install_in_progress {
+                    return Task::none();
+                }
+                let Some(store_id) = parse_chrome_web_store_id(&self.ext_store_input) else {
+                    self.ext_status_banner = Some(String::from(
+                        "Invalid Chrome Web Store URL or 32-character extension ID.",
+                    ));
+                    return Task::none();
+                };
+                let Some(ext_root) = self.storage.as_ref().map(|s| s.extensions_dir.clone()) else {
+                    self.ext_status_banner = Some(String::from(
+                        "Install extensions from a normal (non-private) Velo window.",
+                    ));
+                    return Task::none();
+                };
+                self.ext_install_in_progress = true;
+                self.ext_status_banner = Some(format!(
+                    "Downloading CRX3 package for {store_id} from Chrome Web Store..."
+                ));
+                return install_store_extension_async(store_id, ext_root);
+            }
+            Message::InstallExtensionFromFile => {
+                if self.ext_install_in_progress {
+                    return Task::none();
+                }
+                let Some(pkg_path) = pick_extension_package_file(self.hwnd) else {
+                    return Task::none();
+                };
+                let Some(ext_root) = self.storage.as_ref().map(|s| s.extensions_dir.clone()) else {
+                    self.ext_status_banner = Some(String::from(
+                        "Install extensions from a normal (non-private) Velo window.",
+                    ));
+                    return Task::none();
+                };
+                self.ext_install_in_progress = true;
+                self.ext_status_banner = Some(String::from("Extracting & validating package..."));
+                return install_archive_extension_async(pkg_path, ext_root);
+            }
+            Message::InstallExtensionFromFolder => {
+                if self.ext_install_in_progress {
+                    return Task::none();
+                }
+                let Some(folder) = pick_extension_folder(self.hwnd) else {
+                    return Task::none();
+                };
+                let Some(ext_root) = self.storage.as_ref().map(|s| s.extensions_dir.clone()) else {
+                    self.ext_status_banner = Some(String::from(
+                        "Install extensions from a normal (non-private) Velo window.",
+                    ));
+                    return Task::none();
+                };
+                self.ext_install_in_progress = true;
+                self.ext_status_banner = Some(String::from("Validating unpacked manifest.json..."));
+                return install_unpacked_extension_async(folder, ext_root);
+            }
+            Message::ExtensionPackagePrepared(result) => {
+                self.ext_install_in_progress = false;
+                match result {
+                    Ok(record) => {
+                        self.ext_store_input.clear();
+                        self.ext_status_banner = Some(format!(
+                            "Package ready: {} v{}. Review permissions below to finish installing.",
+                            record.name, record.version
+                        ));
+                        self.pending_ext_install = Some(record);
+                    }
+                    Err(err) => {
+                        self.ext_status_banner = Some(format!("Extension install failed: {err}"));
+                    }
+                }
+            }
+            Message::ConfirmPendingExtensionInstall => {
+                if let Some(record) = self.pending_ext_install.take() {
+                    let local_id = record.id.clone();
+                    let dir = record.install_dir.clone();
+                    let name = record.name.clone();
+                    self.extensions.retain(|e| e.id != local_id);
+                    self.extensions.push(record);
+                    self.persist_extensions();
+                    if let Some(pool) = &mut self.pool {
+                        pool.load_extension(local_id, dir);
+                    }
+                    self.ext_status_banner = Some(format!("Installed and loaded `{name}`."));
+                }
+            }
+            Message::CancelPendingExtensionInstall => {
+                if let Some(pending) = self.pending_ext_install.take() {
+                    let _ = std::fs::remove_dir_all(&pending.install_dir);
+                    self.ext_status_banner =
+                        Some(String::from("Extension installation cancelled."));
+                }
+            }
+            Message::ToggleExtensionEnabled(ext_id) => {
+                if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == ext_id) {
+                    ext.enabled = !ext.enabled;
+                    let enabled = ext.enabled;
+                    let rt_id = ext.runtime_id.clone();
+                    let dir = ext.install_dir.clone();
+                    if let Some(pool) = &mut self.pool {
+                        if let Some(rid) = rt_id {
+                            pool.set_extension_enabled(&rid, enabled);
+                        } else if enabled {
+                            pool.load_extension(ext_id, dir);
+                        }
+                    }
+                    self.persist_extensions();
+                }
+            }
+            Message::ToggleExtensionPinned(ext_id) => {
+                if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == ext_id) {
+                    ext.pinned_to_toolbar = !ext.pinned_to_toolbar;
+                    self.persist_extensions();
+                }
+            }
+            Message::ToggleExtensionIncognito(ext_id) => {
+                if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == ext_id) {
+                    ext.allow_in_incognito = !ext.allow_in_incognito;
+                    self.persist_extensions();
+                }
+            }
+            Message::RemoveExtension(ext_id) => {
+                if let Some(pos) = self.extensions.iter().position(|e| e.id == ext_id) {
+                    let removed = self.extensions.remove(pos);
+                    if let (Some(pool), Some(rid)) = (&self.pool, removed.runtime_id.as_deref()) {
+                        pool.remove_extension(rid);
+                    }
+                    let _ = std::fs::remove_dir_all(&removed.install_dir);
+                    if self
+                        .active_ext_popup
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| id == &removed.id)
+                    {
+                        self.close_extension_popup();
+                    }
+                    self.persist_extensions();
+                    self.ext_status_banner = Some(format!("Removed extension `{}`.", removed.name));
+                }
+            }
+            Message::TriggerExtensionAction(ext_id) => {
+                self.extensions_popover_open = false;
+                if let Some(ext) = self.extensions.iter().find(|e| e.id == ext_id).cloned() {
+                    if let Some(popup_url) = ext.popup_url() {
+                        let options_url = ext.options_url();
+                        self.open_extension_popup_for(ext.id, ext.name, &popup_url, options_url);
+                    } else if let Some(opts_url) = ext.options_url() {
+                        return self.open_new_tab(PageTarget::Web(opts_url));
+                    } else {
+                        self.ext_status_banner = Some(format!(
+                            "`{}` runs in the background (no toolbar popup declared).",
+                            ext.name
+                        ));
+                    }
+                }
+            }
+            Message::CloseExtensionPopup => {
+                self.close_extension_popup();
+            }
         }
 
         Task::none()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let palette = GeistPalette::from_mode(self.config.theme);
+        let palette = GeistPalette::resolve(self.config.theme, self.in_private);
         let active = self.active_tab();
         let app_ram_mb = self.memory.browser_megabytes();
 
@@ -2334,7 +2608,7 @@ impl BrowserApp {
                 &self.bookmarks_cache,
                 &self.palette_history,
             )
-        } else if self.glance.is_open() {
+        } else if self.glance.is_open() || self.active_ext_popup.is_some() {
             Space::new().width(Length::Fill).height(Length::Fill).into()
         } else {
             match active.target {
@@ -2342,6 +2616,7 @@ impl BrowserApp {
                     let live_webviews = self.pool.as_ref().map_or(0, WebView2Pool::live_count);
                     let ctx = InternalPageContext {
                         palette,
+                        in_private: self.in_private,
                         config: &self.config,
                         settings_section: self.settings_section,
                         settings_search: &self.settings_search,
@@ -2383,6 +2658,11 @@ impl BrowserApp {
                         }),
                         hardware: self.hardware,
                         eco_active: self.eco_active(),
+                        extensions: &self.extensions,
+                        ext_store_input: &self.ext_store_input,
+                        ext_install_in_progress: self.ext_install_in_progress,
+                        ext_status_banner: self.ext_status_banner.as_deref(),
+                        pending_ext_install: self.pending_ext_install.as_ref(),
                     };
                     pages::view(page, &ctx)
                 }
@@ -2408,7 +2688,13 @@ impl BrowserApp {
                     self.update_download_percent,
                 ));
             }
-            if let Some(glance_url) = self.glance.active_url.as_deref() {
+            if let Some((_, ext_name, opts_url)) = &self.active_ext_popup {
+                viewport_col = viewport_col.push(overlays::extension_popup_header(
+                    palette,
+                    ext_name,
+                    opts_url.clone(),
+                ));
+            } else if let Some(glance_url) = self.glance.active_url.as_deref() {
                 viewport_col = viewport_col.push(overlays::glance_header(palette, glance_url));
             } else {
                 if let Some(split) = self.split_view {
@@ -2441,6 +2727,33 @@ impl BrowserApp {
         // Compose docked side panels beside the live viewport so WebView2 NEVER hides or overlaps them!
         let viewport_content: Element<'_, Message> = if self.palette.is_open {
             stacked_viewport
+        } else if self.incognito_popover_open {
+            let panel = overlays::incognito_popover_panel(palette, self.tabs.len());
+            if self.config.layout == LayoutMode::ZenSidebar {
+                row![panel, stacked_viewport]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                row![stacked_viewport, panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+        } else if self.extensions_popover_open {
+            let panel =
+                overlays::extensions_popover_panel(palette, &self.extensions, self.in_private);
+            if self.config.layout == LayoutMode::ZenSidebar {
+                row![panel, stacked_viewport]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                row![stacked_viewport, panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
         } else if let Some(ctx_tab_id) = self.context_menu_tab
             && let Some(ctx_tab) = self.tabs.iter().find(|t| t.id == ctx_tab_id)
         {
@@ -2541,6 +2854,7 @@ impl BrowserApp {
                     active_downloads,
                     menu_open: self.menu_open,
                     in_private: self.in_private,
+                    extensions: &self.extensions,
                 });
 
                 let body = container(viewport_content)
@@ -2580,6 +2894,7 @@ impl BrowserApp {
                     active_downloads,
                     menu_open: self.menu_open,
                     in_private: self.in_private,
+                    extensions: &self.extensions,
                 });
 
                 let top_strip = topbar::view_strip(palette);
@@ -2697,6 +3012,9 @@ impl BrowserApp {
             && !self.menu_open
             && !self.downloads_open
             && !self.site_info_open
+            && !self.incognito_popover_open
+            && !self.extensions_popover_open
+            && self.active_ext_popup.is_none()
             && self.context_menu_tab.is_none()
             && !self.address_focused
             && !self.find_open
@@ -2747,7 +3065,9 @@ impl BrowserApp {
             if self.active_update_release().is_some() {
                 metrics.viewport_top_logical += UPDATE_BANNER_HEIGHT;
             }
-            if self.glance.is_open() {
+            if self.active_ext_popup.is_some() {
+                metrics.viewport_top_logical += EXT_POPUP_BAR_HEIGHT;
+            } else if self.glance.is_open() {
                 metrics.viewport_top_logical += GLANCE_BAR_HEIGHT;
             } else {
                 if self.split_view.is_some() {
@@ -2758,7 +3078,19 @@ impl BrowserApp {
                 }
             }
 
-            if self.context_menu_tab.is_some() {
+            if self.incognito_popover_open {
+                if self.config.layout == LayoutMode::ZenSidebar {
+                    metrics.panel_left_inset_logical = INCOGNITO_PANEL_WIDTH;
+                } else {
+                    metrics.panel_right_inset_logical = INCOGNITO_PANEL_WIDTH;
+                }
+            } else if self.extensions_popover_open {
+                if self.config.layout == LayoutMode::ZenSidebar {
+                    metrics.panel_left_inset_logical = EXTENSIONS_PANEL_WIDTH;
+                } else {
+                    metrics.panel_right_inset_logical = EXTENSIONS_PANEL_WIDTH;
+                }
+            } else if self.context_menu_tab.is_some() {
                 if self.config.layout == LayoutMode::ZenSidebar {
                     metrics.panel_left_inset_logical = CONTEXT_PANEL_WIDTH;
                 } else {
@@ -2829,6 +3161,12 @@ impl BrowserApp {
             return;
         };
         let rect = geom.viewport_rect();
+        if self.active_ext_popup.is_some() {
+            if let Some(ctrl) = self.ext_popup_controller.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            }
+            return;
+        }
         if self.glance.is_open() {
             if let Some(ctrl) = self.glance_controller.borrow().as_ref() {
                 WebView2Engine::apply_controller_viewport(ctrl, rect, false);
@@ -2861,6 +3199,56 @@ impl BrowserApp {
             writer.send(DbWriteOp::SaveWorkspaceMeta(meta));
         } else if let Some(db) = &self.db {
             let _ = db.save_workspace_meta(&meta);
+        }
+    }
+
+    fn persist_extensions(&self) {
+        if self.in_private {
+            return;
+        }
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::SaveExtensions(self.extensions.clone()));
+        } else if let Some(db) = &self.db {
+            let _ = db.save_extensions(&self.extensions);
+        }
+    }
+
+    fn open_extension_popup_for(
+        &mut self,
+        ext_id: String,
+        ext_name: String,
+        popup_url: &str,
+        options_url: Option<String>,
+    ) {
+        self.active_ext_popup = Some((ext_id, ext_name, options_url));
+        self.sync_titlebar_hit_test();
+        let bounds = self.current_viewport_bounds();
+        let scheme = self.config.effective_web_color_scheme();
+        if let (Some(pool), Some(bounds)) = (&mut self.pool, bounds) {
+            pool.hide_all();
+            match pool.open_extension_popup(popup_url, bounds, scheme) {
+                Ok(ctrl) => {
+                    *self.ext_popup_controller.borrow_mut() = Some(ctrl);
+                    *self.active_controller.borrow_mut() = None;
+                    *self.secondary_controller.borrow_mut() = None;
+                }
+                Err(err) => {
+                    warn!(?err, %popup_url, "Extension popup failed to open");
+                    self.active_ext_popup = None;
+                    self.sync_active_webview();
+                }
+            }
+        }
+    }
+
+    fn close_extension_popup(&mut self) {
+        if self.active_ext_popup.take().is_some() {
+            if let Some(pool) = &mut self.pool {
+                pool.close_extension_popup();
+            }
+            *self.ext_popup_controller.borrow_mut() = None;
+            self.sync_titlebar_hit_test();
+            self.sync_active_webview();
         }
     }
 
@@ -3073,6 +3461,7 @@ impl BrowserApp {
             async move {
                 let (tx, rx) = oneshot::channel();
                 std::thread::spawn(move || {
+                    set_current_thread_below_normal();
                     std::thread::sleep(Duration::from_millis(PALETTE_HISTORY_DEBOUNCE_MS));
                     let entries = VeloDatabase::open(&db_path)
                         .and_then(|d| d.search_history(&raw_query, 30))
@@ -3220,7 +3609,7 @@ impl BrowserApp {
             InternalPage::History => self.refresh_history_page_cache(),
             InternalPage::Downloads => self.refresh_downloads_history_cache(),
             InternalPage::NewTab | InternalPage::Bookmarks => self.refresh_newtab_caches(),
-            InternalPage::Settings | InternalPage::About => {}
+            InternalPage::Extensions | InternalPage::Settings | InternalPage::About => {}
         }
 
         if let Some(existing_idx) = self
@@ -3306,12 +3695,17 @@ impl BrowserApp {
         } else {
             vec![active_id]
         };
-        let actions = evaluate_suspension_for_visible(
+        let os_pressure = match self.memory.system_status.pressure {
+            MemoryPressureLevel::Normal => MemoryPressure::Normal,
+            MemoryPressureLevel::Moderate => MemoryPressure::Moderate,
+            MemoryPressureLevel::Critical => MemoryPressure::Critical,
+        };
+        let actions = evaluate_dynamic_memory_pressure(
             &self.tabs,
             &visible_ids,
             now,
             effective_policy,
-            self.memory.total_megabytes(),
+            os_pressure,
         );
         let mut freed_any = false;
 
@@ -3328,7 +3722,9 @@ impl BrowserApp {
             }
         }
 
-        if freed_any {
+        // Smart Working-Set Trim: only trim when tabs were reclaimed OR OS RAM pressure is
+        // Moderate/Critical (avoids page-fault thrashing during normal healthy usage!).
+        if freed_any || os_pressure != MemoryPressure::Normal {
             self.trim_memory_async()
         } else if self.config.show_metrics_badge {
             sample_memory_async(self.webview_pid())
@@ -3581,6 +3977,19 @@ impl BrowserApp {
             EngineEvent::AdBlocked => {
                 self.adblock_ui_seq = self.adblock_ui_seq.wrapping_add(1);
             }
+            EngineEvent::ExtensionLoaded {
+                local_id,
+                runtime_id,
+                error,
+            } => {
+                if let Some(ext) = self.extensions.iter_mut().find(|e| e.id == local_id) {
+                    if let Some(rid) = runtime_id {
+                        ext.runtime_id = Some(rid);
+                    }
+                    ext.runtime_warning = error;
+                    self.persist_extensions();
+                }
+            }
             EngineEvent::WebViewFocused => {
                 if self.address_focused {
                     self.unfocus_address_bar();
@@ -3599,11 +4008,15 @@ impl BrowserApp {
                 if self.menu_open
                     || self.downloads_open
                     || self.site_info_open
+                    || self.incognito_popover_open
+                    || self.extensions_popover_open
                     || self.context_menu_tab.is_some()
                 {
                     self.menu_open = false;
                     self.downloads_open = false;
                     self.site_info_open = false;
+                    self.incognito_popover_open = false;
+                    self.extensions_popover_open = false;
                     self.context_menu_tab = None;
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
@@ -3627,6 +4040,7 @@ impl BrowserApp {
                     BrowserShortcut::OpenHistory => Message::OpenHistory,
                     BrowserShortcut::OpenBookmarks => Message::OpenBookmarksPage,
                     BrowserShortcut::OpenDownloads => Message::OpenDownloadsPage,
+                    BrowserShortcut::OpenExtensions => Message::OpenExtensionsPage,
                     BrowserShortcut::OpenSettings => {
                         Message::NavigateCurrent(String::from("velo://settings"))
                     }
@@ -3900,7 +4314,7 @@ impl BrowserApp {
                             self.refresh_import_caches();
                         }
                     }
-                    InternalPage::About => {}
+                    InternalPage::Extensions | InternalPage::About => {}
                 }
                 if let Some(hwnd) = self.hwnd {
                     focus_window(hwnd);
@@ -3990,7 +4404,9 @@ impl BrowserApp {
                         }
                         operation::focus(Id::new(BLUR_TARGET_ID))
                     }
-                    InternalPage::About => operation::focus(Id::new(BLUR_TARGET_ID)),
+                    InternalPage::Extensions | InternalPage::About => {
+                        operation::focus(Id::new(BLUR_TARGET_ID))
+                    }
                 };
                 Task::batch([focus_task, self.trim_memory_async()])
             }
@@ -4120,6 +4536,9 @@ impl BrowserApp {
             PaletteCommand::OpenDownloads => {
                 self.open_or_focus_internal_page(InternalPage::Downloads)
             }
+            PaletteCommand::OpenExtensions => {
+                self.open_or_focus_internal_page(InternalPage::Extensions)
+            }
             PaletteCommand::TogglePinCurrentTab => {
                 self.toggle_pin_active_tab();
                 self.sync_active_webview();
@@ -4204,6 +4623,20 @@ impl BrowserApp {
 
     fn sync_active_webview(&mut self) {
         self.sync_titlebar_hit_test();
+        if self.active_ext_popup.is_some() && !self.palette.is_open {
+            if let Some(bounds) = self.current_viewport_bounds()
+                && let Some(ctrl) = self.ext_popup_controller.borrow().as_ref()
+            {
+                let rect = RECT {
+                    left: bounds.x,
+                    top: bounds.y,
+                    right: bounds.x + bounds.width as i32,
+                    bottom: bounds.y + bounds.height as i32,
+                };
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            }
+            return;
+        }
         if self.glance.is_open() && !self.palette.is_open {
             if let Some(bounds) = self.current_viewport_bounds()
                 && let Some(ctrl) = self.glance_controller.borrow().as_ref()
@@ -4286,9 +4719,13 @@ impl BrowserApp {
         self.hwnd = Some(hwnd);
 
         let eco = self.eco_active();
-        let dwm_theme = match self.config.theme {
-            ThemeMode::Dark => DwmThemeConfig::geist_dark(),
-            ThemeMode::Light => DwmThemeConfig::geist_light(),
+        let dwm_theme = if self.in_private {
+            DwmThemeConfig::geist_dark()
+        } else {
+            match self.config.theme {
+                ThemeMode::Dark => DwmThemeConfig::geist_dark(),
+                ThemeMode::Light => DwmThemeConfig::geist_light(),
+            }
         }
         .with_eco_mode(eco);
         if let Err(err) = apply_dwm_styling(hwnd, dwm_theme) {
@@ -4307,9 +4744,14 @@ impl BrowserApp {
         let resize_ctrl = Rc::clone(&self.active_controller);
         let resize_sec = Rc::clone(&self.secondary_controller);
         let resize_glance = Rc::clone(&self.glance_controller);
+        let resize_ext = Rc::clone(&self.ext_popup_controller);
         let resize_split = Rc::clone(&self.split_layout_shared);
         set_resize_callback(Box::new(move |new_geom| {
             let rect = new_geom.viewport_rect();
+            if let Some(ctrl) = resize_ext.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+                return;
+            }
             if let Some(ctrl) = resize_glance.borrow().as_ref() {
                 WebView2Engine::apply_controller_viewport(ctrl, rect, false);
                 return;
@@ -4330,7 +4772,11 @@ impl BrowserApp {
         let move_ctrl = Rc::clone(&self.active_controller);
         let move_sec = Rc::clone(&self.secondary_controller);
         let move_glance = Rc::clone(&self.glance_controller);
+        let move_ext = Rc::clone(&self.ext_popup_controller);
         set_move_callback(Box::new(move || {
+            if let Some(ctrl) = move_ext.borrow().as_ref() {
+                WebView2Engine::notify_parent_moved(ctrl);
+            }
             if let Some(ctrl) = move_glance.borrow().as_ref() {
                 WebView2Engine::notify_parent_moved(ctrl);
             }
@@ -4360,17 +4806,27 @@ impl BrowserApp {
             let _ = tx.unbounded_send(evt);
         });
 
-        self.pool = Some(WebView2Pool::new(
+        let mut pool = WebView2Pool::new(
             hwnd,
             user_data_dir,
             cfg!(debug_assertions),
-            self.config
-                .effective_renderer_limit(self.hardware.is_low_spec),
+            self.config.effective_renderer_limit_for_hardware(
+                self.hardware.total_ram_mb,
+                self.hardware.logical_cores,
+            ),
             eco,
             self.in_private,
             Arc::clone(&self.adblock),
             on_event,
-        ));
+        );
+        let startup_exts: Vec<(String, PathBuf)> =
+            filter_extensions_for_mode(&self.extensions, self.in_private)
+                .into_iter()
+                .filter(|e| e.install_dir.is_dir())
+                .map(|e| (e.id.clone(), e.install_dir.clone()))
+                .collect();
+        pool.set_startup_extensions(startup_exts);
+        self.pool = Some(pool);
 
         info!(
             layout = ?self.config.layout,
@@ -4407,6 +4863,7 @@ fn sample_memory_async(wv_pid: Option<u32>) -> Task<Message> {
         async move {
             let (tx, rx) = oneshot::channel();
             std::thread::spawn(move || {
+                set_current_thread_below_normal();
                 let _ = tx.send(measure_browser_memory_tree(wv_pid));
             });
             rx.await.unwrap_or_default()
@@ -4424,6 +4881,7 @@ fn check_updates_async(
         async move {
             let (tx, rx) = oneshot::channel();
             std::thread::spawn(move || {
+                set_current_thread_below_normal();
                 if !initial_delay.is_zero() {
                     std::thread::sleep(initial_delay);
                 }
@@ -4563,6 +5021,7 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
             "a" => Some(Message::OpenTabSearch),
             "b" => Some(Message::ToggleBookmarksBar),
             "n" => Some(Message::NewPrivateWindow),
+            "e" => Some(Message::OpenExtensionsPage),
             "q" => Some(Message::Close),
             _ => None,
         };
@@ -4875,6 +5334,7 @@ fn run_chrome_profile_import_async(
         async move {
             let (tx, rx) = oneshot::channel();
             std::thread::spawn(move || {
+                set_current_thread_background();
                 let res = import_chrome_profile_into_db(&db_path, &profile, options)
                     .map_err(|err| err.to_string());
                 let _ = tx.send(res);
@@ -4930,6 +5390,7 @@ fn run_chrome_csv_import_async(db_path: PathBuf, csv_path: PathBuf) -> Task<Mess
         async move {
             let (tx, rx) = oneshot::channel();
             std::thread::spawn(move || {
+                set_current_thread_background();
                 let res = import_chrome_csv_into_db(&db_path, &csv_path, |plain| {
                     protect_secret(plain.as_bytes()).ok()
                 })
@@ -4940,5 +5401,82 @@ fn run_chrome_csv_import_async(db_path: PathBuf, csv_path: PathBuf) -> Task<Mess
                 .unwrap_or_else(|_| Err(String::from("CSV import worker thread cancelled")))
         },
         Message::ChromeImportCompleted,
+    )
+}
+
+fn install_store_extension_async(store_id: String, ext_root: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                set_current_thread_background();
+                let url = chrome_web_store_crx_url(&store_id);
+                let ua = format!(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.205 Safari/537.36 Velo/{}",
+                    env!("CARGO_PKG_VERSION")
+                );
+                let res =
+                    https_download_bytes(&url, &ua, UPDATE_DOWNLOAD_TIMEOUT_MS).and_then(|bytes| {
+                        install_extension_from_archive_bytes(
+                            &bytes,
+                            &ext_root,
+                            Some(&store_id),
+                            ExtensionInstallSource::ChromeWebStore {
+                                store_id: store_id.clone(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("Extension download cancelled")))
+        },
+        Message::ExtensionPackagePrepared,
+    )
+}
+
+fn install_archive_extension_async(pkg_path: PathBuf, ext_root: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                set_current_thread_background();
+                let source = if pkg_path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                {
+                    ExtensionInstallSource::ZipFile
+                } else {
+                    ExtensionInstallSource::CrxFile
+                };
+                let res = std::fs::read(&pkg_path)
+                    .map_err(|e| format!("Failed reading package: {e}"))
+                    .and_then(|bytes| {
+                        install_extension_from_archive_bytes(&bytes, &ext_root, None, source)
+                            .map_err(|e| e.to_string())
+                    });
+                let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("Extension extraction cancelled")))
+        },
+        Message::ExtensionPackagePrepared,
+    )
+}
+
+fn install_unpacked_extension_async(folder: PathBuf, ext_root: PathBuf) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                set_current_thread_background();
+                let res = install_unpacked_extension(&folder, &ext_root).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("Unpacked extension load cancelled")))
+        },
+        Message::ExtensionPackagePrepared,
     )
 }

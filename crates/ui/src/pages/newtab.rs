@@ -4,7 +4,8 @@
 use crate::app::Message;
 use crate::icons::{self, Icon};
 use crate::theme::{
-    FONT_MONO, FONT_SANS, GeistPalette, RADIUS, box_style, input_style, pill_button_style,
+    FONT_MONO, FONT_SANS, GeistPalette, RADIUS, RADIUS_LG, box_style, hairline_style, input_style,
+    pill_button_style, toggle_switch,
 };
 use iced::widget::{Id, Space, button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
@@ -169,6 +170,171 @@ pub fn view<'a>(
         .height(Length::Fill)
         .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
         .into()
+}
+
+/// Chrome-inspired high-clarity Incognito New Tab page (`velo://newtab` in Private mode).
+pub fn view_incognito(
+    palette: GeistPalette,
+    query: &str,
+    block_third_party_cookies: bool,
+) -> Element<'_, Message> {
+    let icon_badge = container(icons::view(Icon::Incognito, 42.0, palette.text_primary))
+        .width(Length::Fixed(76.0))
+        .height(Length::Fixed(76.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| box_style(palette.bg_elevated, palette.border_strong, 1.0, 999.0));
+
+    let search_input = text_input("Gizli modda ara veya URL gir...", query)
+        .id(Id::new(NEWTAB_INPUT_ID))
+        .on_input(Message::NewTabQueryChanged)
+        .on_submit(Message::NewTabQuerySubmitted)
+        .font(FONT_MONO)
+        .size(13)
+        .padding(Padding {
+            top: 10.0,
+            right: 8.0,
+            bottom: 10.0,
+            left: 8.0,
+        })
+        .style(move |_, status| {
+            let mut st = input_style(palette, false, status);
+            st.background = Background::Color(palette.bg_surface);
+            st.border.width = 0.0;
+            st
+        });
+
+    let search_shell = container(
+        row![
+            icons::view(Icon::Incognito, 15.0, palette.accent_blue),
+            search_input,
+            keycap("Enter", palette),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(Padding {
+            top: 2.0,
+            right: 12.0,
+            bottom: 2.0,
+            left: 14.0,
+        }),
+    )
+    .width(Length::Fill)
+    .style(move |_| box_style(palette.bg_surface, palette.border_strong, 1.0, RADIUS));
+
+    let col_left = column![
+        text("Velo şu bilgileri kaydetmez:")
+            .size(12.5)
+            .font(FONT_SANS)
+            .color(palette.text_primary),
+        text("• Tarama geçmişiniz")
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+        text("• Çerezler ve site verileri")
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+        text("• Formlara girilen bilgiler")
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+    ]
+    .spacing(5)
+    .width(Length::FillPortion(1));
+
+    let col_right = column![
+        text("Etkinliğiniz yine de şunlara görünür olabilir:")
+            .size(12.5)
+            .font(FONT_SANS)
+            .color(palette.text_primary),
+        text("• Ziyaret ettiğiniz web siteleri")
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+        text("• İşvereniniz veya okulunuz")
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+        text("• İnternet servis sağlayıcınız")
+            .size(12)
+            .font(FONT_SANS)
+            .color(palette.text_secondary),
+    ]
+    .spacing(5)
+    .width(Length::FillPortion(1));
+
+    let info_card = container(
+        column![
+            row![col_left, col_right].spacing(24).width(Length::Fill),
+            container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+                .style(move |_| hairline_style(palette)),
+            row![
+                column![
+                    text("Üçüncü parti çerezleri engelle")
+                        .size(12.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text("Gizli oturumda siteler arası izleyici çerezlerini kısıtlar")
+                        .size(11.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                container(toggle_switch(
+                    block_third_party_cookies,
+                    Message::ToggleIncognitoThirdPartyCookies,
+                    palette,
+                ))
+                .width(Length::Shrink),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        ]
+        .spacing(14)
+        .padding([18, 22]),
+    )
+    .width(Length::Fill)
+    .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, RADIUS_LG));
+
+    let center_block = column![
+        icon_badge,
+        Space::new().height(Length::Fixed(10.0)),
+        text("Gizli moda geçtiniz")
+            .size(22)
+            .font(FONT_SANS)
+            .color(palette.text_primary),
+        text(
+            "Artık gizli olarak göz atabilirsiniz; bu cihazı kullanan diğer kişiler etkinliğinizi görmez. İndirdikleriniz ve yer imleriniz yine de kaydedilir."
+        )
+        .size(12.5)
+        .font(FONT_SANS)
+        .color(palette.text_secondary),
+        Space::new().height(Length::Fixed(6.0)),
+        search_shell,
+        Space::new().height(Length::Fixed(6.0)),
+        info_card,
+    ]
+    .spacing(10)
+    .width(Length::Fill)
+    .max_width(640.0)
+    .align_x(Alignment::Center);
+
+    container(
+        column![
+            Space::new().height(Length::FillPortion(1)),
+            container(center_block).padding([0, 24]),
+            Space::new().height(Length::FillPortion(2)),
+        ]
+        .width(Length::Fill)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
+    .into()
 }
 
 fn shortcut_card(

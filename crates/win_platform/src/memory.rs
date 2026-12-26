@@ -17,10 +17,70 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_QUOTA, PROCESS_VM_READ,
 };
+
+/// System-wide RAM pressure level derived from Windows `GlobalMemoryStatusEx`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryPressureLevel {
+    #[default]
+    Normal,
+    Moderate,
+    Critical,
+}
+
+/// Real-time OS physical memory snapshot from `GlobalMemoryStatusEx`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemMemoryStatus {
+    pub total_phys_mb: u64,
+    pub available_phys_mb: u64,
+    pub memory_load_percent: u32,
+    pub pressure: MemoryPressureLevel,
+}
+
+/// Classifies OS memory pressure cleanly:
+/// - `Critical`: `< 300 MB` free OR `>= 90%` system memory load (2–4 GB RAM emergency guard)
+/// - `Moderate`: `< 600 MB` free OR `>= 82%` system memory load
+/// - `Normal`: healthy headroom
+#[must_use]
+pub const fn classify_memory_pressure(
+    available_phys_mb: u64,
+    memory_load_percent: u32,
+) -> MemoryPressureLevel {
+    if available_phys_mb < 300 || memory_load_percent >= 90 {
+        MemoryPressureLevel::Critical
+    } else if available_phys_mb < 600 || memory_load_percent >= 82 {
+        MemoryPressureLevel::Moderate
+    } else {
+        MemoryPressureLevel::Normal
+    }
+}
+
+/// Queries live system RAM availability and pressure via Win32 `GlobalMemoryStatusEx`.
+#[must_use]
+pub fn query_system_memory_status() -> SystemMemoryStatus {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: `dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()` per Win32 spec.
+    if unsafe { GlobalMemoryStatusEx(&raw mut status) }.is_err() {
+        return SystemMemoryStatus::default();
+    }
+    let total_phys_mb = status.ullTotalPhys / (1024 * 1024);
+    let available_phys_mb = status.ullAvailPhys / (1024 * 1024);
+    let memory_load_percent = status.dwMemoryLoad;
+    let pressure = classify_memory_pressure(available_phys_mb, memory_load_percent);
+    SystemMemoryStatus {
+        total_phys_mb,
+        available_phys_mb,
+        memory_load_percent,
+        pressure,
+    }
+}
 
 /// Snapshot of memory consumption in bytes across Velo and all its owned child processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +91,8 @@ pub struct MemorySnapshot {
     pub engine_working_set_bytes: u64,
     /// Number of live child/WebView2 processes included in `engine_working_set_bytes`.
     pub engine_process_count: usize,
+    /// Current host OS physical RAM pressure (`Normal` / `Moderate` / `Critical`).
+    pub system_status: SystemMemoryStatus,
 }
 
 impl MemorySnapshot {
@@ -55,12 +117,13 @@ impl MemorySnapshot {
         self.engine_working_set_bytes / (1024 * 1024)
     }
 
-    /// Returns `true` if displayed megabytes or child process count changed meaningfully.
+    /// Returns `true` if displayed megabytes, child process count, or OS pressure changed meaningfully.
     #[must_use]
     pub const fn differs_meaningfully(self, other: Self) -> bool {
         self.total_megabytes() != other.total_megabytes()
             || self.browser_megabytes() != other.browser_megabytes()
             || self.engine_process_count != other.engine_process_count
+            || self.system_status.pressure as u8 != other.system_status.pressure as u8
     }
 }
 
@@ -113,10 +176,13 @@ pub fn measure_browser_memory_tree(webview2_browser_pid: Option<u32>) -> MemoryS
         }
     }
 
+    let system_status = query_system_memory_status();
+
     MemorySnapshot {
         browser_working_set_bytes: browser_bytes,
         engine_working_set_bytes: engine_bytes,
         engine_process_count: count,
+        system_status,
     }
 }
 
@@ -299,5 +365,29 @@ mod tests {
         assert!(!set.contains(&900));
         assert!(!set.contains(&901));
         assert!(!set.contains(&902));
+    }
+
+    #[test]
+    fn classifies_system_memory_pressure_thresholds() {
+        assert_eq!(
+            classify_memory_pressure(2048, 55),
+            MemoryPressureLevel::Normal
+        );
+        assert_eq!(
+            classify_memory_pressure(550, 75),
+            MemoryPressureLevel::Moderate
+        );
+        assert_eq!(
+            classify_memory_pressure(1024, 84),
+            MemoryPressureLevel::Moderate
+        );
+        assert_eq!(
+            classify_memory_pressure(280, 85),
+            MemoryPressureLevel::Critical
+        );
+        assert_eq!(
+            classify_memory_pressure(800, 92),
+            MemoryPressureLevel::Critical
+        );
     }
 }

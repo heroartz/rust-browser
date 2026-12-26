@@ -89,6 +89,24 @@ impl GeistPalette {
         selection_bg: Color::from_rgba(0.039, 0.518, 1.0, 0.22),
     };
 
+    /// Chrome-inspired unmistakable Dark Slate Incognito palette (overrides Light & Dark chrome).
+    pub const INCOGNITO: Self = Self {
+        bg_base: hex(0x1B, 0x1C, 0x20),
+        bg_surface: hex(0x23, 0x25, 0x2C),
+        bg_elevated: hex(0x2E, 0x31, 0x3B),
+        bg_hover: hex(0x29, 0x2C, 0x35),
+        border: hex(0x34, 0x38, 0x46),
+        border_strong: hex(0x49, 0x4E, 0x62),
+        border_focus: hex(0x7C, 0x88, 0xF6),
+        text_primary: hex(0xE4, 0xE6, 0xEB),
+        text_secondary: hex(0x9C, 0xA3, 0xB5),
+        accent_blue: hex(0x7C, 0x88, 0xF6),
+        badge_red: hex(0xC9, 0x3B, 0x3B),
+        danger_hover: hex(0xC4, 0x2B, 0x2B),
+        danger_text: hex(0xFF, 0xFF, 0xFF),
+        selection_bg: Color::from_rgba(0.486, 0.533, 0.965, 0.34),
+    };
+
     #[must_use]
     pub const fn from_mode(mode: ThemeMode) -> Self {
         match mode {
@@ -97,11 +115,31 @@ impl GeistPalette {
         }
     }
 
+    /// Resolves the active UI palette: Incognito mode ALWAYS switches to the unmistakable
+    /// dark slate palette regardless of whether normal chrome is Light or Dark.
+    #[must_use]
+    pub const fn resolve(mode: ThemeMode, in_private: bool) -> Self {
+        if in_private {
+            Self::INCOGNITO
+        } else {
+            Self::from_mode(mode)
+        }
+    }
+
     #[must_use]
     pub fn iced_theme(mode: ThemeMode) -> Theme {
         match mode {
             ThemeMode::Dark => Theme::Dark,
             ThemeMode::Light => Theme::Light,
+        }
+    }
+
+    #[must_use]
+    pub fn iced_theme_for(mode: ThemeMode, in_private: bool) -> Theme {
+        if in_private {
+            Theme::Dark
+        } else {
+            Self::iced_theme(mode)
         }
     }
 }
@@ -390,4 +428,26 @@ pub fn toggle_switch(
             ..button::Style::default()
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incognito_palette_overrides_both_light_and_dark_themes() {
+        let light = GeistPalette::resolve(ThemeMode::Light, false);
+        let dark = GeistPalette::resolve(ThemeMode::Dark, false);
+        let incog_from_light = GeistPalette::resolve(ThemeMode::Light, true);
+        let incog_from_dark = GeistPalette::resolve(ThemeMode::Dark, true);
+
+        assert_eq!(incog_from_light.bg_base, GeistPalette::INCOGNITO.bg_base);
+        assert_eq!(incog_from_dark.bg_base, GeistPalette::INCOGNITO.bg_base);
+        assert_ne!(incog_from_light.bg_base, light.bg_base);
+        assert_ne!(incog_from_dark.bg_base, dark.bg_base);
+        assert_eq!(
+            GeistPalette::iced_theme_for(ThemeMode::Light, true),
+            Theme::Dark
+        );
+    }
 }

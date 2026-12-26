@@ -62,7 +62,7 @@ pub fn view_panel(
             palette
         ),
         menu_row(
-            Icon::Lock,
+            Icon::Incognito,
             "New Private Window",
             Some("Ctrl+Shift+N"),
             false,
@@ -172,6 +172,14 @@ pub fn view_panel(
             Some("Ctrl+J"),
             false,
             Message::OpenDownloadsPage,
+            palette,
+        ),
+        menu_row(
+            Icon::Puzzle,
+            "Extensions",
+            Some("Ctrl+Shift+E"),
+            false,
+            Message::OpenExtensionsPage,
             palette,
         ),
         menu_row(

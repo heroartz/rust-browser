@@ -228,6 +228,9 @@ pub struct AppConfig {
     /// Domain-scoped zoom levels in integer percent (`50..=300`, omitted when `100`).
     #[serde(default)]
     pub site_zoom_percents: BTreeMap<String, u16>,
+    /// Blocks third-party cookies by default inside Incognito / Private windows.
+    #[serde(default = "default_true")]
+    pub block_third_party_cookies_in_private: bool,
 }
 
 impl AppConfig {
@@ -269,17 +272,24 @@ impl AppConfig {
         }
     }
 
-    /// Effective WebView2 renderer process cap (`2` in Eco mode, user setting otherwise).
+    /// Adaptive WebView2 renderer process cap based on physical RAM & CPU cores:
+    /// - `<= 4 GB RAM` or `<= 2 logical cores` (or Eco mode): capped at `2` to keep 2–4 GB PCs smooth
+    /// - `> 4 GB RAM` and `> 2 cores`: relaxed user-configured limit (`2..=8`)
     #[must_use]
-    pub const fn effective_renderer_limit(&self, hardware_is_low_spec: bool) -> u32 {
-        if self.is_eco_active(hardware_is_low_spec) {
+    pub const fn effective_renderer_limit_for_hardware(
+        &self,
+        total_ram_mb: u64,
+        logical_cores: usize,
+    ) -> u32 {
+        let ultra_low = total_ram_mb <= 4096 || logical_cores <= 2;
+        if ultra_low || self.is_eco_active(total_ram_mb <= 8192 || logical_cores <= 4) {
             if self.renderer_process_limit == 1 {
                 1
             } else {
                 2
             }
-        } else if self.renderer_process_limit < 1 {
-            2
+        } else if self.renderer_process_limit < 2 {
+            3
         } else if self.renderer_process_limit > 8 {
             8
         } else {
@@ -331,6 +341,7 @@ impl Default for AppConfig {
             show_bookmarks_bar: false,
             compact_mode: false,
             site_zoom_percents: BTreeMap::new(),
+            block_third_party_cookies_in_private: true,
         }
     }
 }
@@ -362,7 +373,8 @@ mod tests {
         assert_eq!(cfg.homepage, "velo://newtab");
         assert!(cfg.is_eco_active(true));
         assert!(!cfg.is_eco_active(false));
-        assert_eq!(cfg.effective_renderer_limit(true), 2);
+        assert_eq!(cfg.effective_renderer_limit_for_hardware(4096, 2), 2);
+        assert_eq!(cfg.effective_renderer_limit_for_hardware(16384, 8), 2);
     }
 
     #[test]

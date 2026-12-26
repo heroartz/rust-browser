@@ -54,9 +54,11 @@ pub enum Icon {
     Layers,
     Lock,
     ChevronDown,
+    Puzzle,
+    Incognito,
 }
 
-const ICON_COUNT: usize = 43;
+const ICON_COUNT: usize = 45;
 
 const ALL_ICONS: [Icon; ICON_COUNT] = [
     Icon::ArrowLeft,
@@ -102,6 +104,8 @@ const ALL_ICONS: [Icon; ICON_COUNT] = [
     Icon::Layers,
     Icon::Lock,
     Icon::ChevronDown,
+    Icon::Puzzle,
+    Icon::Incognito,
 ];
 
 static SVG_HANDLES: OnceLock<[svg::Handle; ICON_COUNT]> = OnceLock::new();
@@ -160,6 +164,8 @@ impl Icon {
             Self::Layers => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2L2.2 5.4 8 8.6l5.8-3.2L8 2.2z"/><path d="M2.2 8.2L8 11.4l5.8-3.2"/><path d="M2.2 10.8L8 14l5.8-3.2"/></svg>"#,
             Self::Lock => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.4"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/></svg>"#,
             Self::ChevronDown => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 6L8 10.2 12.2 6"/></svg>"#,
+            Self::Puzzle => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 2.5a1.5 1.5 0 0 1 3 0v1h2.3a1 1 0 0 1 1 1v2.3h1a1.5 1.5 0 0 1 0 3h-1v2.7a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V9.8h1a1.5 1.5 0 0 0 0-3h-1V4.5a1 1 0 0 1 1-1h2.7v-1z"/></svg>"#,
+            Self::Incognito => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7.5h12"/><path d="M4.2 7.5L5.3 3.2a1 1 0 0 1 1-.7h3.4a1 1 0 0 1 1 .7l1.1 4.3"/><circle cx="5.4" cy="11.2" r="2"/><circle cx="10.6" cy="11.2" r="2"/><path d="M7.4 11.2h1.2"/></svg>"#,
         }
     }
 }

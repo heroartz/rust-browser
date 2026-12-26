@@ -766,6 +766,7 @@ fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
         ),
         shortcut_row("Tab Search", "Ctrl + Shift + A", palette),
         shortcut_row("Downloads", "Ctrl + J", palette),
+        shortcut_row("Extensions", "Ctrl + Shift + E", palette),
         shortcut_row("New Private Window", "Ctrl + Shift + N", palette),
         shortcut_row("Toggle Sidebar / Compact", "Ctrl + B / Alt + C", palette),
         shortcut_row("Switch Workspace 1 – 8", "Alt + 1 .. Alt + 8", palette),

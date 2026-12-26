@@ -17,7 +17,10 @@ use iced::widget::{
     Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
-use velo_core::{PageTarget, TabGroup, TabId, TabMemoryState, TabMeta, WorkspaceId};
+use velo_core::{
+    ExtensionRecord, PageTarget, TabGroup, TabId, TabMemoryState, TabMeta, WorkspaceId,
+    filter_extensions_for_mode,
+};
 use velo_win_platform::frameless::TitlebarMetrics;
 
 pub const CLASSIC_TAB_ROW_HEIGHT: i32 = 42;
@@ -115,6 +118,7 @@ pub struct ClassicBarProps<'a> {
     pub active_downloads: usize,
     pub menu_open: bool,
     pub in_private: bool,
+    pub extensions: &'a [ExtensionRecord],
 }
 
 pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
@@ -431,7 +435,82 @@ pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
         true,
         props.menu_open,
     );
-    let right_actions = row![dl_btn, menu_btn].spacing(5).align_y(Alignment::Center);
+    let mut right_actions = row![].spacing(4).align_y(Alignment::Center);
+
+    // Pinned Chrome Extensions icons + Puzzle Extensions button
+    for ext in filter_extensions_for_mode(props.extensions, props.in_private)
+        .into_iter()
+        .filter(|e| e.pinned_to_toolbar)
+        .take(5)
+    {
+        let ext_id = ext.id.clone();
+        let initial = ext
+            .name
+            .chars()
+            .next()
+            .unwrap_or('E')
+            .to_ascii_uppercase()
+            .to_string();
+        right_actions = right_actions.push(
+            button(
+                container(
+                    text(initial)
+                        .size(11)
+                        .font(FONT_MONO)
+                        .color(palette.text_primary),
+                )
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(24.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| box_style(palette.bg_elevated, palette.border, 1.0, 6.0)),
+            )
+            .padding(2)
+            .on_press(Message::TriggerExtensionAction(ext_id))
+            .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
+    let puzzle_btn = toolbar_icon_btn(
+        Icon::Puzzle,
+        Message::ToggleExtensionsPopover,
+        palette,
+        true,
+        false,
+    );
+    right_actions = right_actions.push(puzzle_btn).push(dl_btn);
+
+    // Permanent high-contrast Chrome-style "Gizli" pill badge (with tab count when > 1)
+    if props.in_private {
+        let gizli_label = if props.tabs.len() > 1 {
+            format!("Gizli ({})", props.tabs.len())
+        } else {
+            String::from("Gizli")
+        };
+        right_actions = right_actions.push(
+            button(
+                container(
+                    row![
+                        icons::view(Icon::Incognito, 13.5, palette.text_primary),
+                        text(gizli_label)
+                            .size(11.5)
+                            .font(FONT_SANS)
+                            .color(palette.text_primary)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .padding([4, 10]),
+                )
+                .style(move |_| box_style(palette.bg_elevated, palette.border_focus, 1.0, 999.0)),
+            )
+            .padding(0)
+            .on_press(Message::ToggleIncognitoPopover)
+            .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
+    right_actions = right_actions.push(menu_btn);
 
     let nav_row = container(
         row![nav_cluster, omnibox, right_actions]
@@ -831,7 +910,9 @@ fn classic_pill_omnibox<'a>(
     };
 
     let site_lock_btn = button(icons::view(
-        if in_private || can_navigate_web {
+        if in_private {
+            Icon::Incognito
+        } else if can_navigate_web {
             Icon::Lock
         } else {
             Icon::Search
@@ -844,7 +925,11 @@ fn classic_pill_omnibox<'a>(
         },
     ))
     .padding([3, 5])
-    .on_press(Message::ToggleSiteInfoPopover)
+    .on_press(if in_private {
+        Message::ToggleIncognitoPopover
+    } else {
+        Message::ToggleSiteInfoPopover
+    })
     .style(move |_, status| icon_button_style(palette, status));
 
     let mut bar_items = row![site_lock_btn]

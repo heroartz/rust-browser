@@ -18,8 +18,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use velo_core::{
-    InternalPage, PageTarget, TabGroup, TabGroupColor, TabId, TabMemoryState, TabMeta, Workspace,
-    WorkspaceId,
+    ExtensionRecord, InternalPage, PageTarget, TabGroup, TabGroupColor, TabId, TabMemoryState,
+    TabMeta, Workspace, WorkspaceId, filter_extensions_for_mode,
 };
 
 pub const SIDEBAR_WIDTH_COLLAPSED: i32 = 52;
@@ -46,6 +46,7 @@ pub struct SidebarProps<'a> {
     pub active_downloads: usize,
     pub menu_open: bool,
     pub in_private: bool,
+    pub extensions: &'a [ExtensionRecord],
 }
 
 #[must_use]
@@ -150,21 +151,35 @@ fn expanded_sidebar<'a>(props: &SidebarProps<'a>) -> Element<'a, Message> {
 
     let mut space_section = column![].spacing(4);
     if props.in_private {
+        let gizli_label = if props.tabs.len() > 1 {
+            format!("Gizli ({})", props.tabs.len())
+        } else {
+            String::from("Gizli Mod")
+        };
         space_section = space_section.push(
-            container(
-                row![
-                    icons::view(Icon::Lock, 11.5, palette.accent_blue),
-                    text("Private Window")
-                        .size(11)
-                        .font(FONT_MONO)
-                        .color(palette.accent_blue),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .padding([4, 8]),
+            button(
+                container(
+                    row![
+                        icons::view(Icon::Incognito, 14.0, palette.accent_blue),
+                        text(gizli_label)
+                            .size(11.5)
+                            .font(FONT_SANS)
+                            .color(palette.text_primary)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::None),
+                        icons::view(Icon::ChevronDown, 10.5, palette.text_secondary),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center)
+                    .padding([5, 9]),
+                )
+                .width(Length::Fill)
+                .style(move |_| box_style(palette.bg_elevated, palette.border_focus, 1.0, RADIUS)),
             )
             .width(Length::Fill)
-            .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, RADIUS)),
+            .padding(0)
+            .on_press(Message::ToggleIncognitoPopover)
+            .style(move |_, status| icon_button_style(palette, status)),
         );
     }
 
@@ -545,14 +560,54 @@ fn expanded_sidebar<'a>(props: &SidebarProps<'a>) -> Element<'a, Message> {
             .style(move |_, status| icon_button_style(palette, status)),
     );
 
-    let footer = row![
-        dl_btn,
-        settings_btn,
-        Space::new().width(Length::Fill),
-        quick_plus
-    ]
-    .spacing(2)
-    .align_y(Alignment::Center);
+    let puzzle_btn = nav_icon_btn(
+        Icon::Puzzle,
+        Message::ToggleExtensionsPopover,
+        palette,
+        true,
+        false,
+    );
+
+    let mut footer = row![dl_btn, puzzle_btn, settings_btn]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+    for ext in filter_extensions_for_mode(props.extensions, props.in_private)
+        .into_iter()
+        .filter(|e| e.pinned_to_toolbar)
+        .take(2)
+    {
+        let ext_id = ext.id.clone();
+        let initial = ext
+            .name
+            .chars()
+            .next()
+            .unwrap_or('E')
+            .to_ascii_uppercase()
+            .to_string();
+        footer = footer.push(
+            button(
+                container(
+                    text(initial)
+                        .size(10.5)
+                        .font(FONT_MONO)
+                        .color(palette.text_primary),
+                )
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| box_style(palette.bg_elevated, palette.border, 1.0, 5.0)),
+            )
+            .padding(2)
+            .on_press(Message::TriggerExtensionAction(ext_id))
+            .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
+    let footer = footer
+        .push(Space::new().width(Length::Fill))
+        .push(quick_plus);
 
     let sidebar_body = column![
         top_row,
@@ -1060,6 +1115,7 @@ fn tab_leading_icon(tab: &TabMeta) -> Icon {
         PageTarget::Internal(InternalPage::History) => Icon::History,
         PageTarget::Internal(InternalPage::Bookmarks) => Icon::Bookmark,
         PageTarget::Internal(InternalPage::Downloads) => Icon::Download,
+        PageTarget::Internal(InternalPage::Extensions) => Icon::Puzzle,
         PageTarget::Internal(InternalPage::Settings) => Icon::Settings,
         PageTarget::Internal(InternalPage::About) => Icon::Info,
         PageTarget::Web(_) => match tab.memory_state {

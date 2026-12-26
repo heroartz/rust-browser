@@ -38,6 +38,10 @@ pub struct WebView2Pool {
     instances: HashMap<TabId, WebView2Engine>,
     /// Single pooled controller for Zen Glance previews (reuses `shared_env`, freed on close).
     glance_instance: Option<WebView2Engine>,
+    /// Single pooled controller for Chrome Extension toolbar popups (reuses `shared_env`, freed on close).
+    extension_popup: Option<WebView2Engine>,
+    startup_extensions: Vec<(String, PathBuf)>,
+    extensions_bootstrapped: bool,
     adblock: Arc<AdblockEngine>,
     on_event: TabEventCallback,
 }
@@ -65,8 +69,120 @@ impl WebView2Pool {
             browser_pid: None,
             instances: HashMap::new(),
             glance_instance: None,
+            extension_popup: None,
+            startup_extensions: Vec::new(),
+            extensions_bootstrapped: false,
             adblock,
             on_event,
+        }
+    }
+
+    /// Registers enabled extension directories to load into the shared WebView2 profile
+    /// as soon as the first WebView2 controller initializes.
+    pub fn set_startup_extensions(&mut self, exts: Vec<(String, PathBuf)>) {
+        self.startup_extensions = exts;
+        if !self.extensions_bootstrapped && !self.instances.is_empty() {
+            self.bootstrap_extensions_on_first_engine();
+        }
+    }
+
+    fn bootstrap_extensions_on_first_engine(&mut self) {
+        if self.extensions_bootstrapped || self.startup_extensions.is_empty() {
+            return;
+        }
+        let Some((&any_tab_id, engine)) = self.instances.iter().next() else {
+            return;
+        };
+        self.extensions_bootstrapped = true;
+        let to_load = self.startup_extensions.clone();
+        for (local_id, dir) in to_load {
+            let cb = Arc::clone(&self.on_event);
+            let wrapped = Arc::new(move |event: EngineEvent| {
+                cb(TabEngineEvent {
+                    tab_id: any_tab_id,
+                    event,
+                });
+            });
+            engine.add_browser_extension(local_id, &dir, Some(wrapped));
+        }
+    }
+
+    /// Loads a newly installed extension into the live WebView2 profile (or queues it for first tab).
+    pub fn load_extension(&mut self, local_id: String, dir: PathBuf) {
+        if let Some((&any_tab_id, engine)) = self.instances.iter().next() {
+            let cb = Arc::clone(&self.on_event);
+            let wrapped = Arc::new(move |event: EngineEvent| {
+                cb(TabEngineEvent {
+                    tab_id: any_tab_id,
+                    event,
+                });
+            });
+            engine.add_browser_extension(local_id, &dir, Some(wrapped));
+        } else {
+            self.startup_extensions.push((local_id, dir));
+        }
+    }
+
+    /// Enables or disables a loaded extension in the live WebView2 profile.
+    pub fn set_extension_enabled(&self, runtime_id: &str, enabled: bool) {
+        if let Some(engine) = self.instances.values().next() {
+            engine.set_browser_extension_enabled(runtime_id, enabled);
+        }
+    }
+
+    /// Removes a loaded extension from the live WebView2 profile.
+    pub fn remove_extension(&self, runtime_id: &str) {
+        if let Some(engine) = self.instances.values().next() {
+            engine.remove_browser_extension(runtime_id);
+        }
+    }
+
+    /// Opens a Chrome Extension `action.default_popup` URL inside a single pooled WebView2
+    /// controller reusing `shared_env` (zero extra Environment overhead).
+    pub fn open_extension_popup(
+        &mut self,
+        popup_url: &str,
+        bounds: ViewportBounds,
+        color_scheme: WebColorScheme,
+    ) -> EngineResult<ICoreWebView2Controller> {
+        if let Some(existing) = &self.extension_popup {
+            existing.navigate(popup_url)?;
+            existing.show_at_bounds(bounds)?;
+            return Ok(existing.controller());
+        }
+
+        let config = EngineConfig {
+            initial_url: popup_url.to_owned(),
+            user_data_dir: self.user_data_dir.clone(),
+            bounds,
+            color_scheme,
+            devtools_enabled: self.devtools_enabled,
+            initially_visible: true,
+            renderer_process_limit: self.renderer_process_limit,
+            eco_mode: self.eco_mode,
+            in_private: self.in_private,
+            adblock: None,
+            on_event: None,
+        };
+        let engine =
+            WebView2Engine::attach_child(self.parent_hwnd, &config, self.shared_env.clone())?;
+        if self.shared_env.is_none() {
+            self.shared_env = Some(engine.environment());
+        }
+        if self.browser_pid.is_none() {
+            self.browser_pid = engine.browser_process_id();
+        }
+        let ctrl = engine.controller();
+        let _ = engine.show_at_bounds(bounds);
+        self.extension_popup = Some(engine);
+        Ok(ctrl)
+    }
+
+    /// Closes and frees the pooled Extension Popup controller immediately so 0 MB lingers.
+    pub fn close_extension_popup(&mut self) {
+        if let Some(popup) = self.extension_popup.take() {
+            popup.close_and_release();
+            drop(popup);
         }
     }
 
@@ -124,6 +240,7 @@ impl WebView2Pool {
         );
 
         self.instances.insert(tab_id, engine);
+        self.bootstrap_extensions_on_first_engine();
         Ok(true)
     }
 
@@ -320,6 +437,7 @@ impl WebView2Pool {
     /// no background WebView2 processes linger after Velo closes.
     pub fn close_all(&mut self) {
         self.close_glance();
+        self.close_extension_popup();
         for engine in self.instances.values() {
             engine.close_and_release();
         }

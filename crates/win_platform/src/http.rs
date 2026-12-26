@@ -226,6 +226,115 @@ pub fn https_get_url_text(
     https_get_json(host, path, user_agent, timeout_ms)
 }
 
+/// Downloads a binary payload (such as a Chrome Web Store `.crx` package) into memory
+/// over HTTPS via WinHTTP (following redirects automatically, capped at 64 MB).
+pub fn https_download_bytes(
+    url: &str,
+    user_agent: &str,
+    timeout_ms: i32,
+) -> Result<Vec<u8>, String> {
+    const MAX_CRX_BYTES: usize = 64 * 1024 * 1024;
+    let (host, path) = split_https_url(url)?;
+    let ua_w = HSTRING::from(user_agent);
+    let host_w = HSTRING::from(host);
+    let path_w = HSTRING::from(path);
+    let verb_w = HSTRING::from("GET");
+
+    // SAFETY: All HSTRING pointers remain valid for the duration of each WinHTTP call.
+    unsafe {
+        let session_raw = WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session_raw.is_null() {
+            return Err(String::from("WinHttpOpen failed"));
+        }
+        let session = WinHttpHandle(session_raw);
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let connect_raw = WinHttpConnect(
+            session.0,
+            PCWSTR(host_w.as_ptr()),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        );
+        if connect_raw.is_null() {
+            return Err(String::from("WinHttpConnect failed"));
+        }
+        let connect = WinHttpHandle(connect_raw);
+
+        let request_raw = WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if request_raw.is_null() {
+            return Err(String::from("WinHttpOpenRequest failed"));
+        }
+        let request = WinHttpHandle(request_raw);
+
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest failed: {e}"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse failed: {e}"))?;
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut status_code).cast::<c_void>()),
+            &raw mut status_size,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("WinHttpQueryHeaders failed: {e}"))?;
+
+        if status_code != 200 {
+            return Err(format!("Chrome Web Store returned HTTP {status_code}"));
+        }
+
+        let mut out = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(request.0, &raw mut avail).is_err() || avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(MAX_CRX_BYTES.saturating_sub(out.len()));
+            if to_read == 0 {
+                return Err(String::from(
+                    "Extension package exceeded 64 MB safety limit",
+                ));
+            }
+            let start = out.len();
+            out.resize(start + to_read, 0);
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                request.0,
+                out[start..].as_mut_ptr().cast::<c_void>(),
+                to_read as u32,
+                &raw mut read,
+            )
+            .is_err()
+            {
+                return Err(String::from("WinHttpReadData failed"));
+            }
+            out.truncate(start + read as usize);
+            if read == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Streams a binary file from an `https://` URL directly to `dest_path` using WinHTTP
 /// (automatically follows HTTPS redirects such as GitHub Releases -> CDN, enforces TLS & 128 MB cap).
 pub fn https_download_to_file(
