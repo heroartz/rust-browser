@@ -15,7 +15,7 @@ use iced::Element;
 use settings::SettingsSection;
 use velo_core::{
     AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, HistoryEntry, ImportOptions,
-    ImportReport, ImportedEmail, InternalPage, SavedAccount,
+    ImportReport, ImportedEmail, InternalPage, SavedAccount, UpdateReleaseInfo,
 };
 use velo_win_platform::memory::MemorySnapshot;
 
@@ -51,6 +51,9 @@ pub struct InternalPageContext<'a> {
     pub saved_accounts: &'a [SavedAccount],
     pub accounts_search: &'a str,
     pub settings_transition_t: f32,
+    pub update_checking: bool,
+    pub update_status_text: Option<&'a str>,
+    pub available_update: Option<&'a UpdateReleaseInfo>,
 }
 
 /// Renders the requested `InternalPage` using the active Zen/Geist palette.

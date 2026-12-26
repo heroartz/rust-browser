@@ -34,8 +34,6 @@ pub struct SidebarProps<'a> {
     pub adblock_active_here: bool,
     pub blocked_count: u64,
     pub active_downloads: usize,
-    pub show_ram_badge: bool,
-    pub total_ram_mb: u64,
     pub menu_open: bool,
 }
 
@@ -311,23 +309,6 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     .on_press(Message::NavigateCurrent(String::from("velo://settings")))
     .style(move |_, status| icon_button_style(palette, status));
 
-    let mut footer = row![dl_btn, settings_btn, Space::new().width(Length::Fill)]
-        .spacing(2)
-        .align_y(Alignment::Center);
-
-    if props.show_ram_badge {
-        let ram_pill = button(
-            text(format!("{} MB", props.total_ram_mb))
-                .size(10.5)
-                .font(FONT_MONO)
-                .color(palette.text_secondary),
-        )
-        .padding([4, 7])
-        .on_press(Message::NavigateCurrent(String::from("velo://about")))
-        .style(move |_, status| icon_button_style(palette, status));
-        footer = footer.push(ram_pill);
-    }
-
     let quick_plus = button(
         container(icons::view(Icon::Plus, 13.0, palette.text_secondary))
             .width(Length::Fill)
@@ -340,7 +321,10 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     .padding(0)
     .on_press(Message::NewTab)
     .style(move |_, status| icon_button_style(palette, status));
-    footer = footer.push(quick_plus);
+
+    let footer = row![dl_btn, settings_btn, Space::new().width(Length::Fill), quick_plus]
+        .spacing(2)
+        .align_y(Alignment::Center);
 
     let sidebar_body = column![
         top_row,

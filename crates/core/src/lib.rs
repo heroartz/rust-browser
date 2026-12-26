@@ -5,6 +5,7 @@ pub mod config;
 pub mod page;
 pub mod session;
 pub mod tab;
+pub mod updater;
 
 pub use config::{
     AppConfig, LayoutMode, SearchEngine, SuspensionPolicy, ThemeMode, WebColorScheme,
@@ -16,3 +17,7 @@ pub use session::{
     ImportOptions, ImportReport, ImportedEmail, SavedAccount, SessionSnapshot,
 };
 pub use tab::{SuspensionAction, TabId, TabLifecycle, TabMemoryState, TabMeta, evaluate_suspension};
+pub use updater::{
+    DEFAULT_UPDATE_CHECK_INTERVAL_SECS, SemVer, UpdateCache, UpdateCheckOutcome,
+    UpdateReleaseInfo, parse_github_owner_repo, parse_github_release_response,
+};

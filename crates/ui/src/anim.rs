@@ -216,6 +216,96 @@ impl LoadingBarState {
     }
 }
 
+/// Zero-allocation live FPS meter using an exponential moving average over real
+/// DX12 swapchain frame intervals (`window::frames()`), publishing smoothly every 250ms.
+#[derive(Debug, Clone, Copy)]
+pub struct FpsMeter {
+    last_frame: Option<Instant>,
+    last_dwm: Option<(Instant, u64, u64)>,
+    ema_frame_secs: f32,
+    last_publish: Instant,
+    displayed_fps: u32,
+}
+
+impl Default for FpsMeter {
+    fn default() -> Self {
+        Self {
+            last_frame: None,
+            last_dwm: None,
+            ema_frame_secs: 0.0,
+            last_publish: Instant::now(),
+            displayed_fps: 0,
+        }
+    }
+}
+
+impl FpsMeter {
+    /// Records an actual presented frame timestamp and refreshes `displayed_fps` every 250ms.
+    pub fn record_frame(&mut self, now: Instant) {
+        if let Some(prev) = self.last_frame {
+            let dt = now.saturating_duration_since(prev).as_secs_f32();
+            // Ignore long idle gaps (> 0.5s) or zero-delta duplicate timestamps.
+            if (0.001..=0.5).contains(&dt) {
+                if self.ema_frame_secs <= 0.0 {
+                    self.ema_frame_secs = dt;
+                } else {
+                    self.ema_frame_secs = lerp(self.ema_frame_secs, dt, 0.14);
+                }
+            }
+        }
+        self.last_frame = Some(now);
+
+        if self.ema_frame_secs > 0.0
+            && (self.displayed_fps == 0
+                || now.saturating_duration_since(self.last_publish).as_millis() >= 250)
+        {
+            let fps = (1.0 / self.ema_frame_secs).round().clamp(1.0, 999.0) as u32;
+            self.displayed_fps = fps;
+            self.last_publish = now;
+        }
+    }
+
+    /// Updates live FPS from a Windows DWM composition timing snapshot (zero extra GPU frames).
+    pub fn record_dwm_sample(
+        &mut self,
+        total_frames: u64,
+        dropped_frames: u64,
+        refresh_hz: u32,
+        now: Instant,
+    ) {
+        if let Some((prev_time, prev_total, prev_dropped)) = self.last_dwm {
+            let elapsed = now.saturating_duration_since(prev_time).as_secs_f64();
+            if elapsed >= 0.25 {
+                let d_total = total_frames.saturating_sub(prev_total);
+                let d_dropped = dropped_frames.saturating_sub(prev_dropped);
+                let delivered = d_total.saturating_sub(d_dropped);
+                let measured = (delivered as f64 / elapsed).round().clamp(0.0, f64::from(refresh_hz)) as u32;
+                self.displayed_fps = if measured == 0 { refresh_hz } else { measured };
+                self.last_dwm = Some((now, total_frames, dropped_frames));
+                self.last_publish = now;
+            }
+        } else {
+            self.last_dwm = Some((now, total_frames, dropped_frames));
+            if self.displayed_fps == 0 {
+                self.displayed_fps = refresh_hz;
+            }
+        }
+    }
+
+    /// Resets frame delta tracking (e.g. when telemetry badge is toggled off or minimized).
+    pub fn reset(&mut self) {
+        self.last_frame = None;
+        self.last_dwm = None;
+        self.ema_frame_secs = 0.0;
+        self.displayed_fps = 0;
+    }
+
+    #[must_use]
+    pub const fn fps(&self) -> u32 {
+        self.displayed_fps
+    }
+}
+
 /// Consolidated micro-animation controller for the entire Velo chrome.
 #[derive(Debug)]
 pub struct UiAnimations {
@@ -237,6 +327,8 @@ pub struct UiAnimations {
     pub settings_section: Tween,
     /// 2px Vercel progress bar beneath the topbar.
     pub loading: LoadingBarState,
+    /// Live real DX12 frame-rate telemetry meter.
+    pub fps: FpsMeter,
 }
 
 impl Default for UiAnimations {
@@ -251,6 +343,7 @@ impl Default for UiAnimations {
             panel_open: Tween::settled(1.0),
             settings_section: Tween::settled(1.0),
             loading: LoadingBarState::default(),
+            fps: FpsMeter::default(),
         }
     }
 }

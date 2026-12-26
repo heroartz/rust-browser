@@ -1,5 +1,11 @@
-//! Live physical RAM (Working Set) telemetry via Windows Process API
-//! (`GetProcessMemoryInfo` + ToolHelp32 process-tree walk for WebView2).
+//! Live Task Manager-consistent RAM telemetry via Windows Process API:
+//! - `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` PID/PPID tree walk scoped strictly
+//!   to THIS browser instance (main `velo.exe` PID + its descendants + its WebView2
+//!   browser host PID and all WebView2 Renderer/GPU/Network/Storage/Crashpad children).
+//!   Never includes unrelated WebView2 processes owned by other apps.
+//! - `GetProcessMemoryInfo` with `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` (private
+//!   committed memory, avoiding double-counting shared DLL pages across multi-process
+//!   WebView2 trees), falling back to `WorkingSetSize` only if `PrivateUsage == 0`.
 
 use crate::{PlatformError, PlatformResult};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -9,21 +15,21 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{
-    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_QUOTA, PROCESS_VM_READ,
 };
 
-/// Snapshot of physical memory consumption in bytes across Velo and its WebView2 tree.
+/// Snapshot of memory consumption in bytes across Velo and all its owned child processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemorySnapshot {
-    /// Working set of the main Rust browser chrome process.
+    /// Private memory usage of the main Rust browser chrome process (`velo.exe`).
     pub browser_working_set_bytes: u64,
-    /// Combined working set of the WebView2 browser process and all its renderer/GPU/utility children.
+    /// Combined private memory of all child & WebView2 processes owned by this instance.
     pub engine_working_set_bytes: u64,
-    /// Number of live WebView2 processes included in `engine_working_set_bytes`.
+    /// Number of live child/WebView2 processes included in `engine_working_set_bytes`.
     pub engine_process_count: usize,
 }
 
@@ -48,16 +54,24 @@ impl MemorySnapshot {
     pub const fn engine_megabytes(self) -> u64 {
         self.engine_working_set_bytes / (1024 * 1024)
     }
+
+    /// Returns `true` if displayed megabytes or child process count changed meaningfully.
+    #[must_use]
+    pub const fn differs_meaningfully(self, other: Self) -> bool {
+        self.total_megabytes() != other.total_megabytes()
+            || self.browser_megabytes() != other.browser_megabytes()
+            || self.engine_process_count != other.engine_process_count
+    }
 }
 
-/// Queries the current browser process Working Set in bytes via `GetProcessMemoryInfo`.
+/// Queries the current browser process private memory in bytes via `GetProcessMemoryInfo`.
 pub fn current_process_working_set_bytes() -> PlatformResult<u64> {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not require closing.
     let process = unsafe { GetCurrentProcess() };
-    working_set_for_handle(process)
+    private_memory_for_handle(process)
 }
 
-/// Queries the Working Set in bytes of an arbitrary process by PID.
+/// Queries private memory in bytes of an arbitrary process by PID.
 pub fn process_working_set_bytes(pid: u32) -> PlatformResult<u64> {
     // SAFETY: Opening a process handle with read-only query flags and closing it before returning.
     unsafe {
@@ -66,39 +80,35 @@ pub fn process_working_set_bytes(pid: u32) -> PlatformResult<u64> {
             false,
             pid,
         )
+        .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
         .map_err(|source| PlatformError::Win32 {
             operation: "OpenProcess",
             source,
         })?;
 
-        let result = working_set_for_handle(handle);
+        let result = private_memory_for_handle(handle);
         let _ = CloseHandle(handle);
         result
     }
 }
 
-/// Measures the true Working Set of the browser chrome process PLUS the entire
-/// Microsoft Edge WebView2 process tree (browser + renderer + GPU + network children).
+/// Measures the true Task Manager-consistent private RAM of the main browser process
+/// PLUS every child process and WebView2 descendant (Browser, Renderer, GPU, Network,
+/// Storage, Utility, Crashpad) strictly belonging to THIS browser instance.
 #[must_use]
 pub fn measure_browser_memory_tree(webview2_browser_pid: Option<u32>) -> MemorySnapshot {
     let browser_bytes = current_process_working_set_bytes().unwrap_or(0);
     let self_pid = unsafe { GetCurrentProcessId() };
 
-    let Some(root_wv_pid) = webview2_browser_pid else {
-        return MemorySnapshot {
-            browser_working_set_bytes: browser_bytes,
-            engine_working_set_bytes: 0,
-            engine_process_count: 0,
-        };
-    };
+    let children_map = snapshot_process_children();
+    let child_pids = collect_owned_child_pids(&children_map, self_pid, webview2_browser_pid);
 
-    let tree_pids = collect_descendant_pids(root_wv_pid, self_pid);
     let mut engine_bytes = 0_u64;
     let mut count = 0_usize;
 
-    for pid in tree_pids {
-        if let Ok(ws) = process_working_set_bytes(pid) {
-            engine_bytes = engine_bytes.saturating_add(ws);
+    for pid in child_pids {
+        if let Ok(bytes) = process_working_set_bytes(pid) {
+            engine_bytes = engine_bytes.saturating_add(bytes);
             count += 1;
         }
     }
@@ -111,8 +121,7 @@ pub fn measure_browser_memory_tree(webview2_browser_pid: Option<u32>) -> MemoryS
 }
 
 /// Calls Win32 `EmptyWorkingSet` on the main browser chrome process AND every
-/// WebView2 descendant process to immediately return unused standby RAM pages
-/// to the Windows Memory Manager. Returns the number of processes trimmed.
+/// owned child / WebView2 descendant process to return standby RAM pages to Windows.
 #[must_use]
 pub fn trim_working_set(webview2_browser_pid: Option<u32>) -> usize {
     let mut trimmed = 0_usize;
@@ -124,22 +133,23 @@ pub fn trim_working_set(webview2_browser_pid: Option<u32>) -> usize {
         }
     }
 
-    if let Some(root_wv_pid) = webview2_browser_pid {
-        let self_pid = unsafe { GetCurrentProcessId() };
-        for pid in collect_descendant_pids(root_wv_pid, self_pid) {
-            // SAFETY: Request only `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA`
-            // required by `EmptyWorkingSet`, and close the handle immediately.
-            unsafe {
-                if let Ok(handle) = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-                    false,
-                    pid,
-                ) {
-                    if EmptyWorkingSet(handle).is_ok() {
-                        trimmed += 1;
-                    }
-                    let _ = CloseHandle(handle);
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let children_map = snapshot_process_children();
+    let child_pids = collect_owned_child_pids(&children_map, self_pid, webview2_browser_pid);
+
+    for pid in child_pids {
+        // SAFETY: Request only `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA`
+        // required by `EmptyWorkingSet`, and close the handle immediately.
+        unsafe {
+            if let Ok(handle) = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                false,
+                pid,
+            ) {
+                if EmptyWorkingSet(handle).is_ok() {
+                    trimmed += 1;
                 }
+                let _ = CloseHandle(handle);
             }
         }
     }
@@ -147,13 +157,13 @@ pub fn trim_working_set(webview2_browser_pid: Option<u32>) -> usize {
     trimmed
 }
 
-fn collect_descendant_pids(root_pid: u32, exclude_pid: u32) -> Vec<u32> {
+fn snapshot_process_children() -> HashMap<u32, Vec<u32>> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
     // SAFETY: Taking a read-only process snapshot and closing the handle before returning.
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return vec![root_pid];
+            return children_map;
         };
 
         let mut entry = PROCESSENTRY32W {
@@ -176,20 +186,45 @@ fn collect_descendant_pids(root_pid: u32, exclude_pid: u32) -> Vec<u32> {
         let _ = CloseHandle(snapshot);
     }
 
+    children_map
+}
+
+/// Pure graph traversal collecting every unique descendant PID of `self_pid` PLUS
+/// `webview2_browser_pid` and all its descendants, excluding `self_pid` itself.
+fn collect_owned_child_pids(
+    children_map: &HashMap<u32, Vec<u32>>,
+    self_pid: u32,
+    webview2_browser_pid: Option<u32>,
+) -> Vec<u32> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     let mut result = Vec::new();
 
-    if root_pid != exclude_pid {
-        visited.insert(root_pid);
-        queue.push_back(root_pid);
+    visited.insert(self_pid);
+
+    // 1. Direct children of `velo.exe` itself
+    if let Some(direct) = children_map.get(&self_pid) {
+        for &child in direct {
+            if visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    // 2. The WebView2 Browser host PID for THIS Velo instance (may be COM-spawned
+    // with a different PPID than `self_pid`) and all its Renderer/GPU/Utility children.
+    if let Some(root_wv_pid) = webview2_browser_pid
+        && root_wv_pid != 0
+        && visited.insert(root_wv_pid)
+    {
+        queue.push_back(root_wv_pid);
     }
 
     while let Some(pid) = queue.pop_front() {
         result.push(pid);
         if let Some(kids) = children_map.get(&pid) {
             for &child in kids {
-                if child != exclude_pid && visited.insert(child) {
+                if visited.insert(child) {
                     queue.push_back(child);
                 }
             }
@@ -199,21 +234,33 @@ fn collect_descendant_pids(root_pid: u32, exclude_pid: u32) -> Vec<u32> {
     result
 }
 
-fn working_set_for_handle(handle: HANDLE) -> PlatformResult<u64> {
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+fn private_memory_for_handle(handle: HANDLE) -> PlatformResult<u64> {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    counters.cb = cb;
 
-    // SAFETY: `counters` is properly zero-initialized and `cb` matches its exact byte size.
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is ABI-compatible with `PROCESS_MEMORY_COUNTERS`
+    // when `cb == size_of::<PROCESS_MEMORY_COUNTERS_EX>()` per Microsoft Learn docs.
     unsafe {
-        GetProcessMemoryInfo(handle, &raw mut counters, cb).map_err(|source| {
-            PlatformError::Win32 {
-                operation: "GetProcessMemoryInfo",
-                source,
-            }
+        GetProcessMemoryInfo(
+            handle,
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            cb,
+        )
+        .map_err(|source| PlatformError::Win32 {
+            operation: "GetProcessMemoryInfo",
+            source,
         })?;
     }
 
-    Ok(counters.WorkingSetSize as u64)
+    // Prefer `PrivateUsage` (Task Manager-consistent private bytes, avoids double-counting
+    // shared DLL pages across multi-process WebView2 trees); fallback to `WorkingSetSize`.
+    let bytes = if counters.PrivateUsage > 0 {
+        counters.PrivateUsage as u64
+    } else {
+        counters.WorkingSetSize as u64
+    };
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -221,10 +268,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queries_non_zero_working_set_for_current_process() {
+    fn queries_non_zero_private_memory_for_current_process() {
         let bytes = current_process_working_set_bytes()
             .expect("GetProcessMemoryInfo should succeed for current process");
-        assert!(bytes > 0, "working set must be non-zero");
+        assert!(bytes > 0, "private memory must be non-zero");
     }
 
     #[test]
@@ -233,5 +280,23 @@ mod tests {
         assert!(snap.browser_working_set_bytes > 0);
         assert_eq!(snap.engine_working_set_bytes, 0);
         assert_eq!(snap.engine_process_count, 0);
+    }
+
+    #[test]
+    fn process_tree_includes_owned_webview2_and_excludes_unrelated_apps() {
+        let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
+        // Velo (100) spawned helper (101); WebView2 host (200) spawned GPU (201), Renderer (202), Network (203)
+        map.insert(100, vec![101]);
+        map.insert(200, vec![201, 202, 203]);
+        map.insert(202, vec![204]); // nested child
+        // Unrelated app (900) with its own WebView2 (901, 902) — must NEVER be included!
+        map.insert(900, vec![901, 902]);
+
+        let owned = collect_owned_child_pids(&map, 100, Some(200));
+        let set: HashSet<u32> = owned.into_iter().collect();
+        assert_eq!(set, HashSet::from([101, 200, 201, 202, 203, 204]));
+        assert!(!set.contains(&900));
+        assert!(!set.contains(&901));
+        assert!(!set.contains(&902));
     }
 }

@@ -14,12 +14,13 @@ use thiserror::Error;
 use tracing::info;
 use velo_core::{
     AppConfig, Bookmark, DownloadRecord, HistoryEntry, ImportedEmail, PageTarget, SavedAccount,
-    SearchEngine, TabLifecycle, TabMeta, resolve_input,
+    SearchEngine, TabLifecycle, TabMeta, UpdateCache, resolve_input,
 };
 
 const APP_DIR_NAME: &str = "Velo";
 const KEY_APP_CONFIG: &str = "app_config_json";
 const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
+const KEY_UPDATE_CACHE: &str = "update_cache_json";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -617,6 +618,31 @@ impl VeloDatabase {
         match raw {
             Some(json) => Ok(serde_json::from_str(&json)?),
             None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn save_update_cache(&self, cache: &UpdateCache) -> StorageResult<()> {
+        let json = serde_json::to_string(cache)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY_UPDATE_CACHE, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_update_cache(&self) -> StorageResult<UpdateCache> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![KEY_UPDATE_CACHE],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(UpdateCache::default()),
         }
     }
 

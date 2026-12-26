@@ -123,6 +123,8 @@ pub struct AppConfig {
     pub homepage: String,
     pub adblock_enabled: bool,
     pub show_metrics_badge: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default = "default_renderer_process_limit")]
     pub renderer_process_limit: u32,
     pub suspension: SuspensionPolicy,
@@ -145,6 +147,10 @@ impl AppConfig {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 const fn default_renderer_process_limit() -> u32 {
     2
 }
@@ -158,6 +164,7 @@ impl Default for AppConfig {
             homepage: String::from("https://www.google.com"),
             adblock_enabled: true,
             show_metrics_badge: true,
+            auto_check_updates: true,
             renderer_process_limit: default_renderer_process_limit(),
             suspension: SuspensionPolicy::default(),
             search_engine: SearchEngine::default(),

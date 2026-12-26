@@ -9,9 +9,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+    DWM_TIMING_INFO, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DwmExtendFrameIntoClientArea, DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 
@@ -123,4 +123,53 @@ pub fn set_dwm_theme(hwnd: HWND, dark_mode: bool) -> PlatformResult<()> {
         DwmThemeConfig::geist_light()
     };
     apply_dwm_styling(hwnd, config)
+}
+
+/// Snapshot of real Windows DWM composition timing (zero redraws, ~5µs query).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DwmTimingSnapshot {
+    /// Monitor refresh rate rounded to nearest Hz (e.g. `60`, `120`, `144`).
+    pub refresh_hz: u32,
+    /// Cumulative number of frames composed by Windows DWM (`cFrame`).
+    pub total_frames: u64,
+    /// Cumulative number of frames dropped by Windows DWM (`cFramesDropped`).
+    pub dropped_frames: u64,
+}
+
+/// Queries live Windows DWM composition timing (`DwmGetCompositionTimingInfo`).
+/// Uses `NULL` HWND as required on Windows 8.1/10/11.
+#[must_use]
+pub fn sample_dwm_timing() -> Option<DwmTimingSnapshot> {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..DWM_TIMING_INFO::default()
+    };
+    // SAFETY: `cbSize` matches `DWM_TIMING_INFO`, and `HWND::default()` (NULL) is documented for Win8.1+.
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &raw mut info).ok()? };
+
+    let refresh_hz = if info.rateRefresh.uiDenominator > 0 {
+        (f64::from(info.rateRefresh.uiNumerator) / f64::from(info.rateRefresh.uiDenominator))
+            .round()
+            .clamp(1.0, 999.0) as u32
+    } else {
+        60
+    };
+
+    Some(DwmTimingSnapshot {
+        refresh_hz,
+        total_frames: info.cFrame,
+        dropped_frames: info.cFramesDropped,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_real_windows_dwm_timing() {
+        if let Some(snap) = sample_dwm_timing() {
+            assert!(snap.refresh_hz >= 30);
+        }
+    }
 }

@@ -4,9 +4,11 @@
 use crate::anim::LoadingBarState;
 use crate::app::Message;
 use crate::icons::{self, Icon};
-use crate::theme::{GeistPalette, box_style, window_control_style};
-use iced::widget::{Space, button, container, row};
-use iced::{Alignment, Color, Element, Length};
+use crate::theme::{
+    FONT_MONO, GeistPalette, box_style, hairline_style, icon_button_style, window_control_style,
+};
+use iced::widget::{Space, button, column, container, row, text};
+use iced::{Alignment, Color, Element, Length, Padding};
 use velo_win_platform::frameless::TitlebarMetrics;
 
 /// Ultra-slim top frameless drag & window controls strip height in logical pixels.
@@ -20,6 +22,9 @@ pub const CONTROL_BTN_WIDTH: f32 = 46.0;
 
 /// Widget ID for programmatic focus + select-all (`Ctrl+L`) inside the sidebar omnibox.
 pub const ADDRESS_BAR_ID: &str = "velo_address_bar";
+
+/// Ultra-slim bottom-right status bar height (for live Total RAM, App RAM, and FPS badge).
+pub const STATUS_BAR_HEIGHT: i32 = 24;
 
 /// Computes `TitlebarMetrics` for the Zen vertical-sidebar + slim top-strip layout.
 #[must_use]
@@ -36,6 +41,7 @@ pub const fn zen_titlebar_metrics(sidebar_width_logical: i32) -> TitlebarMetrics
         interactive_right_extra_logical: 0,
         panel_right_inset_logical: 0,
         panel_left_inset_logical: 0,
+        status_bar_height_logical: 0,
         fullscreen: false,
     }
 }
@@ -55,6 +61,7 @@ pub const fn fullscreen_titlebar_metrics() -> TitlebarMetrics {
         interactive_right_extra_logical: 0,
         panel_right_inset_logical: 0,
         panel_left_inset_logical: 0,
+        status_bar_height_logical: 0,
         fullscreen: true,
     }
 }
@@ -155,5 +162,118 @@ fn window_control_btn(
     .padding(0)
     .on_press(msg)
     .style(move |_, status| window_control_style(palette, is_close, status))
+    .into()
+}
+
+/// Renders the ultra-slim 24px bottom bar with:
+/// - Left: optional minimal single-line update badge (non-intrusive, dismissible)
+/// - Right: live Total RAM (browser + all WebView2 children), App RAM (`velo.exe`), and DWM FPS
+#[must_use]
+pub fn status_bar<'a>(
+    palette: GeistPalette,
+    show_metrics: bool,
+    total_ram_mb: u64,
+    app_ram_mb: u64,
+    fps: u32,
+    update_version: Option<&'a str>,
+) -> Element<'a, Message> {
+    let mut bar_row = row![].height(Length::Fill).align_y(Alignment::Center);
+
+    if let Some(version) = update_version {
+        let update_pill = row![
+            icons::view(Icon::Upload, 11.0, palette.accent_blue),
+            text(format!("v{version} available"))
+                .size(11)
+                .font(FONT_MONO)
+                .color(palette.text_primary),
+            button(
+                text("Download")
+                    .size(10.5)
+                    .font(FONT_MONO)
+                    .color(palette.accent_blue),
+            )
+            .padding([1, 6])
+            .on_press(Message::OpenUpdateDownload)
+            .style(move |_, status| icon_button_style(palette, status)),
+            button(icons::view(Icon::Close, 9.5, palette.text_secondary))
+                .padding([2, 4])
+                .on_press(Message::DismissUpdateNotification)
+                .style(move |_, status| icon_button_style(palette, status)),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+        bar_row = bar_row.push(update_pill);
+    }
+
+    bar_row = bar_row.push(Space::new().width(Length::Fill));
+
+    if show_metrics {
+        let fps_color = if fps >= 90 {
+            palette.accent_blue
+        } else if fps >= 50 {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
+
+        let fps_label = if fps == 0 {
+            String::from("-- FPS")
+        } else {
+            format!("{fps} FPS")
+        };
+
+        let badge = button(
+            row![
+                icons::view(Icon::Cpu, 11.5, palette.text_secondary),
+                text(format!("Total {total_ram_mb} MB"))
+                    .size(11)
+                    .font(FONT_MONO)
+                    .color(palette.text_primary),
+                text("·")
+                    .size(11)
+                    .font(FONT_MONO)
+                    .color(palette.border_strong),
+                text(format!("App {app_ram_mb} MB"))
+                    .size(11)
+                    .font(FONT_MONO)
+                    .color(palette.text_secondary),
+                text("·")
+                    .size(11)
+                    .font(FONT_MONO)
+                    .color(palette.border_strong),
+                text(fps_label)
+                    .size(11)
+                    .font(FONT_MONO)
+                    .color(fps_color),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 8])
+        .on_press(Message::NavigateCurrent(String::from("velo://about")))
+        .style(move |_, status| icon_button_style(palette, status));
+
+        bar_row = bar_row.push(badge);
+    }
+
+    let strip = container(bar_row.padding(Padding {
+        top: 0.0,
+        right: 10.0,
+        bottom: 0.0,
+        left: 10.0,
+    }))
+    .width(Length::Fill)
+    .height(Length::Fixed((STATUS_BAR_HEIGHT - 1) as f32))
+    .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0));
+
+    column![
+        container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| hairline_style(palette)),
+        strip,
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(STATUS_BAR_HEIGHT as f32))
     .into()
 }

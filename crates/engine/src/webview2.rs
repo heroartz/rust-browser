@@ -68,15 +68,13 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Builds the 120Hz-smooth, background-lean Chromium/Edge WebView2 command-line arguments:
-/// - Keeps full DirectComposition VSync (native 120Hz/144Hz/165Hz) + GPU rasterization + zero-copy
-/// - Keeps only zero-FPS-impact background memory flags (`SpareRendererForSitePerProcess`, `BackForwardCache`, etc.)
+/// Builds the clean, driver-safe Chromium/Edge WebView2 command-line arguments:
+/// - Preserves Windows' native DirectComposition + ANGLE D3D11 GPU pipeline (zero page load hangs)
+/// - Disables only background bloat/telemetry (`SpareRendererForSitePerProcess`, `BackForwardCache`, etc.)
 fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
     let limit = renderer_process_limit.clamp(1, 8);
     format!(
-        "--enable-gpu-rasterization \
-         --enable-zero-copy \
-         --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache \
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache \
          --process-per-site \
          --renderer-process-limit={limit} \
          --disable-background-networking \

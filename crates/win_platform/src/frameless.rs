@@ -57,6 +57,8 @@ pub struct TitlebarMetrics {
     pub panel_right_inset_logical: i32,
     /// Extra left inset (logical px) reserved for docked panels in Zen Sidebar mode.
     pub panel_left_inset_logical: i32,
+    /// Bottom status-bar height (logical px) reserved for the bottom-right RAM/FPS badge (`24` when shown, `0` when hidden/fullscreen).
+    pub status_bar_height_logical: i32,
     /// True when the window is in borderless `F11` / HTML5 video fullscreen mode.
     pub fullscreen: bool,
 }
@@ -75,6 +77,7 @@ impl Default for TitlebarMetrics {
             interactive_right_extra_logical: 0,
             panel_right_inset_logical: 0,
             panel_left_inset_logical: 0,
+            status_bar_height_logical: 0,
             fullscreen: false,
         }
     }
@@ -91,6 +94,7 @@ pub struct ClientGeometry {
     pub frame_padding_physical: i32,
     pub panel_left_inset_physical: i32,
     pub panel_right_inset_physical: i32,
+    pub status_bar_height_physical: i32,
 }
 
 impl ClientGeometry {
@@ -106,11 +110,9 @@ impl ClientGeometry {
         };
         let right_edge = self.width - self.frame_padding_physical - self.panel_right_inset_physical;
         let right = if right_edge > left { right_edge } else { left };
-        let bottom = if self.height - self.frame_padding_physical > top {
-            self.height - self.frame_padding_physical
-        } else {
-            top
-        };
+        let bottom_edge =
+            self.height - self.frame_padding_physical - self.status_bar_height_physical;
+        let bottom = if bottom_edge > top { bottom_edge } else { top };
         RECT {
             left,
             top,
@@ -181,6 +183,7 @@ pub fn client_geometry(hwnd: HWND, metrics: TitlebarMetrics) -> PlatformResult<C
         frame_padding_physical: logical_to_physical(metrics.frame_padding_logical, dpi),
         panel_left_inset_physical: logical_to_physical(metrics.panel_left_inset_logical, dpi),
         panel_right_inset_physical: logical_to_physical(metrics.panel_right_inset_logical, dpi),
+        status_bar_height_physical: logical_to_physical(metrics.status_bar_height_logical, dpi),
     })
 }
 

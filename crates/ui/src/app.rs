@@ -15,7 +15,7 @@ use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
 use crate::palette::{self, PALETTE_INPUT_ID, PaletteCommand, PaletteItem, PaletteState};
 use crate::sidebar::{self, SidebarProps};
 use crate::theme::{GeistPalette, RADIUS_LG, box_style};
-use crate::topbar::{self, ADDRESS_BAR_ID, FRAME_PADDING};
+use crate::topbar::{self, ADDRESS_BAR_ID, FRAME_PADDING, STATUS_BAR_HEIGHT};
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::futures::channel::oneshot;
 use iced::futures::{SinkExt, Stream, StreamExt};
@@ -27,14 +27,15 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{debug, error, info, warn};
 use velo_adblock::AdblockEngine;
 use velo_core::{
-    AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, HistoryEntry, ImportOptions,
-    ImportReport, ImportedEmail, InternalPage, LayoutMode, PageTarget, SavedAccount, SearchEngine,
-    SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, WebThemePreference,
-    evaluate_suspension, resolve_input,
+    AppConfig, Bookmark, DEFAULT_UPDATE_CHECK_INTERVAL_SECS, DetectedBrowserProfile,
+    DownloadRecord, HistoryEntry, ImportOptions, ImportReport, ImportedEmail, InternalPage,
+    LayoutMode, PageTarget, SavedAccount, SearchEngine, SuspensionAction, TabId, TabMemoryState,
+    TabMeta, ThemeMode, UpdateCache, UpdateCheckOutcome, WebThemePreference, evaluate_suspension,
+    parse_github_owner_repo, parse_github_release_response, resolve_input,
 };
 use velo_engine::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
@@ -45,12 +46,13 @@ use velo_storage::chrome_import::{
 };
 use velo_storage::{StoragePaths, VeloDatabase};
 use velo_win_platform::dialog::pick_csv_file;
-use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, set_dwm_theme};
+use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, sample_dwm_timing, set_dwm_theme};
 use velo_win_platform::frameless::{
     TitlebarMetrics, client_geometry, close_window, focus_window, install_frameless_subclass,
     minimize_window, set_move_callback, set_resize_callback, set_window_fullscreen,
     toggle_maximize_window, update_titlebar_metrics,
 };
+use velo_win_platform::http::https_get_json;
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
 use velo_win_platform::{open_downloads_folder, open_path_default, reveal_in_explorer};
 use velo_win_platform::vault::{protect_secret, unprotect_secret};
@@ -59,6 +61,9 @@ use windows::Win32::Foundation::HWND;
 const BLUR_TARGET_ID: &str = "__velo_blur_sink";
 const MAX_CLOSED_TAB_HISTORY: usize = 25;
 const MAINTENANCE_INTERVAL_SECS: u64 = 30;
+const TELEMETRY_SAMPLE_SECS: u64 = 3;
+const UPDATE_STARTUP_DELAY_SECS: u64 = 4;
+const UPDATE_HTTP_TIMEOUT_MS: i32 = 6_500;
 
 static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>>> =
     OnceLock::new();
@@ -68,7 +73,8 @@ pub enum Message {
     WindowReady(Option<u64>),
     WindowResized(f32),
     EngineEvent(TabEngineEvent),
-    AnimFrame(Instant),
+    AnimFrame,
+    TelemetryTick,
     MaintenanceTick,
     MemorySampled(MemorySnapshot),
 
@@ -178,9 +184,17 @@ pub enum Message {
     DeleteSavedAccount(i64),
     ClearImportedAccounts,
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts & Updates
     FocusAddressBar,
     EscapePressed,
+    ToggleAutoCheckUpdates,
+    CheckForUpdatesManual,
+    UpdateCheckCompleted {
+        manual: bool,
+        outcome: UpdateCheckOutcome,
+    },
+    OpenUpdateDownload,
+    DismissUpdateNotification,
 }
 
 pub struct BrowserApp {
@@ -242,6 +256,11 @@ pub struct BrowserApp {
     imported_emails_cache: Vec<ImportedEmail>,
     saved_accounts_cache: Vec<SavedAccount>,
     accounts_search: String,
+
+    // In-app lightweight GitHub Releases update checker
+    update_cache: UpdateCache,
+    update_checking: bool,
+    update_status_text: Option<String>,
 }
 
 impl BrowserApp {
@@ -323,6 +342,12 @@ impl BrowserApp {
             .as_ref()
             .and_then(|d| d.is_bookmarked(&active_url).ok())
             .unwrap_or(false);
+        let update_cache = db
+            .as_ref()
+            .and_then(|d| d.load_update_cache().ok())
+            .unwrap_or_default();
+        let should_auto_check = config.auto_check_updates
+            && update_cache.is_stale(unix_now(), DEFAULT_UPDATE_CHECK_INTERVAL_SECS);
 
         let (event_tx, event_rx) = mpsc::unbounded();
         let _ = ENGINE_EVENT_RX.set(Mutex::new(Some(event_rx)));
@@ -379,16 +404,22 @@ impl BrowserApp {
             imported_emails_cache: Vec::new(),
             saved_accounts_cache: Vec::new(),
             accounts_search: String::new(),
+            update_cache,
+            update_checking: false,
+            update_status_text: None,
         };
 
-        let init_task = Task::batch([
+        let mut startup_tasks = vec![
             window::oldest()
                 .and_then(window::raw_id::<Message>)
                 .map(|raw_id| Message::WindowReady(Some(raw_id))),
             sample_memory_async(None),
-        ]);
+        ];
+        if should_auto_check {
+            startup_tasks.push(check_updates_async(false, Duration::from_secs(UPDATE_STARTUP_DELAY_SECS)));
+        }
 
-        (app, init_task)
+        (app, Task::batch(startup_tasks))
     }
 
     pub fn title(&self) -> String {
@@ -415,12 +446,19 @@ impl BrowserApp {
         );
         subs.push(Subscription::run(engine_event_stream).map(Message::EngineEvent));
 
+        // Strictly on-demand frame ticks ONLY while a micro-animation is running (0% idle CPU/GPU!).
         if self.anim.is_active() {
-            subs.push(window::frames().map(Message::AnimFrame));
+            subs.push(window::frames().map(|_| Message::AnimFrame));
         }
 
-        let needs_maintenance = self.config.show_metrics_badge
-            || self.pool.as_ref().is_some_and(|p| p.live_count() > 0);
+        if self.config.show_metrics_badge && !self.is_fullscreen {
+            subs.push(
+                time::every(Duration::from_secs(TELEMETRY_SAMPLE_SECS))
+                    .map(|_| Message::TelemetryTick),
+            );
+        }
+
+        let needs_maintenance = self.pool.as_ref().is_some_and(|p| p.live_count() > 0);
         if needs_maintenance {
             subs.push(
                 time::every(Duration::from_secs(MAINTENANCE_INTERVAL_SECS))
@@ -453,16 +491,38 @@ impl BrowserApp {
                 self.sync_active_webview_bounds_only();
             }
 
-            Message::AnimFrame(now) => {
+            Message::AnimFrame => {
+                let now = Instant::now();
                 self.anim.tick(now);
+                if self.config.show_metrics_badge && !self.is_fullscreen {
+                    self.anim.fps.record_frame(now);
+                }
+            }
+            Message::TelemetryTick => {
+                if self.config.show_metrics_badge {
+                    if let Some(dwm) = sample_dwm_timing() {
+                        self.anim.fps.record_dwm_sample(
+                            dwm.total_frames,
+                            dwm.dropped_frames,
+                            dwm.refresh_hz,
+                            Instant::now(),
+                        );
+                    }
+                    return sample_memory_async(self.webview_pid());
+                }
             }
             Message::EngineEvent(tab_event) => return self.handle_engine_event(tab_event),
             Message::MaintenanceTick => return self.on_maintenance_tick(),
             Message::MemorySampled(snapshot) => {
-                self.memory = snapshot;
+                if self.memory.differs_meaningfully(snapshot)
+                    || self.memory.browser_working_set_bytes == 0
+                {
+                    self.memory = snapshot;
+                }
             }
 
             Message::Minimize => {
+                self.anim.fps.reset();
                 if let Some(pool) = &self.pool {
                     pool.set_all_low_memory(true);
                 }
@@ -583,7 +643,12 @@ impl BrowserApp {
             }
             Message::ToggleRamBadge => {
                 self.config.show_metrics_badge = !self.config.show_metrics_badge;
+                if !self.config.show_metrics_badge {
+                    self.anim.fps.reset();
+                }
                 self.persist_config();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
                 if self.config.show_metrics_badge {
                     return sample_memory_async(self.webview_pid());
                 }
@@ -1093,6 +1158,96 @@ impl BrowserApp {
                     self.set_fullscreen(false);
                 }
             }
+            Message::ToggleAutoCheckUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                self.persist_config();
+            }
+            Message::CheckForUpdatesManual => {
+                if !self.update_checking {
+                    self.update_checking = true;
+                    self.update_status_text = Some(String::from("Checking GitHub Releases..."));
+                    return check_updates_async(true, Duration::ZERO);
+                }
+            }
+            Message::UpdateCheckCompleted { manual, outcome } => {
+                self.update_checking = false;
+                let now = unix_now();
+                match outcome {
+                    UpdateCheckOutcome::UpdateAvailable(info) => {
+                        info!(version = %info.version, "New Velo release detected");
+                        self.update_status_text =
+                            Some(format!("Update available: v{}", info.version));
+                        self.update_cache.last_checked_unix = now;
+                        self.update_cache.latest_release = Some(info);
+                        if manual {
+                            self.update_cache.dismissed_version = None;
+                        }
+                        if let Some(db) = &self.db {
+                            let _ = db.save_update_cache(&self.update_cache);
+                        }
+                        self.sync_titlebar_hit_test();
+                        self.sync_active_webview();
+                    }
+                    UpdateCheckOutcome::UpToDate => {
+                        self.update_cache.last_checked_unix = now;
+                        self.update_cache.latest_release = None;
+                        if let Some(db) = &self.db {
+                            let _ = db.save_update_cache(&self.update_cache);
+                        }
+                        if manual {
+                            self.update_status_text = Some(format!(
+                                "You are up to date (v{})",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                        }
+                    }
+                    UpdateCheckOutcome::NoReleases => {
+                        debug!("GitHub repository has no published releases yet (404)");
+                        self.update_cache.last_checked_unix = now;
+                        if let Some(db) = &self.db {
+                            let _ = db.save_update_cache(&self.update_cache);
+                        }
+                        if manual {
+                            self.update_status_text =
+                                Some(String::from("No published GitHub releases yet"));
+                        }
+                    }
+                    UpdateCheckOutcome::RateLimited => {
+                        debug!("GitHub API rate limit hit; deferring update check silently");
+                        self.update_cache.last_checked_unix = now;
+                        if let Some(db) = &self.db {
+                            let _ = db.save_update_cache(&self.update_cache);
+                        }
+                        if manual {
+                            self.update_status_text =
+                                Some(String::from("GitHub API rate limit reached; try later"));
+                        }
+                    }
+                    UpdateCheckOutcome::Failed(reason) => {
+                        debug!(%reason, "Background update check skipped cleanly");
+                        if manual {
+                            self.update_status_text =
+                                Some(String::from("Could not reach GitHub (offline or timeout)"));
+                        }
+                    }
+                }
+            }
+            Message::OpenUpdateDownload => {
+                if let Some(rel) = self.active_update_release().cloned() {
+                    let url = rel.download_url;
+                    return self.open_new_tab(PageTarget::Web(url));
+                }
+            }
+            Message::DismissUpdateNotification => {
+                if let Some(rel) = self.active_update_release().cloned() {
+                    self.update_cache.dismissed_version = Some(rel.version);
+                    if let Some(db) = &self.db {
+                        let _ = db.save_update_cache(&self.update_cache);
+                    }
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                }
+            }
         }
 
         Task::none()
@@ -1149,6 +1304,12 @@ impl BrowserApp {
                         saved_accounts: &self.saved_accounts_cache,
                         accounts_search: &self.accounts_search,
                         settings_transition_t: self.anim.settings_section.value(),
+                        update_checking: self.update_checking,
+                        update_status_text: self.update_status_text.as_deref(),
+                        available_update: self.update_cache.latest_release.as_ref().filter(|r| {
+                            velo_core::SemVer::parse(&r.version)
+                                > velo_core::SemVer::parse(env!("CARGO_PKG_VERSION"))
+                        }),
                     };
                     pages::view(page, &ctx)
                 }
@@ -1210,7 +1371,7 @@ impl BrowserApp {
             && !self.adblock.is_site_allowlisted(active.display_url());
         let progress = topbar::progress_bar(palette, &self.anim.loading);
 
-        match self.config.layout {
+        let main_shell: Element<'_, Message> = match self.config.layout {
             LayoutMode::ClassicTop => {
                 let top_chrome = classic_bar::view(ClassicBarProps {
                     palette,
@@ -1226,8 +1387,6 @@ impl BrowserApp {
                     adblock_active_here,
                     blocked_count: self.adblock.blocked_count(),
                     active_downloads,
-                    show_ram_badge: self.config.show_metrics_badge,
-                    app_ram_mb,
                     menu_open: self.menu_open,
                 });
 
@@ -1256,8 +1415,6 @@ impl BrowserApp {
                     adblock_active_here,
                     blocked_count: self.adblock.blocked_count(),
                     active_downloads,
-                    show_ram_badge: self.config.show_metrics_badge,
-                    total_ram_mb: app_ram_mb,
                     menu_open: self.menu_open,
                 });
 
@@ -1294,6 +1451,24 @@ impl BrowserApp {
                 .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0))
                 .into()
             }
+        };
+
+        let update_badge_ver = self.active_update_release().map(|r| r.version.as_str());
+        if self.config.show_metrics_badge || update_badge_ver.is_some() {
+            let status = topbar::status_bar(
+                palette,
+                self.config.show_metrics_badge,
+                self.memory.total_megabytes(),
+                app_ram_mb,
+                self.anim.fps.fps(),
+                update_badge_ver,
+            );
+            column![main_shell, status]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            main_shell
         }
     }
 
@@ -1355,7 +1530,14 @@ impl BrowserApp {
                 metrics.panel_right_inset_logical = DOWNLOADS_PANEL_WIDTH;
             }
         }
+        if self.config.show_metrics_badge || self.active_update_release().is_some() {
+            metrics.status_bar_height_logical = STATUS_BAR_HEIGHT;
+        }
         metrics
+    }
+
+    fn active_update_release(&self) -> Option<&velo_core::UpdateReleaseInfo> {
+        self.update_cache.active_update(env!("CARGO_PKG_VERSION"))
     }
 
     fn unfocus_address_bar(&mut self) {
@@ -2404,6 +2586,48 @@ fn sample_memory_async(wv_pid: Option<u32>) -> Task<Message> {
         },
         Message::MemorySampled,
     )
+}
+
+fn check_updates_async(manual: bool, initial_delay: Duration) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                if !initial_delay.is_zero() {
+                    std::thread::sleep(initial_delay);
+                }
+                let current_version = env!("CARGO_PKG_VERSION");
+                let repo_url = env!("CARGO_PKG_REPOSITORY");
+                let outcome = match parse_github_owner_repo(repo_url) {
+                    Some((owner, repo)) => {
+                        let path = format!("/repos/{owner}/{repo}/releases/latest");
+                        let ua = format!("Velo/{current_version}");
+                        match https_get_json("api.github.com", &path, &ua, UPDATE_HTTP_TIMEOUT_MS) {
+                            Ok((status, body)) => {
+                                parse_github_release_response(status, &body, current_version)
+                            }
+                            Err(err) => UpdateCheckOutcome::Failed(err),
+                        }
+                    }
+                    None => UpdateCheckOutcome::Failed(String::from(
+                        "Invalid repository URL in Cargo.toml",
+                    )),
+                };
+                let _ = tx.send(outcome);
+            });
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| UpdateCheckOutcome::Failed(String::from("Cancelled")));
+            (manual, outcome)
+        },
+        |(manual, outcome)| Message::UpdateCheckCompleted { manual, outcome },
+    )
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {

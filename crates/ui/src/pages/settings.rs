@@ -15,7 +15,7 @@ use iced::widget::{Space, button, column, container, row, scrollable, text, text
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use velo_core::{
     AppConfig, DetectedBrowserProfile, ImportOptions, ImportReport, ImportedEmail, LayoutMode,
-    SavedAccount, SearchEngine, ThemeMode, WebThemePreference,
+    SavedAccount, SearchEngine, ThemeMode, UpdateReleaseInfo, WebThemePreference,
 };
 use velo_win_platform::memory::MemorySnapshot;
 
@@ -145,7 +145,15 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     ));
 
     let content_panel: Element<'a, Message> = match active_section {
-        SettingsSection::General => general_panel(palette, config, homepage_draft, memory),
+        SettingsSection::General => general_panel(
+            palette,
+            config,
+            homepage_draft,
+            memory,
+            ctx.update_checking,
+            ctx.update_status_text,
+            ctx.available_update,
+        ),
         SettingsSection::Appearance => appearance_panel(palette, config),
         SettingsSection::Tabs => tabs_panel(palette, config),
         SettingsSection::Search => search_panel(palette, config),
@@ -212,6 +220,9 @@ fn general_panel<'a>(
     config: &'a AppConfig,
     homepage_draft: &'a str,
     memory: MemorySnapshot,
+    update_checking: bool,
+    update_status_text: Option<&'a str>,
+    available_update: Option<&'a UpdateReleaseInfo>,
 ) -> Element<'a, Message> {
     let banner = grouped_card(
         vec![row![
@@ -263,7 +274,7 @@ fn general_panel<'a>(
             .align_y(Alignment::Center)
             .into(),
             toggle_row(
-                "Show app RAM badge (velo.exe Working Set)",
+                "Show bottom-right RAM & FPS status badge",
                 config.show_metrics_badge,
                 Message::ToggleRamBadge,
                 palette,
@@ -304,31 +315,96 @@ fn general_panel<'a>(
         palette,
     );
 
-    let version_card = grouped_card(
-        vec![row![
-            text(format!("Version {} (Windows x64 Native)", env!("CARGO_PKG_VERSION")))
+    let mut update_rows: Vec<Element<'a, Message>> = vec![
+        toggle_row(
+            "Automatically check for updates on startup (12h cache)",
+            config.auto_check_updates,
+            Message::ToggleAutoCheckUpdates,
+            palette,
+        ),
+        row![
+            column![
+                text(format!(
+                    "Version {} (Windows x64 Native)",
+                    env!("CARGO_PKG_VERSION")
+                ))
                 .size(13)
                 .font(FONT_SANS)
                 .color(palette.text_primary),
+                text(
+                    update_status_text.unwrap_or(
+                        "Checks GitHub Releases silently in the background"
+                    )
+                )
+                .size(11.5)
+                .font(FONT_MONO)
+                .color(palette.text_secondary),
+            ]
+            .spacing(2),
             Space::new().width(Length::Fill),
             option_pill(
-                "Inspect Telemetry",
+                if update_checking {
+                    "Checking..."
+                } else {
+                    "Check for updates"
+                },
+                false,
+                Message::CheckForUpdatesManual,
+                palette,
+            ),
+            option_pill(
+                "Telemetry",
                 false,
                 Message::NavigateCurrent(String::from("velo://about")),
                 palette,
             ),
         ]
+        .spacing(8)
         .align_y(Alignment::Center)
-        .into()],
-        palette,
-    );
+        .into(),
+    ];
+
+    if let Some(rel) = available_update {
+        let dl_label = if rel.is_installer {
+            "Download Installer"
+        } else {
+            "Open Release"
+        };
+        update_rows.push(
+            row![
+                icons::view(Icon::Upload, 14.0, palette.accent_blue),
+                column![
+                    text(format!("Velo v{} is available", rel.version))
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text(
+                        rel.asset_name
+                            .as_deref()
+                            .unwrap_or("GitHub Releases page")
+                    )
+                    .size(11.5)
+                    .font(FONT_MONO)
+                    .color(palette.text_secondary),
+                ]
+                .spacing(1),
+                Space::new().width(Length::Fill),
+                option_pill(dl_label, true, Message::OpenUpdateDownload, palette),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+    }
+
+    let version_card = grouped_card(update_rows, palette);
 
     column![
         section_title("General", palette),
         banner,
         subsection_label("Startup & Chrome", palette),
         startup_card,
-        subsection_label("Build", palette),
+        subsection_label("Updates & Build", palette),
         version_card,
     ]
     .spacing(14)
@@ -418,7 +494,7 @@ fn appearance_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element
             .align_y(Alignment::Center)
             .into(),
             toggle_row(
-                "Show RAM metric pill in sidebar footer",
+                "Show bottom-right RAM & FPS badge",
                 config.show_metrics_badge,
                 Message::ToggleRamBadge,
                 palette,

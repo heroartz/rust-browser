@@ -15,6 +15,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
+repository = "https://github.com/heroartz/rust-browser"
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -29,6 +30,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
@@ -79,14 +81,17 @@ cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
 
-# Compile external dependencies (iced, wgpu, cosmic-text, adblock, sqlite) at full
-# speed even in `dev` builds while keeping workspace crates fast to iterate on.
+# Optimize both workspace crates (opt-level = 2) and external dependencies (opt-level = 3)
+# even in `dev` builds so `cargo run` hits full 120 FPS with fast incremental compiles.
+[profile.dev]
+opt-level = 2
+
 [profile.dev.package."*"]
 opt-level = 3
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = true
 codegen-units = 1
-strip = "symbols"
+strip = true
 panic = "abort"

@@ -6,7 +6,9 @@
 pub mod dialog;
 pub mod dwm;
 pub mod frameless;
+pub mod http;
 pub mod memory;
+pub mod timer;
 pub mod vault;
 
 use thiserror::Error;

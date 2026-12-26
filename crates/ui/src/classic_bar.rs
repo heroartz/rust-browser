@@ -90,6 +90,7 @@ pub fn classic_titlebar_metrics(window_width_logical: f32, tabs: &[TabMeta]) -> 
         interactive_right_extra_logical: 0,
         panel_right_inset_logical: 0,
         panel_left_inset_logical: 0,
+        status_bar_height_logical: 0,
         fullscreen: false,
     }
 }
@@ -108,8 +109,6 @@ pub struct ClassicBarProps<'a> {
     pub adblock_active_here: bool,
     pub blocked_count: u64,
     pub active_downloads: usize,
-    pub show_ram_badge: bool,
-    pub app_ram_mb: u64,
     pub menu_open: bool,
 }
 
@@ -338,21 +337,6 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
     .on_press(Message::ToggleDownloadsPopover)
     .style(move |_, status| icon_button_style(palette, status));
 
-    let mut right_actions = row![dl_btn].spacing(5).align_y(Alignment::Center);
-
-    if props.show_ram_badge {
-        let ram_pill = button(
-            text(format!("{} MB", props.app_ram_mb))
-                .size(11.5)
-                .font(FONT_MONO)
-                .color(palette.text_secondary),
-        )
-        .padding([5, 9])
-        .on_press(Message::NavigateCurrent(String::from("velo://about")))
-        .style(move |_, status| icon_button_style(palette, status));
-        right_actions = right_actions.push(ram_pill);
-    }
-
     let menu_btn = toolbar_icon_btn(
         Icon::MoreHorizontal,
         Message::ToggleAppMenu,
@@ -360,7 +344,9 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         true,
         props.menu_open,
     );
-    right_actions = right_actions.push(menu_btn);
+    let right_actions = row![dl_btn, menu_btn]
+        .spacing(5)
+        .align_y(Alignment::Center);
 
     let nav_row = container(
         row![nav_cluster, omnibox, right_actions]
