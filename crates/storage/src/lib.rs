@@ -17,7 +17,8 @@ use thiserror::Error;
 use tracing::{info, warn};
 use velo_core::{
     AppConfig, Bookmark, DownloadRecord, HistoryEntry, ImportedEmail, PageTarget, SavedAccount,
-    SearchEngine, TabLifecycle, TabMeta, UpdateCache, resolve_input,
+    SearchEngine, TabGroupId, TabLifecycle, TabMeta, UpdateCache, WorkspaceId,
+    WorkspaceSessionMeta, resolve_input,
 };
 
 const APP_DIR_RELEASE: &str = "Velo";
@@ -27,6 +28,7 @@ const PORTABLE_DATA_DIR: &str = "VeloData";
 const KEY_APP_CONFIG: &str = "app_config_json";
 const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
 const KEY_UPDATE_CACHE: &str = "update_cache_json";
+const KEY_WORKSPACE_META: &str = "workspace_meta_json";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -216,6 +218,7 @@ impl VeloDatabase {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT UNIQUE NOT NULL,
                 title TEXT NOT NULL,
+                folder TEXT NOT NULL DEFAULT '',
                 created_at_unix INTEGER NOT NULL
             );
 
@@ -224,7 +227,10 @@ impl VeloDatabase {
                 url TEXT NOT NULL,
                 title TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
-                is_active INTEGER NOT NULL DEFAULT 0
+                is_active INTEGER NOT NULL DEFAULT 0,
+                essential INTEGER NOT NULL DEFAULT 0,
+                workspace_id INTEGER NOT NULL DEFAULT 1,
+                group_id INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -268,6 +274,23 @@ impl VeloDatabase {
                 ON downloads(created_at_unix DESC);
             ",
         )?;
+
+        // Idempotent schema upgrades for existing v0.1 / v1.0 databases.
+        let _ = self.conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE session_tabs ADD COLUMN essential INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE session_tabs ADD COLUMN workspace_id INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE session_tabs ADD COLUMN group_id INTEGER", []);
         Ok(())
     }
 
@@ -508,20 +531,54 @@ impl VeloDatabase {
     // Bookmarks
     // -------------------------------------------------------------------------
 
-    /// Inserts or updates a bookmark for `url`.
+    /// Inserts or updates a bookmark for `url` in the root Bookmarks Bar (`""`).
     pub fn add_bookmark(&self, url: &str, title: &str) -> StorageResult<()> {
+        self.add_bookmark_in_folder(url, title, "")
+    }
+
+    /// Inserts or updates a bookmark inside `folder` (`""` = Bookmarks Bar root).
+    pub fn add_bookmark_in_folder(
+        &self,
+        url: &str,
+        title: &str,
+        folder: &str,
+    ) -> StorageResult<()> {
         if url.is_empty() || url.starts_with("velo://") {
             return Ok(());
         }
         let now = unix_now();
         let effective_title = if title.trim().is_empty() { url } else { title };
         self.conn.execute(
-            "INSERT INTO bookmarks (url, title, created_at_unix)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
-            params![url, effective_title, now],
+            "INSERT INTO bookmarks (url, title, folder, created_at_unix)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                folder = CASE WHEN excluded.folder != '' THEN excluded.folder ELSE bookmarks.folder END",
+            params![url, effective_title, folder.trim(), now],
         )?;
         Ok(())
+    }
+
+    /// Updates a bookmark's folder assignment.
+    pub fn set_bookmark_folder(&self, url: &str, folder: &str) -> StorageResult<()> {
+        self.conn.execute(
+            "UPDATE bookmarks SET folder = ?1 WHERE url = ?2",
+            params![folder.trim(), url],
+        )?;
+        Ok(())
+    }
+
+    /// Lists distinct non-empty bookmark folder names sorted alphabetically.
+    pub fn list_bookmark_folders(&self) -> StorageResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT folder FROM bookmarks WHERE folder != '' ORDER BY folder ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Removes a bookmark by exact URL.
@@ -547,7 +604,7 @@ impl VeloDatabase {
     /// Lists all bookmarks ordered newest-first.
     pub fn list_bookmarks(&self) -> StorageResult<Vec<Bookmark>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, title, created_at_unix
+            "SELECT id, url, title, folder, created_at_unix
              FROM bookmarks
              ORDER BY created_at_unix DESC",
         )?;
@@ -565,7 +622,7 @@ impl VeloDatabase {
         let mut out = Vec::new();
         if trimmed.is_empty() {
             let mut stmt = self.conn.prepare(
-                "SELECT id, url, title, created_at_unix
+                "SELECT id, url, title, folder, created_at_unix
                  FROM bookmarks
                  ORDER BY created_at_unix DESC
                  LIMIT ?1",
@@ -576,9 +633,9 @@ impl VeloDatabase {
         } else {
             let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
             let mut stmt = self.conn.prepare(
-                "SELECT id, url, title, created_at_unix
+                "SELECT id, url, title, folder, created_at_unix
                  FROM bookmarks
-                 WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1
+                 WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1 OR lower(folder) LIKE ?1
                  ORDER BY created_at_unix DESC
                  LIMIT ?2",
             )?;
@@ -593,20 +650,23 @@ impl VeloDatabase {
     // Crash / Restart Session Persistence (Lazy Restoration)
     // -------------------------------------------------------------------------
 
-    /// Atomically persists the open tab list and active tab index.
+    /// Atomically persists the open tab list, Essentials, Workspaces, Groups, and active tab index.
     pub fn save_session(&mut self, tabs: &[TabMeta], active_index: usize) -> StorageResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM session_tabs", [])?;
         for (pos, tab) in tabs.iter().enumerate() {
             tx.execute(
-                "INSERT INTO session_tabs (position, url, title, pinned, is_active)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO session_tabs (position, url, title, pinned, is_active, essential, workspace_id, group_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     pos as i64,
                     tab.display_url(),
                     tab.title,
                     i64::from(tab.pinned),
                     i64::from(pos == active_index),
+                    i64::from(tab.essential),
+                    i64::from(tab.workspace_id.0),
+                    tab.group_id.map(|g| i64::from(g.0)),
                 ],
             )?;
         }
@@ -614,14 +674,14 @@ impl VeloDatabase {
         Ok(())
     }
 
-    /// Loads the previous session. All restored tabs start in `TabLifecycle::Discarded`
-    /// so startup initializes ONLY the active tab lazily (0 extra RAM for background tabs).
+    /// Loads the previous session. All restored tabs (including Essentials/Pinned) start in
+    /// `TabLifecycle::Discarded` so startup initializes ONLY the active tab lazily (0 extra RAM).
     pub fn load_session(
         &self,
         search_engine: &SearchEngine,
     ) -> StorageResult<Option<(Vec<TabMeta>, usize)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT url, title, pinned, is_active
+            "SELECT url, title, pinned, is_active, essential, workspace_id, group_id
              FROM session_tabs
              ORDER BY position ASC",
         )?;
@@ -634,11 +694,22 @@ impl VeloDatabase {
             let title: String = row.get(1)?;
             let pinned: i64 = row.get(2)?;
             let is_active: i64 = row.get(3)?;
-            Ok((url, title, pinned != 0, is_active != 0))
+            let essential: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+            let workspace_id: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(1);
+            let group_id: Option<i64> = row.get(6)?;
+            Ok((
+                url,
+                title,
+                pinned != 0,
+                is_active != 0,
+                essential != 0,
+                workspace_id.max(1) as u32,
+                group_id.map(|g| TabGroupId(g.max(1) as u32)),
+            ))
         })?;
 
         for row in rows {
-            let Ok((url, title, pinned, is_active)) = row else {
+            let Ok((url, title, pinned, is_active, essential, ws_id, group_id)) = row else {
                 warn!("Skipping corrupt session_tabs row during recovery");
                 continue;
             };
@@ -657,6 +728,9 @@ impl VeloDatabase {
                 tab.title = title;
             }
             tab.pinned = pinned;
+            tab.essential = essential;
+            tab.workspace_id = WorkspaceId(ws_id);
+            tab.group_id = group_id;
             tab.memory_state = TabLifecycle::Discarded;
             if is_active {
                 active_idx = tabs.len();
@@ -790,6 +864,31 @@ impl VeloDatabase {
         }
     }
 
+    pub fn save_workspace_meta(&self, meta: &WorkspaceSessionMeta) -> StorageResult<()> {
+        let json = serde_json::to_string(meta)?;
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY_WORKSPACE_META, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_workspace_meta(&self) -> StorageResult<Option<WorkspaceSessionMeta>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![KEY_WORKSPACE_META],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).ok()),
+            None => Ok(None),
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Chrome / Chromium Migration & Imported Emails / Saved Accounts
     // -------------------------------------------------------------------------
@@ -830,15 +929,17 @@ impl VeloDatabase {
         Ok(count)
     }
 
-    /// Atomically imports a batch of bookmarks in a single SQLite transaction.
+    /// Atomically imports a batch of bookmarks (preserving folder structure) in a single transaction.
     pub fn import_bookmarks_batch(&mut self, items: &[RawBookmarkImport]) -> StorageResult<usize> {
         let tx = self.conn.transaction()?;
         let mut count = 0_usize;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO bookmarks (url, title, created_at_unix)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+                "INSERT INTO bookmarks (url, title, folder, created_at_unix)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(url) DO UPDATE SET
+                    title = excluded.title,
+                    folder = CASE WHEN excluded.folder != '' THEN excluded.folder ELSE bookmarks.folder END",
             )?;
             let now = unix_now();
             for item in items {
@@ -850,7 +951,7 @@ impl VeloDatabase {
                 } else {
                     now
                 };
-                stmt.execute(params![item.url, item.title, ts])?;
+                stmt.execute(params![item.url, item.title, item.folder, ts])?;
                 count += 1;
             }
         }
@@ -1048,7 +1149,8 @@ fn map_bookmark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
         id: row.get(0)?,
         url: row.get(1)?,
         title: row.get(2)?,
-        created_at_unix: row.get(3)?,
+        folder: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        created_at_unix: row.get(4)?,
     })
 }
 
@@ -1088,10 +1190,16 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].visit_count, 2);
 
-        db.add_bookmark("https://github.com", "GitHub")
-            .expect("bookmark");
+        db.add_bookmark_in_folder("https://github.com", "GitHub", "Dev")
+            .expect("bookmark in folder");
         assert!(db.is_bookmarked("https://github.com").expect("check"));
-        assert_eq!(db.search_bookmarks("git", 5).expect("bm search").len(), 1);
+        let bm_hits = db.search_bookmarks("git", 5).expect("bm search");
+        assert_eq!(bm_hits.len(), 1);
+        assert_eq!(bm_hits[0].folder, "Dev");
+        assert_eq!(
+            db.list_bookmark_folders().expect("folders"),
+            vec![String::from("Dev")]
+        );
 
         let mut tab1 = TabMeta::new("https://vercel.com");
         tab1.pinned = true;

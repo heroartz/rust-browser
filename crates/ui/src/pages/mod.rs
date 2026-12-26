@@ -2,6 +2,7 @@
 //! `velo://downloads`, `velo://settings`, `velo://about`).
 
 pub mod about;
+pub mod bookmarks;
 pub mod downloads;
 pub mod history;
 pub mod newtab;
@@ -29,6 +30,9 @@ pub struct InternalPageContext<'a> {
     pub newtab_query: &'a str,
     pub homepage_draft: &'a str,
     pub bookmarks: &'a [Bookmark],
+    pub bookmark_folders: &'a [String],
+    pub selected_bookmark_folder: &'a str,
+    pub bookmarks_search: &'a str,
     pub top_sites: &'a [HistoryEntry],
     pub history_entries: &'a [HistoryEntry],
     pub history_search: &'a str,
@@ -71,6 +75,13 @@ pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a
             ctx.history_entries,
             ctx.history_search,
             ctx.history_filter,
+        ),
+        InternalPage::Bookmarks => bookmarks::view(
+            ctx.palette,
+            ctx.bookmarks,
+            ctx.bookmark_folders,
+            ctx.selected_bookmark_folder,
+            ctx.bookmarks_search,
         ),
         InternalPage::Downloads => downloads::view(
             ctx.palette,

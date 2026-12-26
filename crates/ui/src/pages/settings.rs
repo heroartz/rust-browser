@@ -791,13 +791,23 @@ fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
 
     let tool_rows = vec![
         shortcut_row("Bookmark Page", "Ctrl + D", palette),
+        shortcut_row("Toggle Bookmarks Bar", "Ctrl + Shift + B", palette),
         shortcut_row(
             "History / Bookmarks",
             "Ctrl + H / Ctrl + Shift + O",
             palette,
         ),
+        shortcut_row("Tab Search", "Ctrl + Shift + A", palette),
         shortcut_row("Downloads", "Ctrl + J", palette),
-        shortcut_row("Toggle Sidebar", "Ctrl + B", palette),
+        shortcut_row("New Private Window", "Ctrl + Shift + N", palette),
+        shortcut_row("Toggle Sidebar / Compact", "Ctrl + B / Alt + C", palette),
+        shortcut_row("Switch Workspace 1 – 8", "Alt + 1 .. Alt + 8", palette),
+        shortcut_row(
+            "Split View (Toggle / H / V)",
+            "Ctrl + Alt + S / H / V",
+            palette,
+        ),
+        shortcut_row("Glance Link Preview", "Alt + Left Click", palette),
         shortcut_row("Fullscreen", "F11", palette),
         shortcut_row("Developer Tools", "F12 / Ctrl + Shift + I", palette),
         shortcut_row("Settings / Exit", "Ctrl + , / Ctrl + Shift + Q", palette),

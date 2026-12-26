@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+### Added
+- **Workspaces (Spaces) (`Alt+1..8`)**: Multiple isolated tab spaces in the sidebar switcher with immediate background demotion (`IsVisible = FALSE`, `MemoryUsageTargetLevel::LOW`, and soft-suspend queue) when leaving a workspace.
+- **Lazy Essentials & Pinned Tabs**: Shared Essentials icon grid pinned across all workspaces with zero startup WebView2 instantiation (strictly lazy-loaded on first click).
+- **Collapsible Color-Coded Tab Groups**: Create, assign, collapse, and close Chrome-style tab groups; collapsed groups emit zero child widgets into the UI tree.
+- **Dual-Pane Split View (`Ctrl+Alt+S` / `Ctrl+Alt+H` / `Ctrl+Alt+V`)**: Side-by-side or stacked panes with active-pane focus border, swap/orientation/ratio controls, and automatic low-memory demotion when closing split view.
+- **Event-Driven Compact Mode (`Alt+C`) & Resizable Sidebar**: Hide sidebar and top chrome for full-bleed browsing, revealing on zero-polling Win32 `WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)` edge triggers, plus persistent sidebar width (`180px–360px`).
+- **Zen Glance Preview (`Alt + Left Click` or tab context menu)**: Open link previews in a single pooled WebView2 controller sharing the existing `ICoreWebView2Environment`, releasing resources immediately on `Esc` or promoting to a full tab.
+- **Bookmarks Manager (`velo://bookmarks`, `Ctrl+Shift+O`) & Bookmarks Bar (`Ctrl+Shift+B`)**: SQLite folder column migration, folder-preserving Chrome bookmark imports, 1-click omnibox star, and toggleable bookmarks bar.
+- **In-Page Find (`Ctrl+F`), Per-Domain Zoom (`Ctrl++/-/0`), Site Info & Adblock Popover**: Non-overlapping find bar with match counter, saved per-host zoom factor with reset badge, HTTPS/security status, per-site Adblock whitelist, and single-site cookie/storage clearing.
+- **Tab Right-Click Context Menu & Live Indicators**: Reload, Duplicate, Pin, Essentials, Mute/Unmute (`ICoreWebView2_8::SetIsMuted`), Split View, Glance, Sleep/Discard, Tab Group assignment, Move to Workspace, Close Others/Right, plus clickable audio/mute icons and Memory Saver indicators in both Zen and Classic layouts.
+- **Unified Scoped Command Palette (`Ctrl+K` / `Ctrl+Shift+A`)**: Supports `@tabs`, `@bookmarks`, `@history`, `@workspaces`, and `>` commands with instant RAM filtering and 95ms debounced background-thread SQLite history search (`LIMIT 30`).
+- **InPrivate Window (`Ctrl+Shift+N` / `--private`) & Closed Tab/Group Stack (`Ctrl+Shift+T`)**: Isolated WebView2 `with_incognito(true)` window with ephemeral temp storage cleaned on exit and 25-entry LIFO restore stack for closed tabs and tab groups.
+
+### Performance
+- Zero-polling event-driven Compact Mode edge reveal and strict idle redraw gating (`anim.is_active() == false` stops `window::frames()` completely).
+- Expanded static `OnceLock` SVG icon handle cache to all 42 icons for zero per-frame allocations.
+- Throttled active download progress UI updates (`<= 4–5 Hz`) to prevent redraw storms during high-speed downloads.
+- Off-thread debounced palette history search preventing SQLite blocking on the UI thread during typing.
+
+### Fixed
+- Fixed maximized frameless window 7–8px offscreen overhang by clamping `WM_GETMINMAXINFO` strictly to monitor `rcWork`.
+- Eliminated WebView2 Z-order overlap on Tab Context Menu, Site Info Popover, Find Bar, Split View Bar, and Glance Header via clean docked viewport insets without screenshot hacks.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added

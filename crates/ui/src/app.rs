@@ -9,6 +9,10 @@ use crate::anim::UiAnimations;
 use crate::classic_bar::{self, ClassicBarProps};
 use crate::downloads::{self, DOWNLOADS_PANEL_WIDTH, DownloadItem};
 use crate::menu::{self, MENU_PANEL_WIDTH};
+use crate::overlays::{
+    self, BOOKMARKS_BAR_HEIGHT, CONTEXT_PANEL_WIDTH, FIND_BAR_HEIGHT, FIND_INPUT_ID,
+    GLANCE_BAR_HEIGHT, SITE_INFO_PANEL_WIDTH, SPLIT_BAR_HEIGHT,
+};
 use crate::pages::history::HistoryFilter;
 use crate::pages::settings::SettingsSection;
 use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
@@ -34,13 +38,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use velo_adblock::AdblockEngine;
 use velo_core::{
-    AppConfig, Bookmark, DEFAULT_UPDATE_CHECK_INTERVAL_SECS, DetectedBrowserProfile,
-    DownloadRecord, HistoryEntry, ImportOptions, ImportReport, ImportedEmail, InternalPage,
-    LayoutMode, PageTarget, PerformanceProfile, SavedAccount, SearchEngine, StartupBehavior,
-    SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, UpdateCache, UpdateCheckOutcome,
-    UpdateReleaseInfo, WebThemePreference, WindowBoundsConfig, evaluate_suspension_with_pressure,
-    parse_github_owner_repo, parse_github_release_response, parse_sha256_for_asset, resolve_input,
-    verify_sha256_hex,
+    AppConfig, Bookmark, ClosedEntry, ClosedTabStack, DEFAULT_UPDATE_CHECK_INTERVAL_SECS,
+    DetectedBrowserProfile, DownloadRecord, GlanceState, HistoryEntry, ImportOptions, ImportReport,
+    ImportedEmail, InternalPage, LayoutMode, PageTarget, PerformanceProfile, SavedAccount,
+    SearchEngine, SplitOrientation, SplitPane, SplitViewState, StartupBehavior, SuspensionAction,
+    TabGroup, TabGroupColor, TabGroupId, TabId, TabMemoryState, TabMeta, ThemeMode, UpdateCache,
+    UpdateCheckOutcome, UpdateReleaseInfo, WebThemePreference, WindowBoundsConfig, Workspace,
+    WorkspaceId, WorkspaceSessionMeta, evaluate_suspension_for_visible, parse_github_owner_repo,
+    parse_github_release_response, parse_sha256_for_asset, resolve_input,
+    tabs_to_demote_on_workspace_switch, verify_sha256_hex,
 };
 use velo_engine::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
@@ -55,8 +61,8 @@ use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, sample_dwm_timin
 use velo_win_platform::frameless::{
     TitlebarMetrics, bring_window_to_foreground, client_geometry, close_window, focus_window,
     get_window_bounds, install_frameless_subclass, is_window_focused, is_window_minimized,
-    minimize_window, restore_window_bounds, set_move_callback, set_resize_callback,
-    set_window_fullscreen, toggle_maximize_window, update_titlebar_metrics,
+    minimize_window, restore_window_bounds, set_edge_hover_callback, set_move_callback,
+    set_resize_callback, set_window_fullscreen, toggle_maximize_window, update_titlebar_metrics,
 };
 use velo_win_platform::http::{https_download_to_file, https_get_json, https_get_url_text};
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
@@ -64,16 +70,17 @@ use velo_win_platform::single_instance::SingleInstanceCommand;
 use velo_win_platform::system::{SystemHardwareProfile, sha256_file_hex};
 use velo_win_platform::vault::{protect_secret, unprotect_secret};
 use velo_win_platform::{open_downloads_folder, open_path_default, reveal_in_explorer};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 
 const BLUR_TARGET_ID: &str = "__velo_blur_sink";
-const MAX_CLOSED_TAB_HISTORY: usize = 25;
 const MAINTENANCE_INTERVAL_SECS: u64 = 30;
 const TELEMETRY_SAMPLE_SECS_STANDARD: u64 = 3;
 const TELEMETRY_SAMPLE_SECS_ECO: u64 = 8;
 const UPDATE_STARTUP_DELAY_SECS: u64 = 4;
 const UPDATE_HTTP_TIMEOUT_MS: i32 = 6_500;
 const UPDATE_DOWNLOAD_TIMEOUT_MS: i32 = 30_000;
+const DOWNLOAD_UI_THROTTLE_MS: u128 = 220;
+const PALETTE_HISTORY_DEBOUNCE_MS: u64 = 95;
 
 /// CLI flags passed from `main()` into `BrowserApp::boot()`.
 #[derive(Debug, Clone, Default)]
@@ -81,6 +88,7 @@ pub struct LaunchOptions {
     pub portable: bool,
     pub fresh: bool,
     pub reset_profile: bool,
+    pub in_private: bool,
     pub initial_url: Option<String>,
 }
 
@@ -89,6 +97,7 @@ static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>
     OnceLock::new();
 static SINGLE_INSTANCE_RX: OnceLock<Mutex<Option<UnboundedReceiver<SingleInstanceCommand>>>> =
     OnceLock::new();
+static EDGE_HOVER_RX: OnceLock<Mutex<Option<UnboundedReceiver<bool>>>> = OnceLock::new();
 
 pub fn set_launch_options(opts: LaunchOptions) {
     let _ = LAUNCH_OPTIONS.set(opts);
@@ -236,11 +245,82 @@ pub enum Message {
     InstallVerifiedUpdate,
     UpdateInstallCompleted(Result<PathBuf, String>),
     DismissUpdateNotification,
+
+    // v1.1.0 Zen + Chrome Features (Workspaces, Essentials, Groups, Split View, Glance, Compact, Bookmarks, Find, Site Info, Private)
+    CompactEdgeHovered(bool),
+    ToggleCompactMode,
+    AdjustSidebarWidth(i16),
+    ToggleBookmarksBar,
+    OpenBookmarksPage,
+    SelectBookmarkFolder(String),
+    BookmarksSearchChanged(String),
+    RemoveBookmarkUrl(String),
+    CopyCurrentUrl,
+    NewPrivateWindow,
+
+    // Workspaces
+    SwitchWorkspaceIndex(usize),
+    CreateWorkspace,
+    MoveTabToWorkspace(TabId, WorkspaceId),
+
+    // Tab Context Menu & Tab Actions
+    OpenTabContextMenu(TabId),
+    CloseTabContextMenu,
+    ReloadTab(TabId),
+    DuplicateTab(TabId),
+    TogglePinTab(TabId),
+    ToggleEssentialTab(TabId),
+    ToggleMuteTab(TabId),
+    DiscardSpecificTab(TabId),
+    CloseOtherTabs(TabId),
+    CloseTabsToRight(TabId),
+
+    // Tab Groups
+    CreateGroupWithTab(TabId, TabGroupColor),
+    AssignTabToGroup(TabId, TabGroupId),
+    RemoveTabFromGroup(TabId),
+    ToggleTabGroupCollapsed(TabGroupId),
+    CloseTabGroup(TabGroupId),
+
+    // Split View
+    ToggleSplitView,
+    OpenTabInSplitView(TabId),
+    SetSplitOrientation(SplitOrientation),
+    ToggleSplitOrientation,
+    FocusSplitPane(SplitPane),
+    SwapSplitPanes,
+    AdjustSplitRatio(f32),
+    CloseSplitView,
+
+    // Zen Glance
+    OpenGlance(String),
+    PromoteGlanceToTab,
+    CloseGlance,
+
+    // In-Page Find (`Ctrl+F`)
+    OpenFindBar,
+    FindQueryChanged(String),
+    FindNext,
+    FindPrev,
+    CloseFindBar,
+
+    // Site Info & Adblock Popover
+    ToggleSiteInfoPopover,
+    ClearCurrentSiteData,
+
+    // Debounced async palette history results (`Ctrl+K` / `Ctrl+Shift+A`)
+    OpenTabSearch,
+    PaletteHistoryLoaded {
+        seq: u64,
+        entries: Vec<HistoryEntry>,
+    },
 }
 
 pub struct BrowserApp {
     started_at: Instant,
     hardware: SystemHardwareProfile,
+    in_private: bool,
+    private_temp_dir: Option<PathBuf>,
     config: AppConfig,
     settings_section: SettingsSection,
     settings_search: String,
@@ -255,29 +335,53 @@ pub struct BrowserApp {
     is_fullscreen: bool,
     pool: Option<WebView2Pool>,
     active_controller: Rc<RefCell<Option<WebView2Controller>>>,
+    secondary_controller: Rc<RefCell<Option<WebView2Controller>>>,
+    glance_controller: Rc<RefCell<Option<WebView2Controller>>>,
+    split_layout_shared: Rc<RefCell<Option<(SplitOrientation, f32)>>>,
     event_tx: UnboundedSender<TabEngineEvent>,
+    edge_hover_tx: UnboundedSender<bool>,
 
     sidebar_collapsed: bool,
+    compact_revealed: bool,
     menu_open: bool,
+    site_info_open: bool,
+    context_menu_tab: Option<TabId>,
+
+    workspaces: Vec<Workspace>,
+    active_workspace: WorkspaceId,
+    next_workspace_id: u32,
+    groups: Vec<TabGroup>,
+    next_group_id: u32,
+    split_view: Option<SplitViewState>,
+    glance: GlanceState,
+
+    find_open: bool,
+    find_query: String,
+    find_active_match: u32,
+    find_total_matches: u32,
 
     tabs: Vec<TabMeta>,
     active_index: usize,
     hovered_tab_id: Option<TabId>,
-    closed_tabs: Vec<TabMeta>,
+    closed_stack: ClosedTabStack,
 
     downloads: Vec<DownloadItem>,
     downloads_open: bool,
     downloads_history_cache: Vec<DownloadRecord>,
     downloads_search: String,
+    last_download_ui_emit: Instant,
 
     history_page_entries: Vec<HistoryEntry>,
     history_search: String,
     history_filter: HistoryFilter,
 
     bookmarks_cache: Vec<Bookmark>,
+    bookmark_folders_cache: Vec<String>,
+    selected_bookmark_folder: String,
+    bookmarks_search: String,
     top_sites_cache: Vec<HistoryEntry>,
-    palette_bookmarks: Vec<Bookmark>,
     palette_history: Vec<HistoryEntry>,
+    palette_search_seq: u64,
     allowlisted_hosts_cache: Vec<String>,
     active_url_bookmarked: bool,
 
@@ -311,25 +415,39 @@ impl BrowserApp {
     pub fn boot() -> (Self, Task<Message>) {
         let launch_opts = LAUNCH_OPTIONS.get().cloned().unwrap_or_default();
         let hardware = SystemHardwareProfile::detect();
+        let in_private = launch_opts.in_private;
 
-        let storage = match StoragePaths::initialize_with_options(
-            launch_opts.portable,
-            launch_opts.reset_profile,
-        ) {
-            Ok(paths) => Some(paths),
-            Err(err) => {
-                error!(?err, "Failed to initialize Velo storage profile");
-                None
-            }
+        let (storage, private_temp_dir) = if in_private {
+            let dir = std::env::temp_dir().join(format!("velo-private-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            (None, Some(dir))
+        } else {
+            let st = match StoragePaths::initialize_with_options(
+                launch_opts.portable,
+                launch_opts.reset_profile,
+            ) {
+                Ok(paths) => Some(paths),
+                Err(err) => {
+                    error!(?err, "Failed to initialize Velo storage profile");
+                    None
+                }
+            };
+            (st, None)
         };
 
-        let is_first_run = storage.as_ref().is_none_or(|p| p.is_first_run);
-        let db_path_display = storage.as_ref().map_or_else(
-            || String::from("in-memory"),
-            |p| p.database_file.display().to_string(),
-        );
+        let is_first_run = in_private || storage.as_ref().is_none_or(|p| p.is_first_run);
+        let db_path_display = if in_private {
+            String::from("InPrivate (ephemeral memory only)")
+        } else {
+            storage.as_ref().map_or_else(
+                || String::from("in-memory"),
+                |p| p.database_file.display().to_string(),
+            )
+        };
 
-        let db =
+        let db = if in_private {
+            None
+        } else {
             storage
                 .as_ref()
                 .and_then(|paths| match VeloDatabase::open(&paths.database_file) {
@@ -338,11 +456,16 @@ impl BrowserApp {
                         error!(?err, "Failed to open SQLite WAL database");
                         None
                     }
-                });
+                })
+        };
 
-        let db_writer = storage
-            .as_ref()
-            .map(|paths| AsyncDbWriter::spawn(paths.database_file.clone()));
+        let db_writer = if in_private {
+            None
+        } else {
+            storage
+                .as_ref()
+                .map(|paths| AsyncDbWriter::spawn(paths.database_file.clone()))
+        };
 
         let config = db
             .as_ref()
@@ -365,32 +488,70 @@ impl BrowserApp {
         );
         let allowlisted_hosts_cache = adblock.allowlisted_hosts();
 
+        let ws_meta = db
+            .as_ref()
+            .and_then(|d| d.load_workspace_meta().ok().flatten());
+        let (workspaces, active_workspace, groups) = match ws_meta {
+            Some(meta)
+                if !meta.workspaces.is_empty() && !in_private && !launch_opts.reset_profile =>
+            {
+                let active_ws = if meta
+                    .workspaces
+                    .iter()
+                    .any(|w| w.id == meta.active_workspace)
+                {
+                    meta.active_workspace
+                } else {
+                    meta.workspaces[0].id
+                };
+                (meta.workspaces, active_ws, meta.groups)
+            }
+            _ => (
+                vec![Workspace::default_personal()],
+                WorkspaceId::DEFAULT,
+                Vec::new(),
+            ),
+        };
+        let next_workspace_id = workspaces.iter().map(|w| w.id.0).max().unwrap_or(1) + 1;
+        let next_group_id = groups.iter().map(|g| g.id.0).max().unwrap_or(0) + 1;
+
         // Zero-leak startup policy:
-        // - Fresh profile, `--fresh`, `--reset-profile`, or default `StartupBehavior::NewTab`
+        // - Fresh profile, InPrivate, `--fresh`, `--reset-profile`, or default `StartupBehavior::NewTab`
         //   ALWAYS boots with a single clean `velo://newtab` (never leaks dev tabs!).
         // - Only restores prior session when user explicitly enabled `StartupBehavior::RestoreSession`.
         let (tabs, active_index) = if let Some(raw_cli_url) = launch_opts.initial_url.as_deref() {
             let target = resolve_cli_url(raw_cli_url, &config.search_engine);
-            (vec![TabMeta::from_target(target)], 0)
+            let mut t = TabMeta::from_target(target);
+            t.workspace_id = active_workspace;
+            (vec![t], 0)
         } else if !is_first_run
             && !launch_opts.fresh
             && !launch_opts.reset_profile
             && config.startup_behavior == StartupBehavior::RestoreSession
         {
-            match db
+            if let Some((restored, idx)) = db
                 .as_ref()
                 .and_then(|d| d.load_session(&config.search_engine).ok().flatten())
             {
-                Some((restored, idx)) => (restored, idx),
-                None => (vec![TabMeta::new_tab()], 0),
+                (restored, idx)
+            } else {
+                let mut t = TabMeta::new_tab();
+                t.workspace_id = active_workspace;
+                (vec![t], 0)
             }
         } else {
-            (vec![TabMeta::new_tab()], 0)
+            let mut t = TabMeta::new_tab();
+            t.workspace_id = active_workspace;
+            (vec![t], 0)
         };
 
         let bookmarks_cache = db
             .as_ref()
             .and_then(|d| d.list_bookmarks().ok())
+            .unwrap_or_default();
+        let bookmark_folders_cache = db
+            .as_ref()
+            .and_then(|d| d.list_bookmark_folders().ok())
             .unwrap_or_default();
         let top_sites_cache = db
             .as_ref()
@@ -406,11 +567,14 @@ impl BrowserApp {
             .as_ref()
             .and_then(|d| d.load_update_cache().ok())
             .unwrap_or_default();
-        let should_auto_check = config.auto_check_updates
+        let should_auto_check = !in_private
+            && config.auto_check_updates
             && update_cache.is_stale(unix_now(), DEFAULT_UPDATE_CHECK_INTERVAL_SECS);
 
         let (event_tx, event_rx) = mpsc::unbounded();
         let _ = ENGINE_EVENT_RX.set(Mutex::new(Some(event_rx)));
+        let (edge_hover_tx, edge_hover_rx) = mpsc::unbounded();
+        let _ = EDGE_HOVER_RX.set(Mutex::new(Some(edge_hover_rx)));
 
         let homepage_draft = config.homepage.clone();
         let eco_active = config.is_eco_active(hardware.is_low_spec);
@@ -420,6 +584,8 @@ impl BrowserApp {
         let app = Self {
             started_at: Instant::now(),
             hardware,
+            in_private,
+            private_temp_dir,
             config,
             settings_section: SettingsSection::default(),
             settings_search: String::new(),
@@ -433,24 +599,46 @@ impl BrowserApp {
             is_fullscreen: false,
             pool: None,
             active_controller: Rc::new(RefCell::new(None)),
+            secondary_controller: Rc::new(RefCell::new(None)),
+            glance_controller: Rc::new(RefCell::new(None)),
+            split_layout_shared: Rc::new(RefCell::new(None)),
             event_tx,
+            edge_hover_tx,
             sidebar_collapsed: false,
+            compact_revealed: false,
             menu_open: false,
+            site_info_open: false,
+            context_menu_tab: None,
+            workspaces,
+            active_workspace,
+            next_workspace_id,
+            groups,
+            next_group_id,
+            split_view: None,
+            glance: GlanceState::default(),
+            find_open: false,
+            find_query: String::new(),
+            find_active_match: 0,
+            find_total_matches: 0,
             tabs,
             active_index,
             hovered_tab_id: None,
-            closed_tabs: Vec::new(),
+            closed_stack: ClosedTabStack::default(),
             downloads: Vec::new(),
             downloads_open: false,
             downloads_history_cache: Vec::new(),
             downloads_search: String::new(),
+            last_download_ui_emit: Instant::now(),
             history_page_entries: Vec::new(),
             history_search: String::new(),
             history_filter: HistoryFilter::default(),
             bookmarks_cache,
+            bookmark_folders_cache,
+            selected_bookmark_folder: String::from("__ALL__"),
+            bookmarks_search: String::new(),
             top_sites_cache,
-            palette_bookmarks: Vec::new(),
             palette_history: Vec::new(),
+            palette_search_seq: 0,
             allowlisted_hosts_cache,
             active_url_bookmarked,
             memory: MemorySnapshot::default(),
@@ -493,7 +681,11 @@ impl BrowserApp {
 
     pub fn title(&self) -> String {
         let active = self.active_tab();
-        format!("{} - Velo", active.title)
+        if self.in_private {
+            format!("{} - Velo [Private]", active.title)
+        } else {
+            format!("{} - Velo", active.title)
+        }
     }
 
     pub fn theme(&self) -> Theme {
@@ -501,7 +693,7 @@ impl BrowserApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(6);
+        let mut subs = Vec::with_capacity(7);
 
         subs.push(keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed { key, modifiers, .. } => {
@@ -513,6 +705,7 @@ impl BrowserApp {
         subs.push(window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)));
         subs.push(Subscription::run(engine_event_stream).map(Message::EngineEvent));
         subs.push(Subscription::run(single_instance_stream).map(Message::SingleInstance));
+        subs.push(Subscription::run(edge_hover_stream).map(Message::CompactEdgeHovered));
 
         // Strictly on-demand frame ticks ONLY while a micro-animation is running (0% idle CPU/GPU!).
         if self.anim.is_active() {
@@ -628,28 +821,36 @@ impl BrowserApp {
                 self.set_fullscreen(!self.is_fullscreen);
             }
             Message::Close => {
-                if !self.is_fullscreen
-                    && let Some(hwnd) = self.hwnd
-                    && let Some((x, y, width, height, maximized)) = get_window_bounds(hwnd)
-                {
-                    self.config.window_bounds = Some(WindowBoundsConfig {
-                        x,
-                        y,
-                        width,
-                        height,
-                        maximized,
-                    });
-                    self.persist_config();
-                }
-                self.persist_session();
-                if let Some(writer) = &mut self.db_writer {
-                    writer.flush_and_stop();
+                if !self.in_private {
+                    if !self.is_fullscreen
+                        && let Some(hwnd) = self.hwnd
+                        && let Some((x, y, width, height, maximized)) = get_window_bounds(hwnd)
+                    {
+                        self.config.window_bounds = Some(WindowBoundsConfig {
+                            x,
+                            y,
+                            width,
+                            height,
+                            maximized,
+                        });
+                        self.persist_config();
+                    }
+                    self.persist_session();
+                    self.persist_workspace_meta();
+                    if let Some(writer) = &mut self.db_writer {
+                        writer.flush_and_stop();
+                    }
                 }
                 WebView2Engine::clear_download_handles();
                 if let Some(pool) = &mut self.pool {
                     pool.close_all();
                 }
                 *self.active_controller.borrow_mut() = None;
+                *self.secondary_controller.borrow_mut() = None;
+                *self.glance_controller.borrow_mut() = None;
+                if let Some(tmp) = self.private_temp_dir.take() {
+                    let _ = std::fs::remove_dir_all(tmp);
+                }
                 if let Some(hwnd) = self.hwnd {
                     close_window(hwnd);
                 }
@@ -924,22 +1125,13 @@ impl BrowserApp {
                 }
             }
             Message::ZoomIn => {
-                let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
-                    let _ = engine.adjust_zoom(Some(0.1));
-                }
+                self.adjust_active_zoom(Some(0.1));
             }
             Message::ZoomOut => {
-                let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
-                    let _ = engine.adjust_zoom(Some(-0.1));
-                }
+                self.adjust_active_zoom(Some(-0.1));
             }
             Message::ZoomReset => {
-                let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
-                    let _ = engine.adjust_zoom(None);
-                }
+                self.adjust_active_zoom(None);
             }
             Message::OpenDevTools => {
                 let id = self.active_tab().id;
@@ -981,7 +1173,7 @@ impl BrowserApp {
             Message::TogglePalette => return self.toggle_palette(),
             Message::PaletteQueryChanged(query) => {
                 self.palette.set_query(query);
-                self.refresh_palette_db_hits();
+                return self.schedule_async_palette_history_search();
             }
             Message::PaletteMoveUp => {
                 if self.palette.is_open {
@@ -1078,7 +1270,7 @@ impl BrowserApp {
                 self.downloads_history_cache.clear();
                 self.downloads
                     .retain(|d| d.status == DownloadStatus::InProgress);
-                self.closed_tabs.clear();
+                self.closed_stack.clear();
             }
             Message::ResetBrowser => {
                 if let Some(writer) = &mut self.db_writer {
@@ -1089,6 +1281,9 @@ impl BrowserApp {
                     pool.close_all();
                 }
                 *self.active_controller.borrow_mut() = None;
+                *self.secondary_controller.borrow_mut() = None;
+                *self.glance_controller.borrow_mut() = None;
+                *self.split_layout_shared.borrow_mut() = None;
 
                 if let Some(db) = &mut self.db {
                     let _ = db.reset_all_tables();
@@ -1107,13 +1302,24 @@ impl BrowserApp {
                 self.adblock.set_enabled(self.config.adblock_enabled);
                 self.allowlisted_hosts_cache.clear();
                 self.bookmarks_cache.clear();
+                self.bookmark_folders_cache.clear();
                 self.top_sites_cache.clear();
                 self.history_page_entries.clear();
                 self.downloads.clear();
                 self.downloads_history_cache.clear();
                 self.imported_emails_cache.clear();
                 self.saved_accounts_cache.clear();
-                self.closed_tabs.clear();
+                self.closed_stack.clear();
+                self.workspaces = vec![Workspace::default_personal()];
+                self.active_workspace = WorkspaceId::DEFAULT;
+                self.next_workspace_id = 2;
+                self.groups.clear();
+                self.next_group_id = 1;
+                self.split_view = None;
+                self.glance.close_and_release();
+                self.find_open = false;
+                self.site_info_open = false;
+                self.context_menu_tab = None;
                 self.palette.close();
                 self.menu_open = false;
                 self.downloads_open = false;
@@ -1141,6 +1347,7 @@ impl BrowserApp {
                         self.config
                             .effective_renderer_limit(self.hardware.is_low_spec),
                         eco,
+                        self.in_private,
                         Arc::clone(&self.adblock),
                         on_event,
                     ));
@@ -1273,7 +1480,6 @@ impl BrowserApp {
                         self.refresh_newtab_caches();
                         self.refresh_import_caches();
                         self.refresh_history_page_cache();
-                        self.refresh_palette_db_hits();
                         self.refresh_active_bookmark_flag();
                     }
                     Err(err) => {
@@ -1373,9 +1579,21 @@ impl BrowserApp {
                 ]);
             }
             Message::EscapePressed => {
-                if self.palette.is_open {
+                if self.glance.is_open() {
+                    self.close_glance_and_release();
+                } else if self.palette.is_open {
                     self.palette.close();
                     self.anim.close_palette(Instant::now());
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                } else if self.find_open {
+                    self.close_find_bar();
+                } else if self.context_menu_tab.is_some() {
+                    self.context_menu_tab = None;
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                } else if self.site_info_open {
+                    self.site_info_open = false;
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 } else if self.menu_open {
@@ -1523,6 +1741,471 @@ impl BrowserApp {
                     self.sync_active_webview();
                 }
             }
+
+            // -----------------------------------------------------------------
+            // v1.1.0 Zen + Chrome Features
+            // -----------------------------------------------------------------
+            Message::CompactEdgeHovered(revealed) => {
+                if self.config.compact_mode && self.compact_revealed != revealed {
+                    self.compact_revealed = revealed;
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                }
+            }
+            Message::ToggleCompactMode => {
+                self.config.compact_mode = !self.config.compact_mode;
+                self.compact_revealed = false;
+                self.menu_open = false;
+                self.persist_config();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::AdjustSidebarWidth(delta) => {
+                let next = (i32::from(self.config.sidebar_width) + i32::from(delta)).clamp(180, 360)
+                    as u16;
+                if self.config.sidebar_width != next {
+                    self.config.sidebar_width = next;
+                    self.persist_config();
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                }
+            }
+            Message::ToggleBookmarksBar => {
+                self.config.show_bookmarks_bar = !self.config.show_bookmarks_bar;
+                self.menu_open = false;
+                self.persist_config();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::OpenBookmarksPage => {
+                return self.open_or_focus_internal_page(InternalPage::Bookmarks);
+            }
+            Message::SelectBookmarkFolder(folder) => {
+                self.selected_bookmark_folder = folder;
+            }
+            Message::BookmarksSearchChanged(query) => {
+                self.bookmarks_search = query;
+            }
+            Message::RemoveBookmarkUrl(url) => {
+                if let Some(db) = &self.db {
+                    let _ = db.remove_bookmark(&url);
+                }
+                self.refresh_newtab_caches();
+                self.refresh_active_bookmark_flag();
+            }
+            Message::CopyCurrentUrl => {
+                let url = self.active_tab().display_url().to_owned();
+                return clipboard::write(url);
+            }
+            Message::NewPrivateWindow => {
+                self.menu_open = false;
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--private").spawn();
+                }
+            }
+
+            // Workspaces (`Alt+1..8`)
+            Message::SwitchWorkspaceIndex(idx) => {
+                if let Some(ws) = self.workspaces.get(idx) {
+                    let ws_id = ws.id;
+                    self.switch_to_workspace(ws_id);
+                }
+            }
+            Message::CreateWorkspace => {
+                if self.workspaces.len() < 8 {
+                    let id = self.next_workspace_id;
+                    self.next_workspace_id += 1;
+                    let name = format!("Space {id}");
+                    let ws = Workspace::new(id, name);
+                    let ws_id = ws.id;
+                    self.workspaces.push(ws);
+                    self.persist_workspace_meta();
+                    self.switch_to_workspace(ws_id);
+                }
+            }
+            Message::MoveTabToWorkspace(tab_id, ws_id) => {
+                self.context_menu_tab = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.workspace_id = ws_id;
+                    tab.essential = false;
+                    tab.group_id = None;
+                }
+                if ws_id != self.active_workspace {
+                    if let Some(pool) = &self.pool {
+                        pool.demote_workspace_tabs(&[tab_id]);
+                    }
+                    if self.active_tab().id == tab_id {
+                        self.switch_to_workspace(self.active_workspace);
+                    }
+                }
+                self.persist_session();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+
+            // Tab Context Menu & Tab Actions
+            Message::OpenTabContextMenu(tab_id) => {
+                self.menu_open = false;
+                self.downloads_open = false;
+                self.site_info_open = false;
+                self.palette.close();
+                self.context_menu_tab = Some(tab_id);
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::CloseTabContextMenu => {
+                self.context_menu_tab = None;
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ReloadTab(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id)) {
+                    let _ = engine.reload();
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::DuplicateTab(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(target) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.target.clone())
+                {
+                    return self.open_new_tab(target);
+                }
+            }
+            Message::TogglePinTab(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.pinned = !tab.pinned;
+                    if tab.pinned {
+                        tab.group_id = None;
+                    }
+                }
+                self.persist_session();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ToggleEssentialTab(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.essential = !tab.essential;
+                    if tab.essential {
+                        tab.pinned = false;
+                        tab.group_id = None;
+                    }
+                }
+                self.persist_session();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ToggleMuteTab(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_muted = !tab.is_muted;
+                    let muted = tab.is_muted;
+                    if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id)) {
+                        let _ = engine.set_muted(muted);
+                    }
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::DiscardSpecificTab(tab_id) => {
+                self.context_menu_tab = None;
+                if tab_id != self.active_tab().id {
+                    self.apply_discard(tab_id);
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::CloseOtherTabs(keep_id) => {
+                self.context_menu_tab = None;
+                let ws = self.active_workspace;
+                let to_close: Vec<TabId> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.id != keep_id && !t.pinned && !t.essential && t.workspace_id == ws
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for id in to_close {
+                    let _ = self.close_tab(id);
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::CloseTabsToRight(anchor_id) => {
+                self.context_menu_tab = None;
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == anchor_id) {
+                    let ws = self.active_workspace;
+                    let to_close: Vec<TabId> = self.tabs[(pos + 1)..]
+                        .iter()
+                        .filter(|t| !t.pinned && !t.essential && t.workspace_id == ws)
+                        .map(|t| t.id)
+                        .collect();
+                    for id in to_close {
+                        let _ = self.close_tab(id);
+                    }
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+
+            // Tab Groups
+            Message::CreateGroupWithTab(tab_id, color) => {
+                self.context_menu_tab = None;
+                let gid = self.next_group_id;
+                self.next_group_id += 1;
+                let chosen_color = TabGroupColor::ALL[(gid as usize) % TabGroupColor::ALL.len()];
+                let final_color = if gid == 1 { color } else { chosen_color };
+                let group = TabGroup::new(
+                    gid,
+                    self.active_workspace,
+                    format!("Group {gid}"),
+                    final_color,
+                );
+                let group_id = group.id;
+                self.groups.push(group);
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.group_id = Some(group_id);
+                    tab.pinned = false;
+                    tab.essential = false;
+                }
+                self.persist_workspace_meta();
+                self.persist_session();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::AssignTabToGroup(tab_id, group_id) => {
+                self.context_menu_tab = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.group_id = Some(group_id);
+                    tab.pinned = false;
+                    tab.essential = false;
+                }
+                self.persist_session();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::RemoveTabFromGroup(tab_id) => {
+                self.context_menu_tab = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.group_id = None;
+                }
+                self.prune_empty_groups();
+                self.persist_workspace_meta();
+                self.persist_session();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ToggleTabGroupCollapsed(group_id) => {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
+                    group.collapsed = !group.collapsed;
+                }
+                self.persist_workspace_meta();
+                self.sync_titlebar_hit_test();
+            }
+            Message::CloseTabGroup(group_id) => {
+                if let Some(g_pos) = self.groups.iter().position(|g| g.id == group_id) {
+                    let group = self.groups.remove(g_pos);
+                    let mut closed_members = Vec::new();
+                    let member_ids: Vec<TabId> = self
+                        .tabs
+                        .iter()
+                        .filter(|t| t.group_id == Some(group_id))
+                        .map(|t| t.id)
+                        .collect();
+                    for id in member_ids {
+                        if let Some(pool) = &mut self.pool {
+                            pool.close(id);
+                        }
+                        if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+                            closed_members.push(self.tabs.remove(pos));
+                        }
+                    }
+                    self.closed_stack.push_group(group, closed_members);
+                    if self.tabs.is_empty() {
+                        let mut fresh = TabMeta::new_tab();
+                        fresh.workspace_id = self.active_workspace;
+                        self.tabs.push(fresh);
+                    }
+                    self.active_index = self.active_index.min(self.tabs.len() - 1);
+                    self.activate_tab_index(self.active_index);
+                    self.persist_workspace_meta();
+                    self.persist_session();
+                }
+            }
+
+            // Split View (`Ctrl+Alt+S`, `Ctrl+Alt+H`, `Ctrl+Alt+V`)
+            Message::ToggleSplitView => {
+                self.menu_open = false;
+                if self.split_view.is_some() {
+                    self.close_split_view();
+                } else {
+                    self.open_split_view_with(None, SplitOrientation::Horizontal);
+                }
+            }
+            Message::OpenTabInSplitView(tab_id) => {
+                self.context_menu_tab = None;
+                self.open_split_view_with(Some(tab_id), SplitOrientation::Horizontal);
+            }
+            Message::SetSplitOrientation(orient) => {
+                if let Some(split) = &mut self.split_view {
+                    split.orientation = orient;
+                    self.sync_active_webview();
+                } else {
+                    self.open_split_view_with(None, orient);
+                }
+            }
+            Message::ToggleSplitOrientation => {
+                if let Some(split) = &mut self.split_view {
+                    split.toggle_orientation();
+                    self.sync_active_webview();
+                }
+            }
+            Message::FocusSplitPane(pane) => {
+                if let Some(mut split) = self.split_view {
+                    split.focused = pane;
+                    self.split_view = Some(split);
+                    let target_id = split.active_tab_id();
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == target_id) {
+                        self.active_index = idx;
+                        self.address_input = self.active_tab().display_url().to_owned();
+                        self.refresh_active_bookmark_flag();
+                    }
+                    self.sync_active_webview();
+                }
+            }
+            Message::SwapSplitPanes => {
+                if let Some(split) = &mut self.split_view {
+                    split.swap_panes();
+                    self.sync_active_webview();
+                }
+            }
+            Message::AdjustSplitRatio(delta) => {
+                if let Some(split) = &mut self.split_view {
+                    split.set_ratio(split.ratio + delta);
+                    self.sync_active_webview();
+                }
+            }
+            Message::CloseSplitView => {
+                self.close_split_view();
+            }
+
+            // Zen Glance (Single Pooled Controller)
+            Message::OpenGlance(url) => {
+                self.context_menu_tab = None;
+                self.menu_open = false;
+                self.downloads_open = false;
+                self.site_info_open = false;
+                self.open_glance_preview(&url);
+            }
+            Message::PromoteGlanceToTab => {
+                if let Some(url) = self.glance.promote_to_tab() {
+                    if let Some(pool) = &mut self.pool {
+                        pool.close_glance();
+                    }
+                    *self.glance_controller.borrow_mut() = None;
+                    return self.open_new_tab(PageTarget::Web(url));
+                }
+            }
+            Message::CloseGlance => {
+                self.close_glance_and_release();
+            }
+
+            // In-Page Find (`Ctrl+F`)
+            Message::OpenFindBar => {
+                if self.active_tab().target.is_web() {
+                    self.find_open = true;
+                    self.sync_titlebar_hit_test();
+                    self.sync_active_webview();
+                    if let Some(hwnd) = self.hwnd {
+                        focus_window(hwnd);
+                    }
+                    return Task::batch([
+                        operation::focus(Id::new(FIND_INPUT_ID)),
+                        operation::select_all(Id::new(FIND_INPUT_ID)),
+                    ]);
+                }
+            }
+            Message::FindQueryChanged(query) => {
+                self.find_query = query;
+                if self.find_query.trim().is_empty() {
+                    self.find_active_match = 0;
+                    self.find_total_matches = 0;
+                }
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    engine.find_in_page(&self.find_query, true);
+                }
+            }
+            Message::FindNext => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    engine.find_in_page(&self.find_query, true);
+                }
+            }
+            Message::FindPrev => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    engine.find_in_page(&self.find_query, false);
+                }
+            }
+            Message::CloseFindBar => {
+                self.close_find_bar();
+            }
+
+            // Site Info & Adblock Popover
+            Message::ToggleSiteInfoPopover => {
+                self.site_info_open = !self.site_info_open;
+                if self.site_info_open {
+                    self.menu_open = false;
+                    self.downloads_open = false;
+                    self.context_menu_tab = None;
+                    self.palette.close();
+                }
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+            Message::ClearCurrentSiteData => {
+                let id = self.active_tab().id;
+                let url = self.active_tab().display_url().to_owned();
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    engine.clear_site_data(&url);
+                    let _ = engine.reload();
+                }
+                self.site_info_open = false;
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+            }
+
+            // Tab Search (`Ctrl+Shift+A`) & Debounced Async Palette History
+            Message::OpenTabSearch => {
+                self.downloads_open = false;
+                self.menu_open = false;
+                self.site_info_open = false;
+                self.context_menu_tab = None;
+                self.unfocus_address_bar();
+                self.palette.open_with_prefix("@tabs ");
+                self.anim.open_palette(Instant::now());
+                self.sync_active_webview();
+                if let Some(hwnd) = self.hwnd {
+                    focus_window(hwnd);
+                }
+                return operation::focus(Id::new(PALETTE_INPUT_ID));
+            }
+            Message::PaletteHistoryLoaded { seq, entries } => {
+                if seq == self.palette_search_seq {
+                    self.palette_history = entries;
+                }
+            }
         }
 
         Task::none()
@@ -1540,10 +2223,13 @@ impl BrowserApp {
                 self.anim.palette.value(),
                 &self.tabs,
                 Some(active.id),
+                &self.workspaces,
                 &self.config.search_engine,
-                &self.palette_bookmarks,
+                &self.bookmarks_cache,
                 &self.palette_history,
             )
+        } else if self.glance.is_open() {
+            Space::new().width(Length::Fill).height(Length::Fill).into()
         } else {
             match active.target {
                 PageTarget::Internal(page) => {
@@ -1556,6 +2242,9 @@ impl BrowserApp {
                         newtab_query: &self.newtab_query,
                         homepage_draft: &self.homepage_draft,
                         bookmarks: &self.bookmarks_cache,
+                        bookmark_folders: &self.bookmark_folders_cache,
+                        selected_bookmark_folder: &self.selected_bookmark_folder,
+                        bookmarks_search: &self.bookmarks_search,
                         top_sites: &self.top_sites_cache,
                         history_entries: &self.history_page_entries,
                         history_search: &self.history_search,
@@ -1596,10 +2285,70 @@ impl BrowserApp {
             }
         };
 
-        // Compose docked `[•••]` Menu or Downloads side panel beside the live viewport
-        // so the active webpage stays 100% visible and never blanks out!
+        // Compose top context bars above the live viewport (zero Z-order overlap with WebView2!).
+        let mut viewport_col = column![].width(Length::Fill).height(Length::Fill);
+        if !self.palette.is_open {
+            if let Some(glance_url) = self.glance.active_url.as_deref() {
+                viewport_col = viewport_col.push(overlays::glance_header(palette, glance_url));
+            } else {
+                if let Some(split) = self.split_view {
+                    let p_title = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == split.primary)
+                        .map_or("Pane 1", |t| t.title.as_str());
+                    let s_title = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == split.secondary)
+                        .map_or("Pane 2", |t| t.title.as_str());
+                    viewport_col = viewport_col
+                        .push(overlays::split_view_bar(palette, split, p_title, s_title));
+                }
+                if self.find_open {
+                    viewport_col = viewport_col.push(overlays::find_bar(
+                        palette,
+                        &self.find_query,
+                        self.find_active_match,
+                        self.find_total_matches,
+                    ));
+                }
+            }
+        }
+        viewport_col = viewport_col.push(base_viewport);
+        let stacked_viewport: Element<'_, Message> = viewport_col.into();
+
+        // Compose docked side panels beside the live viewport so WebView2 NEVER hides or overlaps them!
         let viewport_content: Element<'_, Message> = if self.palette.is_open {
-            base_viewport
+            stacked_viewport
+        } else if let Some(ctx_tab_id) = self.context_menu_tab
+            && let Some(ctx_tab) = self.tabs.iter().find(|t| t.id == ctx_tab_id)
+        {
+            let panel =
+                overlays::tab_context_menu_panel(palette, ctx_tab, &self.workspaces, &self.groups);
+            if self.config.layout == LayoutMode::ZenSidebar {
+                row![panel, stacked_viewport]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                row![stacked_viewport, panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+        } else if self.site_info_open {
+            let panel = overlays::site_info_panel(
+                palette,
+                active.display_url(),
+                self.adblock.is_enabled(),
+                self.adblock.is_site_allowlisted(active.display_url()),
+                self.active_site_zoom_percent(),
+            );
+            row![stacked_viewport, panel]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         } else if self.menu_open {
             let panel = menu::view_panel(
                 palette,
@@ -1610,12 +2359,12 @@ impl BrowserApp {
                 self.anim.panel_open.value(),
             );
             if self.config.layout == LayoutMode::ZenSidebar {
-                row![panel, base_viewport]
+                row![panel, stacked_viewport]
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
             } else {
-                row![base_viewport, panel]
+                row![stacked_viewport, panel]
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
@@ -1623,16 +2372,17 @@ impl BrowserApp {
         } else if self.downloads_open {
             let panel =
                 downloads::view_panel(&self.downloads, palette, self.anim.panel_open.value());
-            row![base_viewport, panel]
+            row![stacked_viewport, panel]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
         } else {
-            base_viewport
+            stacked_viewport
         };
 
-        // True borderless Fullscreen (`F11` / HTML5 Video): zero chrome, 100% viewport.
-        if self.is_fullscreen {
+        // True borderless Fullscreen (`F11` / HTML5 Video) OR hidden Compact Mode (`Alt+C`):
+        let compact_hidden = self.is_compact_chrome_hidden();
+        if self.is_fullscreen || compact_hidden {
             return container(viewport_content)
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1647,6 +2397,7 @@ impl BrowserApp {
             .count();
         let adblock_active_here =
             self.adblock.is_enabled() && !self.adblock.is_site_allowlisted(active.display_url());
+        let zoom_percent = self.active_site_zoom_percent();
         let progress = topbar::progress_bar(palette, &self.anim.loading);
 
         let main_shell: Element<'_, Message> = match self.config.layout {
@@ -1655,6 +2406,8 @@ impl BrowserApp {
                     palette,
                     window_width_logical: self.window_width_logical,
                     tabs: &self.tabs,
+                    active_workspace: self.active_workspace,
+                    groups: &self.groups,
                     active_tab_id: Some(active.id),
                     hovered_tab_id: self.hovered_tab_id,
                     address_value: &self.address_input,
@@ -1664,8 +2417,10 @@ impl BrowserApp {
                     is_bookmarked: self.active_url_bookmarked,
                     adblock_active_here,
                     blocked_count: self.adblock.blocked_count(),
+                    zoom_percent,
                     active_downloads,
                     menu_open: self.menu_open,
+                    in_private: self.in_private,
                 });
 
                 let body = container(viewport_content)
@@ -1673,7 +2428,12 @@ impl BrowserApp {
                     .height(Length::Fill)
                     .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0));
 
-                column![top_chrome, progress, body]
+                let mut col = column![top_chrome];
+                if self.config.show_bookmarks_bar {
+                    col = col.push(overlays::bookmarks_bar(palette, &self.bookmarks_cache));
+                }
+                col.push(progress)
+                    .push(body)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
@@ -1682,7 +2442,11 @@ impl BrowserApp {
                 let left_sidebar = sidebar::view(&SidebarProps {
                     palette,
                     collapsed: self.sidebar_collapsed,
+                    sidebar_width: self.config.sidebar_width,
                     tabs: &self.tabs,
+                    workspaces: &self.workspaces,
+                    active_workspace: self.active_workspace,
+                    groups: &self.groups,
                     active_tab_id: Some(active.id),
                     hovered_tab_id: self.hovered_tab_id,
                     address_value: &self.address_input,
@@ -1692,8 +2456,10 @@ impl BrowserApp {
                     is_bookmarked: self.active_url_bookmarked,
                     adblock_active_here,
                     blocked_count: self.adblock.blocked_count(),
+                    zoom_percent,
                     active_downloads,
                     menu_open: self.menu_open,
+                    in_private: self.in_private,
                 });
 
                 let top_strip = topbar::view_strip(palette);
@@ -1715,7 +2481,14 @@ impl BrowserApp {
                 })
                 .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0));
 
-                let right_column = column![top_strip, progress, framed_viewport]
+                let mut right_column = column![top_strip];
+                if self.config.show_bookmarks_bar {
+                    right_column =
+                        right_column.push(overlays::bookmarks_bar(palette, &self.bookmarks_cache));
+                }
+                let right_column = right_column
+                    .push(progress)
+                    .push(framed_viewport)
                     .width(Length::Fill)
                     .height(Length::Fill);
 
@@ -1797,20 +2570,80 @@ impl BrowserApp {
             .and_then(WebView2Pool::browser_process_id)
     }
 
+    const fn is_compact_chrome_hidden(&self) -> bool {
+        self.config.compact_mode
+            && !self.compact_revealed
+            && !self.palette.is_open
+            && !self.menu_open
+            && !self.downloads_open
+            && !self.site_info_open
+            && self.context_menu_tab.is_none()
+            && !self.address_focused
+            && !self.find_open
+    }
+
     fn current_metrics(&self) -> TitlebarMetrics {
         if self.is_fullscreen {
             return topbar::fullscreen_titlebar_metrics();
         }
-        let mut metrics = match self.config.layout {
-            LayoutMode::ZenSidebar => {
-                topbar::zen_titlebar_metrics(sidebar::sidebar_width_logical(self.sidebar_collapsed))
+        let mut metrics = if self.is_compact_chrome_hidden() {
+            TitlebarMetrics {
+                titlebar_height_logical: 0,
+                viewport_top_logical: 0,
+                sidebar_width_logical: 0,
+                frame_padding_logical: 0,
+                resize_border_logical: 6,
+                control_button_width_logical: 0,
+                control_button_count: 0,
+                interactive_left_width_logical: 0,
+                interactive_right_extra_logical: 0,
+                panel_right_inset_logical: 0,
+                panel_left_inset_logical: 0,
+                status_bar_height_logical: 0,
+                fullscreen: false,
             }
-            LayoutMode::ClassicTop => {
-                classic_bar::classic_titlebar_metrics(self.window_width_logical, &self.tabs)
+        } else {
+            let mut m = match self.config.layout {
+                LayoutMode::ZenSidebar => {
+                    topbar::zen_titlebar_metrics(sidebar::sidebar_width_logical(
+                        self.sidebar_collapsed,
+                        self.config.sidebar_width,
+                    ))
+                }
+                LayoutMode::ClassicTop => {
+                    classic_bar::classic_titlebar_metrics(self.window_width_logical, &self.tabs)
+                }
+            };
+            if self.config.show_bookmarks_bar {
+                m.viewport_top_logical += BOOKMARKS_BAR_HEIGHT;
             }
+            if self.config.show_metrics_badge || self.active_update_release().is_some() {
+                m.status_bar_height_logical = STATUS_BAR_HEIGHT;
+            }
+            m
         };
+
         if !self.palette.is_open {
-            if self.menu_open {
+            if self.glance.is_open() {
+                metrics.viewport_top_logical += GLANCE_BAR_HEIGHT;
+            } else {
+                if self.split_view.is_some() {
+                    metrics.viewport_top_logical += SPLIT_BAR_HEIGHT;
+                }
+                if self.find_open {
+                    metrics.viewport_top_logical += FIND_BAR_HEIGHT;
+                }
+            }
+
+            if self.context_menu_tab.is_some() {
+                if self.config.layout == LayoutMode::ZenSidebar {
+                    metrics.panel_left_inset_logical = CONTEXT_PANEL_WIDTH;
+                } else {
+                    metrics.panel_right_inset_logical = CONTEXT_PANEL_WIDTH;
+                }
+            } else if self.site_info_open {
+                metrics.panel_right_inset_logical = SITE_INFO_PANEL_WIDTH;
+            } else if self.menu_open {
                 if self.config.layout == LayoutMode::ZenSidebar {
                     metrics.panel_left_inset_logical = MENU_PANEL_WIDTH;
                 } else {
@@ -1819,9 +2652,6 @@ impl BrowserApp {
             } else if self.downloads_open {
                 metrics.panel_right_inset_logical = DOWNLOADS_PANEL_WIDTH;
             }
-        }
-        if self.config.show_metrics_badge || self.active_update_release().is_some() {
-            metrics.status_bar_height_logical = STATUS_BAR_HEIGHT;
         }
         metrics
     }
@@ -1849,8 +2679,9 @@ impl BrowserApp {
         self.palette.items(
             &self.tabs,
             Some(self.active_tab().id),
+            &self.workspaces,
             &self.config.search_engine,
-            &self.palette_bookmarks,
+            &self.bookmarks_cache,
             &self.palette_history,
         )
     }
@@ -1868,11 +2699,268 @@ impl BrowserApp {
     }
 
     fn sync_active_webview_bounds_only(&self) {
-        if let (Some(ctrl), Some(hwnd)) = (self.active_controller.borrow().as_ref(), self.hwnd)
-            && let Ok(geom) = client_geometry(hwnd, self.current_metrics())
-        {
-            WebView2Engine::apply_controller_viewport(ctrl, geom.viewport_rect(), false);
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        let Ok(geom) = client_geometry(hwnd, self.current_metrics()) else {
+            return;
+        };
+        let rect = geom.viewport_rect();
+        if self.glance.is_open() {
+            if let Some(ctrl) = self.glance_controller.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            }
+            return;
         }
+        if let Some(split) = self.split_view {
+            let (p_rect, s_rect) = compute_split_rects(rect, split.orientation, split.ratio);
+            if let Some(ctrl) = self.active_controller.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, p_rect, false);
+            }
+            if let Some(ctrl) = self.secondary_controller.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, s_rect, false);
+            }
+        } else if let Some(ctrl) = self.active_controller.borrow().as_ref() {
+            WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+        }
+    }
+
+    fn persist_workspace_meta(&self) {
+        if self.in_private {
+            return;
+        }
+        let meta = WorkspaceSessionMeta {
+            workspaces: self.workspaces.clone(),
+            active_workspace: self.active_workspace,
+            groups: self.groups.clone(),
+        };
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::SaveWorkspaceMeta(meta));
+        } else if let Some(db) = &self.db {
+            let _ = db.save_workspace_meta(&meta);
+        }
+    }
+
+    fn prune_empty_groups(&mut self) {
+        self.groups
+            .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
+    }
+
+    fn active_site_zoom_percent(&self) -> u16 {
+        let host = velo_adblock::extract_host(self.active_tab().display_url());
+        if host.is_empty() {
+            return 100;
+        }
+        self.config
+            .site_zoom_percents
+            .get(&host)
+            .copied()
+            .unwrap_or(100)
+    }
+
+    fn adjust_active_zoom(&mut self, delta: Option<f64>) {
+        let id = self.active_tab().id;
+        let host = velo_adblock::extract_host(self.active_tab().display_url());
+        if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+            && let Ok(pct) = engine.adjust_zoom(delta)
+            && !host.is_empty()
+        {
+            if pct == 100 {
+                self.config.site_zoom_percents.remove(&host);
+            } else {
+                self.config.site_zoom_percents.insert(host, pct);
+            }
+            self.persist_config();
+        }
+    }
+
+    fn apply_saved_site_zoom(&self, tab_id: TabId, url: &str) {
+        let host = velo_adblock::extract_host(url);
+        if let Some(&pct) = self.config.site_zoom_percents.get(&host)
+            && pct != 100
+            && let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id))
+        {
+            let _ = engine.set_zoom_factor(f64::from(pct) / 100.0);
+        }
+    }
+
+    fn switch_to_workspace(&mut self, ws_id: WorkspaceId) {
+        if self.active_workspace == ws_id {
+            return;
+        }
+        let demoted = tabs_to_demote_on_workspace_switch(&self.tabs, ws_id);
+        if let Some(pool) = &self.pool {
+            pool.demote_workspace_tabs(&demoted);
+        }
+        for id in demoted {
+            self.apply_soft_suspend(id);
+        }
+
+        self.active_workspace = ws_id;
+        self.split_view = None;
+        self.context_menu_tab = None;
+
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| !t.essential && t.workspace_id == ws_id)
+        {
+            self.activate_tab_index(idx);
+        } else {
+            let mut fresh = TabMeta::new_tab();
+            fresh.workspace_id = ws_id;
+            fresh.touch(self.elapsed_secs());
+            self.tabs.push(fresh);
+            let idx = self.tabs.len() - 1;
+            self.activate_tab_index(idx);
+        }
+        self.persist_workspace_meta();
+        self.sync_titlebar_hit_test();
+    }
+
+    fn open_split_view_with(&mut self, other_tab: Option<TabId>, orient: SplitOrientation) {
+        let primary_id = self.active_tab().id;
+        let secondary_id = if let Some(candidate) = other_tab
+            && candidate != primary_id
+        {
+            candidate
+        } else if let Some(neighbor) = self.tabs.iter().find(|t| {
+            t.id != primary_id && (t.essential || t.workspace_id == self.active_workspace)
+        }) {
+            neighbor.id
+        } else {
+            let mut fresh = TabMeta::new_tab();
+            fresh.workspace_id = self.active_workspace;
+            let new_id = fresh.id;
+            self.tabs.push(fresh);
+            new_id
+        };
+
+        if let Some(split) = SplitViewState::new(primary_id, secondary_id, orient) {
+            self.split_view = Some(split);
+            self.ensure_split_tabs_loaded(split);
+            self.sync_active_webview();
+        }
+    }
+
+    fn ensure_split_tabs_loaded(&mut self, split: SplitViewState) {
+        let Some(bounds) = self.current_viewport_bounds() else {
+            return;
+        };
+        let (p_bounds, s_bounds) = split_bounds_pair(bounds, split.orientation, split.ratio);
+        let scheme = self.config.effective_web_color_scheme();
+        for (tab_id, pane_bounds) in [(split.primary, p_bounds), (split.secondary, s_bounds)] {
+            if let Some(PageTarget::Web(url)) = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.target.clone())
+                && let Some(pool) = &mut self.pool
+                && pool
+                    .ensure_tab(tab_id, &url, pane_bounds, scheme, false)
+                    .is_ok()
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            {
+                tab.memory_state = TabMemoryState::Active;
+            }
+        }
+    }
+
+    fn close_split_view(&mut self) {
+        if let Some(split) = self.split_view.take() {
+            let inactive_id = split.inactive_tab_id();
+            if let Some(pool) = &self.pool {
+                pool.demote_workspace_tabs(&[inactive_id]);
+            }
+            *self.secondary_controller.borrow_mut() = None;
+            *self.split_layout_shared.borrow_mut() = None;
+            self.sync_titlebar_hit_test();
+            self.sync_active_webview();
+        }
+    }
+
+    fn open_glance_preview(&mut self, url: &str) {
+        self.glance.open(url.to_owned());
+        self.sync_titlebar_hit_test();
+        let bounds = self.current_viewport_bounds();
+        let scheme = self.config.effective_web_color_scheme();
+        if let (Some(pool), Some(bounds)) = (&mut self.pool, bounds) {
+            match pool.open_glance(url, bounds, scheme) {
+                Ok(ctrl) => {
+                    *self.glance_controller.borrow_mut() = Some(ctrl);
+                    *self.active_controller.borrow_mut() = None;
+                    *self.secondary_controller.borrow_mut() = None;
+                }
+                Err(err) => {
+                    warn!(?err, "Glance preview failed; releasing state");
+                    self.glance.close_and_release();
+                    self.sync_active_webview();
+                }
+            }
+        }
+    }
+
+    fn close_glance_and_release(&mut self) {
+        if self.glance.close_and_release() {
+            if let Some(pool) = &mut self.pool {
+                pool.close_glance();
+            }
+            *self.glance_controller.borrow_mut() = None;
+            self.sync_titlebar_hit_test();
+            self.sync_active_webview();
+        }
+    }
+
+    fn close_find_bar(&mut self) {
+        if self.find_open {
+            self.find_open = false;
+            self.find_query.clear();
+            self.find_active_match = 0;
+            self.find_total_matches = 0;
+            let id = self.active_tab().id;
+            if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                engine.clear_find();
+            }
+            self.sync_titlebar_hit_test();
+            self.sync_active_webview();
+        }
+    }
+
+    fn schedule_async_palette_history_search(&mut self) -> Task<Message> {
+        let trimmed = self.palette.query.trim();
+        if trimmed.starts_with('>')
+            || trimmed.starts_with("@tabs")
+            || trimmed.starts_with("@bookmarks")
+            || trimmed.starts_with("@workspaces")
+        {
+            self.palette_history.clear();
+            return Task::none();
+        }
+        let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+            return Task::none();
+        };
+        let raw_query = trimmed
+            .strip_prefix("@history")
+            .map_or(trimmed, str::trim)
+            .to_owned();
+        self.palette_search_seq = self.palette_search_seq.wrapping_add(1);
+        let seq = self.palette_search_seq;
+
+        Task::perform(
+            async move {
+                let (tx, rx) = oneshot::channel();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(PALETTE_HISTORY_DEBOUNCE_MS));
+                    let entries = VeloDatabase::open(&db_path)
+                        .and_then(|d| d.search_history(&raw_query, 30))
+                        .unwrap_or_default();
+                    let _ = tx.send(entries);
+                });
+                let entries = rx.await.unwrap_or_default();
+                (seq, entries)
+            },
+            |(seq, entries)| Message::PaletteHistoryLoaded { seq, entries },
+        )
     }
 
     fn persist_config(&self) {
@@ -1932,6 +3020,9 @@ impl BrowserApp {
         if let Some(db) = &self.db {
             if let Ok(bms) = db.list_bookmarks() {
                 self.bookmarks_cache = bms;
+            }
+            if let Ok(folders) = db.list_bookmark_folders() {
+                self.bookmark_folders_cache = folders;
             }
             if let Ok(top) = db.top_sites(6) {
                 self.top_sites_cache = top;
@@ -1999,11 +3090,13 @@ impl BrowserApp {
     fn open_or_focus_internal_page(&mut self, page: InternalPage) -> Task<Message> {
         self.menu_open = false;
         self.downloads_open = false;
+        self.site_info_open = false;
+        self.context_menu_tab = None;
         self.palette.close();
         match page {
             InternalPage::History => self.refresh_history_page_cache(),
             InternalPage::Downloads => self.refresh_downloads_history_cache(),
-            InternalPage::NewTab => self.refresh_newtab_caches(),
+            InternalPage::NewTab | InternalPage::Bookmarks => self.refresh_newtab_caches(),
             InternalPage::Settings | InternalPage::About => {}
         }
 
@@ -2016,22 +3109,6 @@ impl BrowserApp {
             Task::none()
         } else {
             self.open_new_tab(PageTarget::Internal(page))
-        }
-    }
-
-    fn refresh_palette_db_hits(&mut self) {
-        if self.palette.query.trim().starts_with('>') {
-            self.palette_bookmarks.clear();
-            self.palette_history.clear();
-            return;
-        }
-        if let Some(db) = &self.db {
-            self.palette_bookmarks = db
-                .search_bookmarks(&self.palette.query, 4)
-                .unwrap_or_default();
-            self.palette_history = db
-                .search_history(&self.palette.query, 4)
-                .unwrap_or_default();
         }
     }
 
@@ -2101,9 +3178,14 @@ impl BrowserApp {
         let effective_policy = self
             .config
             .effective_suspension_policy(self.hardware.is_low_spec);
-        let actions = evaluate_suspension_with_pressure(
+        let visible_ids: Vec<TabId> = if let Some(split) = self.split_view {
+            vec![split.primary, split.secondary]
+        } else {
+            vec![active_id]
+        };
+        let actions = evaluate_suspension_for_visible(
             &self.tabs,
-            Some(active_id),
+            &visible_ids,
             now,
             effective_policy,
             self.memory.total_megabytes(),
@@ -2194,6 +3276,19 @@ impl BrowserApp {
     }
 
     fn handle_download_update(&mut self, update: &DownloadUpdate) {
+        let is_new = !self.downloads.iter().any(|d| d.id == update.download_id);
+        let is_progress = update.status == DownloadStatus::InProgress;
+        if !is_new && is_progress {
+            let now = Instant::now();
+            if now.duration_since(self.last_download_ui_emit).as_millis() < DOWNLOAD_UI_THROTTLE_MS
+            {
+                return;
+            }
+            self.last_download_ui_emit = now;
+        } else {
+            self.last_download_ui_emit = Instant::now();
+        }
+
         let item_snapshot = if let Some(existing) = self
             .downloads
             .iter_mut()
@@ -2206,6 +3301,10 @@ impl BrowserApp {
             self.downloads.push(item.clone());
             item
         };
+
+        if self.in_private {
+            return;
+        }
 
         let status_str = match item_snapshot.status {
             DownloadStatus::InProgress => "in_progress",
@@ -2256,13 +3355,16 @@ impl BrowserApp {
                     }
                 }
                 if changed {
-                    if let Some(writer) = &self.db_writer {
-                        writer.send(DbWriteOp::RecordVisit {
-                            url: url.clone(),
-                            title: tab_title,
-                        });
-                    } else if let Some(db) = &self.db {
-                        let _ = db.record_visit(&url, &tab_title);
+                    self.apply_saved_site_zoom(tab_event.tab_id, &url);
+                    if !self.in_private {
+                        if let Some(writer) = &self.db_writer {
+                            writer.send(DbWriteOp::RecordVisit {
+                                url: url.clone(),
+                                title: tab_title,
+                            });
+                        } else if let Some(db) = &self.db {
+                            let _ = db.record_visit(&url, &tab_title);
+                        }
                     }
                     self.refresh_active_bookmark_flag();
                     self.persist_session();
@@ -2278,7 +3380,9 @@ impl BrowserApp {
                         tab.title.clone_from(&title);
                         maybe_url = Some(tab.display_url().to_owned());
                     }
-                    if let Some(url) = maybe_url {
+                    if let Some(url) = maybe_url
+                        && !self.in_private
+                    {
                         if let Some(writer) = &self.db_writer {
                             writer.send(DbWriteOp::UpdateHistoryTitle { url, title });
                         } else if let Some(db) = &self.db {
@@ -2328,6 +3432,7 @@ impl BrowserApp {
                 if background {
                     let now_secs = self.elapsed_secs();
                     let mut tab = TabMeta::from_target(PageTarget::Web(url));
+                    tab.workspace_id = self.active_workspace;
                     let new_id = tab.id;
                     tab.touch(now_secs);
                     self.tabs.push(tab);
@@ -2338,14 +3443,42 @@ impl BrowserApp {
                     return self.open_new_tab(PageTarget::Web(url));
                 }
             }
+            EngineEvent::GlanceRequested(url) => {
+                self.open_glance_preview(&url);
+            }
+            EngineEvent::FindResult {
+                active_match,
+                total_matches,
+            } => {
+                if tab_event.tab_id == active_id {
+                    self.find_active_match = active_match;
+                    self.find_total_matches = total_matches;
+                }
+            }
             EngineEvent::WebViewFocused => {
                 if self.address_focused {
                     self.unfocus_address_bar();
                     self.address_input = self.active_tab().display_url().to_owned();
                 }
-                if self.menu_open || self.downloads_open {
+                if let Some(mut split) = self.split_view
+                    && split.focus_tab(tab_event.tab_id)
+                {
+                    self.split_view = Some(split);
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_event.tab_id) {
+                        self.active_index = idx;
+                        self.address_input = self.active_tab().display_url().to_owned();
+                        self.refresh_active_bookmark_flag();
+                    }
+                }
+                if self.menu_open
+                    || self.downloads_open
+                    || self.site_info_open
+                    || self.context_menu_tab.is_some()
+                {
                     self.menu_open = false;
                     self.downloads_open = false;
+                    self.site_info_open = false;
+                    self.context_menu_tab = None;
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 }
@@ -2366,14 +3499,25 @@ impl BrowserApp {
                     BrowserShortcut::JumpToLastTab => Message::JumpToLastTab,
                     BrowserShortcut::BookmarkPage => Message::ToggleBookmarkActive,
                     BrowserShortcut::OpenHistory => Message::OpenHistory,
-                    BrowserShortcut::OpenBookmarks => {
-                        Message::NavigateCurrent(String::from("velo://newtab"))
-                    }
+                    BrowserShortcut::OpenBookmarks => Message::OpenBookmarksPage,
                     BrowserShortcut::OpenDownloads => Message::OpenDownloadsPage,
                     BrowserShortcut::OpenSettings => {
                         Message::NavigateCurrent(String::from("velo://settings"))
                     }
                     BrowserShortcut::ToggleSidebar => Message::ToggleSidebar,
+                    BrowserShortcut::ToggleCompactMode => Message::ToggleCompactMode,
+                    BrowserShortcut::ToggleBookmarksBar => Message::ToggleBookmarksBar,
+                    BrowserShortcut::ToggleSplitView => Message::ToggleSplitView,
+                    BrowserShortcut::SplitHorizontal => {
+                        Message::SetSplitOrientation(SplitOrientation::Vertical)
+                    }
+                    BrowserShortcut::SplitVertical => {
+                        Message::SetSplitOrientation(SplitOrientation::Horizontal)
+                    }
+                    BrowserShortcut::FindInPage => Message::OpenFindBar,
+                    BrowserShortcut::TabSearch => Message::OpenTabSearch,
+                    BrowserShortcut::NewPrivateWindow => Message::NewPrivateWindow,
+                    BrowserShortcut::SwitchWorkspace(idx) => Message::SwitchWorkspaceIndex(idx),
                     BrowserShortcut::ToggleFullscreen => Message::ToggleFullscreen,
                     BrowserShortcut::GoBack => Message::GoBack,
                     BrowserShortcut::GoForward => Message::GoForward,
@@ -2397,9 +3541,12 @@ impl BrowserApp {
         self.palette.close();
         self.downloads_open = false;
         self.menu_open = false;
+        self.site_info_open = false;
+        self.context_menu_tab = None;
         self.unfocus_address_bar();
 
         let mut tab = TabMeta::from_target(target);
+        tab.workspace_id = self.active_workspace;
         let new_id = tab.id;
         tab.touch(now_secs);
         self.tabs.push(tab);
@@ -2430,6 +3577,16 @@ impl BrowserApp {
         if self.hovered_tab_id == Some(tab_id) {
             self.hovered_tab_id = None;
         }
+        if self.context_menu_tab == Some(tab_id) {
+            self.context_menu_tab = None;
+        }
+        if let Some(split) = self.split_view
+            && split.contains(tab_id)
+        {
+            self.split_view = None;
+            *self.secondary_controller.borrow_mut() = None;
+            *self.split_layout_shared.borrow_mut() = None;
+        }
 
         if let Some(pool) = &mut self.pool {
             pool.close(tab_id);
@@ -2438,19 +3595,19 @@ impl BrowserApp {
         let mut closed = self.tabs[pos].clone();
         closed.memory_state = TabMemoryState::Discarded;
         closed.pinned = false;
+        closed.essential = false;
         if closed.target != PageTarget::Internal(InternalPage::NewTab) {
-            self.closed_tabs.push(closed);
-            if self.closed_tabs.len() > MAX_CLOSED_TAB_HISTORY {
-                self.closed_tabs.remove(0);
-            }
+            self.closed_stack.push_tab(closed);
         }
 
         if self.tabs.len() == 1 {
             let now = self.elapsed_secs();
             let mut fresh = TabMeta::new_tab();
+            fresh.workspace_id = self.active_workspace;
             fresh.touch(now);
             self.tabs[0] = fresh;
             self.active_index = 0;
+            self.prune_empty_groups();
             self.newtab_query.clear();
             self.unfocus_address_bar();
             self.anim.loading.reset();
@@ -2468,6 +3625,7 @@ impl BrowserApp {
 
         let was_active = pos == self.active_index;
         let removed_tab = self.tabs.remove(pos);
+        self.prune_empty_groups();
         self.anim
             .trigger_tab_close(removed_tab, pos, Instant::now());
         if self.active_index >= self.tabs.len() {
@@ -2485,20 +3643,48 @@ impl BrowserApp {
     }
 
     fn reopen_last_closed_tab(&mut self) -> Task<Message> {
-        let Some(mut restored) = self.closed_tabs.pop() else {
+        let Some(entry) = self.closed_stack.pop() else {
             return Task::none();
         };
-        restored.id = TabId::next();
-        restored.memory_state = TabMemoryState::Discarded;
-        restored.touch(self.elapsed_secs());
-        let new_id = restored.id;
 
         self.palette.close();
         self.downloads_open = false;
         self.menu_open = false;
+        self.site_info_open = false;
+        self.context_menu_tab = None;
         self.unfocus_address_bar();
-        self.tabs.push(restored);
-        self.anim.trigger_tab_enter(new_id, Instant::now());
+        let now = self.elapsed_secs();
+
+        match entry {
+            ClosedEntry::Tab(mut restored) => {
+                restored.id = TabId::next();
+                restored.memory_state = TabMemoryState::Discarded;
+                restored.workspace_id = self.active_workspace;
+                restored.touch(now);
+                let new_id = restored.id;
+                self.tabs.push(restored);
+                self.anim.trigger_tab_enter(new_id, Instant::now());
+            }
+            ClosedEntry::Group { mut group, tabs } => {
+                group.workspace_id = self.active_workspace;
+                let gid = group.id;
+                if !self.groups.iter().any(|g| g.id == gid) {
+                    self.groups.push(group);
+                }
+                for mut restored in tabs {
+                    restored.id = TabId::next();
+                    restored.memory_state = TabMemoryState::Discarded;
+                    restored.workspace_id = self.active_workspace;
+                    restored.group_id = Some(gid);
+                    restored.touch(now);
+                    let new_id = restored.id;
+                    self.tabs.push(restored);
+                    self.anim.trigger_tab_enter(new_id, Instant::now());
+                }
+                self.persist_workspace_meta();
+            }
+        }
+
         let idx = self.tabs.len() - 1;
         self.activate_tab_index(idx);
         self.sync_titlebar_hit_test();
@@ -2530,6 +3716,8 @@ impl BrowserApp {
         self.palette.close();
         self.downloads_open = false;
         self.menu_open = false;
+        self.site_info_open = false;
+        self.context_menu_tab = None;
         self.unfocus_address_bar();
         self.anim.loading.reset();
         self.active_tab_mut().touch(now);
@@ -2537,23 +3725,30 @@ impl BrowserApp {
         self.refresh_active_bookmark_flag();
 
         let tab_id = self.active_tab().id;
+        if let Some(mut split) = self.split_view {
+            if split.focus_tab(tab_id) {
+                self.split_view = Some(split);
+            } else {
+                self.split_view = None;
+                *self.secondary_controller.borrow_mut() = None;
+                *self.split_layout_shared.borrow_mut() = None;
+            }
+        }
         self.anim.trigger_tab_activate(tab_id, Instant::now());
         let target = self.active_tab().target.clone();
         self.evict_inactive_page_caches(&target);
 
         match target {
             PageTarget::Web(url) => {
-                if let Some(bounds) = self.current_viewport_bounds()
-                    && let Some(pool) = &mut self.pool
-                {
-                    match pool.ensure_tab(
-                        tab_id,
-                        &url,
-                        bounds,
-                        self.config.effective_web_color_scheme(),
-                        false,
-                    ) {
+                let bounds = self.current_viewport_bounds();
+                let scheme = self.config.effective_web_color_scheme();
+                let is_muted = self.active_tab().is_muted;
+                if let (Some(bounds), Some(pool)) = (bounds, &mut self.pool) {
+                    match pool.ensure_tab(tab_id, &url, bounds, scheme, false) {
                         Ok(spawned_new) => {
+                            if is_muted && let Some(eng) = pool.get(tab_id) {
+                                let _ = eng.set_muted(true);
+                            }
                             if spawned_new {
                                 self.anim.loading.start(Instant::now());
                             }
@@ -2567,7 +3762,7 @@ impl BrowserApp {
             }
             PageTarget::Internal(page) => {
                 match page {
-                    InternalPage::NewTab => self.refresh_newtab_caches(),
+                    InternalPage::NewTab | InternalPage::Bookmarks => self.refresh_newtab_caches(),
                     InternalPage::History => self.refresh_history_page_cache(),
                     InternalPage::Downloads => self.refresh_downloads_history_cache(),
                     InternalPage::Settings => {
@@ -2647,6 +3842,10 @@ impl BrowserApp {
                         self.refresh_newtab_caches();
                         operation::focus(Id::new(NEWTAB_INPUT_ID))
                     }
+                    InternalPage::Bookmarks => {
+                        self.refresh_newtab_caches();
+                        operation::focus(Id::new(BLUR_TARGET_ID))
+                    }
                     InternalPage::History => {
                         self.refresh_history_page_cache();
                         operation::focus(Id::new(BLUR_TARGET_ID))
@@ -2675,6 +3874,8 @@ impl BrowserApp {
     fn toggle_palette(&mut self) -> Task<Message> {
         self.downloads_open = false;
         self.menu_open = false;
+        self.site_info_open = false;
+        self.context_menu_tab = None;
         self.unfocus_address_bar();
         if self.palette.is_open {
             self.palette.close();
@@ -2684,12 +3885,14 @@ impl BrowserApp {
         } else {
             self.palette.open();
             self.anim.open_palette(Instant::now());
-            self.refresh_palette_db_hits();
             self.sync_active_webview();
             if let Some(hwnd) = self.hwnd {
                 focus_window(hwnd);
             }
-            operation::focus(Id::new(PALETTE_INPUT_ID))
+            Task::batch([
+                operation::focus(Id::new(PALETTE_INPUT_ID)),
+                self.schedule_async_palette_history_search(),
+            ])
         }
     }
 
@@ -2712,6 +3915,10 @@ impl BrowserApp {
                 if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
                     self.activate_tab_index(pos);
                 }
+                Task::none()
+            }
+            PaletteItem::SwitchWorkspace { workspace_id, .. } => {
+                self.switch_to_workspace(workspace_id);
                 Task::none()
             }
             PaletteItem::Command(cmd) => self.execute_command(cmd),
@@ -2757,6 +3964,33 @@ impl BrowserApp {
                 self.sync_active_webview();
                 Task::none()
             }
+            PaletteCommand::OpenBookmarks => {
+                self.open_or_focus_internal_page(InternalPage::Bookmarks)
+            }
+            PaletteCommand::ToggleBookmarksBar => {
+                self.config.show_bookmarks_bar = !self.config.show_bookmarks_bar;
+                self.persist_config();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ToggleCompactMode => {
+                self.config.compact_mode = !self.config.compact_mode;
+                self.compact_revealed = false;
+                self.persist_config();
+                self.sync_titlebar_hit_test();
+                self.sync_active_webview();
+                Task::none()
+            }
+            PaletteCommand::ToggleSplitView => {
+                if self.split_view.is_some() {
+                    self.close_split_view();
+                } else {
+                    self.open_split_view_with(None, SplitOrientation::Horizontal);
+                }
+                Task::none()
+            }
+            PaletteCommand::NewPrivateWindow => self.update(Message::NewPrivateWindow),
             PaletteCommand::OpenDownloads => {
                 self.open_or_focus_internal_page(InternalPage::Downloads)
             }
@@ -2844,7 +4078,52 @@ impl BrowserApp {
 
     fn sync_active_webview(&mut self) {
         self.sync_titlebar_hit_test();
-        // Keep WebView2 LIVE and visible while `[•••]` Menu or Downloads panel is docked!
+        if self.glance.is_open() && !self.palette.is_open {
+            if let Some(bounds) = self.current_viewport_bounds()
+                && let Some(ctrl) = self.glance_controller.borrow().as_ref()
+            {
+                let rect = RECT {
+                    left: bounds.x,
+                    top: bounds.y,
+                    right: bounds.x + bounds.width as i32,
+                    bottom: bounds.y + bounds.height as i32,
+                };
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            }
+            return;
+        }
+
+        if let Some(split) = self.split_view
+            && !self.palette.is_open
+        {
+            if let (Some(pool), Some(bounds)) = (&self.pool, self.current_viewport_bounds()) {
+                let (p_bounds, s_bounds) =
+                    split_bounds_pair(bounds, split.orientation, split.ratio);
+                let p_web = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == split.primary)
+                    .is_some_and(|t| t.target.is_web() && !t.crashed);
+                let s_web = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == split.secondary)
+                    .is_some_and(|t| t.target.is_web() && !t.crashed);
+                let (p_ctrl, s_ctrl) = pool.show_split(
+                    p_web.then_some((split.primary, p_bounds)),
+                    s_web.then_some((split.secondary, s_bounds)),
+                );
+                *self.active_controller.borrow_mut() = p_ctrl;
+                *self.secondary_controller.borrow_mut() = s_ctrl;
+                *self.split_layout_shared.borrow_mut() = Some((split.orientation, split.ratio));
+                return;
+            }
+        } else {
+            *self.secondary_controller.borrow_mut() = None;
+            *self.split_layout_shared.borrow_mut() = None;
+        }
+
+        // Keep WebView2 LIVE and visible while docked side panels are open.
         // Hide WebView2 for the centered `Ctrl+K` Command Palette, Internal pages, or crashed tab recovery.
         let show_web = !self.palette.is_open
             && self.active_tab().target.is_web()
@@ -2900,23 +4179,55 @@ impl BrowserApp {
         }
 
         let resize_ctrl = Rc::clone(&self.active_controller);
+        let resize_sec = Rc::clone(&self.secondary_controller);
+        let resize_glance = Rc::clone(&self.glance_controller);
+        let resize_split = Rc::clone(&self.split_layout_shared);
         set_resize_callback(Box::new(move |new_geom| {
-            if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, new_geom.viewport_rect(), false);
+            let rect = new_geom.viewport_rect();
+            if let Some(ctrl) = resize_glance.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+                return;
+            }
+            if let Some((orient, ratio)) = *resize_split.borrow() {
+                let (p_rect, s_rect) = compute_split_rects(rect, orient, ratio);
+                if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
+                    WebView2Engine::apply_controller_viewport(ctrl, p_rect, false);
+                }
+                if let Some(ctrl) = resize_sec.borrow().as_ref() {
+                    WebView2Engine::apply_controller_viewport(ctrl, s_rect, false);
+                }
+            } else if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
+                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
             }
         }));
 
         let move_ctrl = Rc::clone(&self.active_controller);
+        let move_sec = Rc::clone(&self.secondary_controller);
+        let move_glance = Rc::clone(&self.glance_controller);
         set_move_callback(Box::new(move || {
+            if let Some(ctrl) = move_glance.borrow().as_ref() {
+                WebView2Engine::notify_parent_moved(ctrl);
+            }
             if let Some(ctrl) = move_ctrl.borrow().as_ref() {
+                WebView2Engine::notify_parent_moved(ctrl);
+            }
+            if let Some(ctrl) = move_sec.borrow().as_ref() {
                 WebView2Engine::notify_parent_moved(ctrl);
             }
         }));
 
-        let user_data_dir = self
-            .storage
-            .as_ref()
-            .map_or_else(std::env::temp_dir, |p| p.webview2_data.clone());
+        let edge_tx = self.edge_hover_tx.clone();
+        set_edge_hover_callback(Box::new(move |hovered| {
+            let _ = edge_tx.unbounded_send(hovered);
+        }));
+
+        let user_data_dir = if let Some(tmp) = &self.private_temp_dir {
+            tmp.clone()
+        } else {
+            self.storage
+                .as_ref()
+                .map_or_else(std::env::temp_dir, |p| p.webview2_data.clone())
+        };
 
         let tx = self.event_tx.clone();
         let on_event = Arc::new(move |evt: TabEngineEvent| {
@@ -2930,6 +4241,7 @@ impl BrowserApp {
             self.config
                 .effective_renderer_limit(self.hardware.is_low_spec),
             eco,
+            self.in_private,
             Arc::clone(&self.adblock),
             on_event,
         ));
@@ -3065,9 +4377,33 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
         && !modifiers.control()
         && !modifiers.shift()
         && let Key::Character(ch) = key
-        && ch.eq_ignore_ascii_case("d")
     {
-        return Some(Message::FocusAddressBar);
+        return match ch.as_str().to_ascii_lowercase().as_str() {
+            "d" => Some(Message::FocusAddressBar),
+            "c" => Some(Message::ToggleCompactMode),
+            "1" => Some(Message::SwitchWorkspaceIndex(0)),
+            "2" => Some(Message::SwitchWorkspaceIndex(1)),
+            "3" => Some(Message::SwitchWorkspaceIndex(2)),
+            "4" => Some(Message::SwitchWorkspaceIndex(3)),
+            "5" => Some(Message::SwitchWorkspaceIndex(4)),
+            "6" => Some(Message::SwitchWorkspaceIndex(5)),
+            "7" => Some(Message::SwitchWorkspaceIndex(6)),
+            "8" => Some(Message::SwitchWorkspaceIndex(7)),
+            _ => None,
+        };
+    }
+
+    if modifiers.control()
+        && modifiers.alt()
+        && !modifiers.shift()
+        && let Key::Character(ch) = key
+    {
+        return match ch.as_str().to_ascii_lowercase().as_str() {
+            "s" => Some(Message::ToggleSplitView),
+            "h" => Some(Message::SetSplitOrientation(SplitOrientation::Vertical)),
+            "v" => Some(Message::SetSplitOrientation(SplitOrientation::Horizontal)),
+            _ => None,
+        };
     }
 
     if modifiers.control()
@@ -3079,7 +4415,10 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
             "t" => Some(Message::ReopenClosedTab),
             "r" => Some(Message::HardReload),
             "i" => Some(Message::OpenDevTools),
-            "o" => Some(Message::NavigateCurrent(String::from("velo://newtab"))),
+            "o" => Some(Message::OpenBookmarksPage),
+            "a" => Some(Message::OpenTabSearch),
+            "b" => Some(Message::ToggleBookmarksBar),
+            "n" => Some(Message::NewPrivateWindow),
             "q" => Some(Message::Close),
             _ => None,
         };
@@ -3093,6 +4432,7 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
         return match ch.as_str().to_ascii_lowercase().as_str() {
             "l" => Some(Message::FocusAddressBar),
             "k" | "e" => Some(Message::TogglePalette),
+            "f" => Some(Message::OpenFindBar),
             "b" => Some(Message::ToggleSidebar),
             "t" => Some(Message::NewTab),
             "w" => Some(Message::CloseActiveTab),
@@ -3118,6 +4458,94 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
     }
 
     None
+}
+
+fn compute_split_rects(rect: RECT, orientation: SplitOrientation, ratio: f32) -> (RECT, RECT) {
+    let clamped = ratio.clamp(0.25, 0.75);
+    let gap = 2;
+    match orientation {
+        SplitOrientation::Horizontal => {
+            let total_w = (rect.right - rect.left).max(0);
+            let split_x = rect.left + ((total_w as f32) * clamped).round() as i32;
+            let p = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: (split_x - gap / 2).max(rect.left),
+                bottom: rect.bottom,
+            };
+            let s = RECT {
+                left: (split_x + gap / 2).min(rect.right),
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            (p, s)
+        }
+        SplitOrientation::Vertical => {
+            let total_h = (rect.bottom - rect.top).max(0);
+            let split_y = rect.top + ((total_h as f32) * clamped).round() as i32;
+            let p = RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: (split_y - gap / 2).max(rect.top),
+            };
+            let s = RECT {
+                left: rect.left,
+                top: (split_y + gap / 2).min(rect.bottom),
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            (p, s)
+        }
+    }
+}
+
+fn split_bounds_pair(
+    bounds: ViewportBounds,
+    orientation: SplitOrientation,
+    ratio: f32,
+) -> (ViewportBounds, ViewportBounds) {
+    let rect = RECT {
+        left: bounds.x,
+        top: bounds.y,
+        right: bounds.x + bounds.width as i32,
+        bottom: bounds.y + bounds.height as i32,
+    };
+    let (p, s) = compute_split_rects(rect, orientation, ratio);
+    (
+        ViewportBounds::new(
+            p.left,
+            p.top,
+            (p.right - p.left).max(0) as u32,
+            (p.bottom - p.top).max(0) as u32,
+        ),
+        ViewportBounds::new(
+            s.left,
+            s.top,
+            (s.right - s.left).max(0) as u32,
+            (s.bottom - s.top).max(0) as u32,
+        ),
+    )
+}
+
+fn edge_hover_stream() -> impl Stream<Item = bool> {
+    stream::channel(16, async |mut output| {
+        let maybe_rx = EDGE_HOVER_RX
+            .get()
+            .and_then(|lock| lock.lock().ok())
+            .and_then(|mut guard| guard.take());
+
+        if let Some(mut rx) = maybe_rx {
+            while let Some(hovered) = rx.next().await {
+                if output.send(hovered).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    })
 }
 
 fn engine_event_stream() -> impl Stream<Item = TabEngineEvent> {

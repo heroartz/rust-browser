@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum InternalPage {
     NewTab,
     History,
+    Bookmarks,
     Downloads,
     Settings,
     About,
@@ -21,6 +22,7 @@ impl InternalPage {
         match self {
             Self::NewTab => "velo://newtab",
             Self::History => "velo://history",
+            Self::Bookmarks => "velo://bookmarks",
             Self::Downloads => "velo://downloads",
             Self::Settings => "velo://settings",
             Self::About => "velo://about",
@@ -33,6 +35,7 @@ impl InternalPage {
         match self {
             Self::NewTab => "New Tab",
             Self::History => "History",
+            Self::Bookmarks => "Bookmarks",
             Self::Downloads => "Downloads",
             Self::Settings => "Settings",
             Self::About => "About Velo",
@@ -46,6 +49,7 @@ impl InternalPage {
         match normalized.as_str() {
             "velo://newtab" | "app://newtab" => Some(Self::NewTab),
             "velo://history" | "app://history" | "chrome://history" => Some(Self::History),
+            "velo://bookmarks" | "app://bookmarks" | "chrome://bookmarks" => Some(Self::Bookmarks),
             "velo://downloads" | "app://downloads" | "chrome://downloads" => Some(Self::Downloads),
             "velo://settings" | "app://settings" | "chrome://settings" => Some(Self::Settings),
             "velo://about" | "app://about" => Some(Self::About),

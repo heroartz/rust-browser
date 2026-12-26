@@ -9,12 +9,14 @@ pub struct SessionSnapshot {
     pub tabs: Vec<TabMeta>,
 }
 
-/// Saved bookmark record.
+/// Saved bookmark record with optional folder organization (`""` = Bookmarks Bar root).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub id: i64,
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub folder: String,
     pub created_at_unix: i64,
 }
 

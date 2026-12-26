@@ -48,6 +48,7 @@ pub struct RawHistoryImport {
 pub struct RawBookmarkImport {
     pub url: String,
     pub title: String,
+    pub folder: String,
     pub created_at_unix: i64,
 }
 
@@ -671,6 +672,7 @@ fn parse_chromium_preferences_json(raw: &str) -> StorageResult<ChromePreferences
                 out.custom_links.push(RawBookmarkImport {
                     url: url.to_owned(),
                     title: title.to_owned(),
+                    folder: String::from("Shortcuts"),
                     created_at_unix: 0,
                 });
             }
@@ -776,8 +778,17 @@ pub(crate) fn parse_chromium_bookmarks_json(raw: &str) -> StorageResult<Vec<RawB
     let mut seen_urls = HashSet::new();
 
     if let Some(roots) = json.get("roots").and_then(Value::as_object) {
-        for root_node in roots.values() {
-            collect_bookmark_nodes(root_node, &mut seen_urls, &mut out);
+        for (root_key, root_node) in roots {
+            let root_folder = if root_key == "bookmark_bar" {
+                String::new()
+            } else {
+                root_node
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(root_key)
+                    .to_owned()
+            };
+            collect_bookmark_nodes(root_node, &root_folder, &mut seen_urls, &mut out);
         }
     }
     Ok(out)
@@ -785,6 +796,7 @@ pub(crate) fn parse_chromium_bookmarks_json(raw: &str) -> StorageResult<Vec<RawB
 
 fn collect_bookmark_nodes(
     node: &Value,
+    current_folder: &str,
     seen_urls: &mut HashSet<String>,
     out: &mut Vec<RawBookmarkImport>,
 ) {
@@ -808,15 +820,26 @@ fn collect_bookmark_nodes(
             out.push(RawBookmarkImport {
                 url: url.to_owned(),
                 title: title.to_owned(),
+                folder: current_folder.to_owned(),
                 created_at_unix: date_added,
             });
         }
         return;
     }
 
+    let next_folder = if kind == "folder" {
+        node.get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| current_folder.to_owned(), ToOwned::to_owned)
+    } else {
+        current_folder.to_owned()
+    };
+
     if let Some(children) = node.get("children").and_then(Value::as_array) {
         for child in children {
-            collect_bookmark_nodes(child, seen_urls, out);
+            collect_bookmark_nodes(child, &next_folder, seen_urls, out);
         }
     }
 }
@@ -1166,7 +1189,9 @@ mod tests {
         let parsed = parse_chromium_bookmarks_json(sample).expect("bookmarks should parse");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].title, "Gmail");
+        assert_eq!(parsed[0].folder, "");
         assert_eq!(parsed[1].url, "https://github.com");
+        assert_eq!(parsed[1].folder, "Dev");
     }
 
     #[test]

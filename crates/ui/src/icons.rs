@@ -46,9 +46,16 @@ pub enum Icon {
     Key,
     Upload,
     Check,
+    Volume2,
+    VolumeX,
+    Columns,
+    Eye,
+    Layers,
+    Lock,
+    ChevronDown,
 }
 
-const ICON_COUNT: usize = 35;
+const ICON_COUNT: usize = 42;
 
 const ALL_ICONS: [Icon; ICON_COUNT] = [
     Icon::ArrowLeft,
@@ -86,6 +93,13 @@ const ALL_ICONS: [Icon; ICON_COUNT] = [
     Icon::Key,
     Icon::Upload,
     Icon::Check,
+    Icon::Volume2,
+    Icon::VolumeX,
+    Icon::Columns,
+    Icon::Eye,
+    Icon::Layers,
+    Icon::Lock,
+    Icon::ChevronDown,
 ];
 
 static SVG_HANDLES: OnceLock<[svg::Handle; ICON_COUNT]> = OnceLock::new();
@@ -136,6 +150,13 @@ impl Icon {
             Self::Key => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8.5" r="2.8"/><path d="M8 7.5L13.2 2.8"/><path d="M11 4.8l1.6 1.6"/><path d="M12.5 3.5l1.3 1.3"/></svg>"#,
             Self::Upload => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10.5V3"/><path d="M5 5.8L8 2.8l3 3"/><path d="M3 13h10"/></svg>"#,
             Self::Check => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4L6.5 11.6L12.8 4.6"/></svg>"#,
+            Self::Volume2 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2h2.6l3.4-2.7v9L5.1 9.8H2.5z"/><path d="M11 5.6a3.5 3.5 0 0 1 0 4.8"/><path d="M12.8 3.8a6 6 0 0 1 0 8.4"/></svg>"#,
+            Self::VolumeX => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2h2.6l3.4-2.7v9L5.1 9.8H2.5z"/><path d="M11 6l3 4M14 6l-3 4"/></svg>"#,
+            Self::Columns => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6"/><path d="M8 2.8v10.4"/></svg>"#,
+            Self::Eye => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4z"/><circle cx="8" cy="8" r="1.8"/></svg>"#,
+            Self::Layers => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2L2.2 5.4 8 8.6l5.8-3.2L8 2.2z"/><path d="M2.2 8.2L8 11.4l5.8-3.2"/><path d="M2.2 10.8L8 14l5.8-3.2"/></svg>"#,
+            Self::Lock => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.4"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/></svg>"#,
+            Self::ChevronDown => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 6L8 10.2 12.2 6"/></svg>"#,
         }
     }
 }

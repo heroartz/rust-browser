@@ -10,7 +10,8 @@ use crate::theme::{
 use iced::widget::{Id, Space, button, column, container, mouse_area, row, text, text_input};
 use iced::{Alignment, Color, Element, Length, Padding};
 use velo_core::{
-    Bookmark, HistoryEntry, PageTarget, SearchEngine, TabId, TabMemoryState, TabMeta, resolve_input,
+    Bookmark, HistoryEntry, PageTarget, SearchEngine, TabId, TabMemoryState, TabMeta, Workspace,
+    WorkspaceId, resolve_input,
 };
 
 /// Widget ID used to focus the command palette input immediately when opened.
@@ -32,6 +33,11 @@ pub enum PaletteCommand {
     ReopenClosedTab,
     ToggleRamBadge,
     ToggleLayoutMode,
+    ToggleCompactMode,
+    ToggleBookmarksBar,
+    ToggleSplitView,
+    NewPrivateWindow,
+    OpenBookmarks,
     ToggleTheme,
     ClearHistory,
     NewTab,
@@ -43,18 +49,23 @@ pub enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 24] = [
         Self::TrimMemoryNow,
         Self::SuspendInactiveTabs,
         Self::DiscardInactiveTabs,
         Self::ToggleAdblockGlobal,
         Self::ToggleAdblockSite,
         Self::BookmarkCurrentPage,
+        Self::OpenBookmarks,
         Self::OpenDownloads,
         Self::TogglePinCurrentTab,
         Self::ReopenClosedTab,
         Self::ToggleRamBadge,
         Self::ToggleLayoutMode,
+        Self::ToggleCompactMode,
+        Self::ToggleBookmarksBar,
+        Self::ToggleSplitView,
+        Self::NewPrivateWindow,
         Self::ToggleTheme,
         Self::ClearHistory,
         Self::NewTab,
@@ -74,11 +85,16 @@ impl PaletteCommand {
             Self::ToggleAdblockGlobal => "Toggle Adblock (Global)",
             Self::ToggleAdblockSite => "Toggle Adblock for Current Site",
             Self::BookmarkCurrentPage => "Bookmark Current Page",
+            Self::OpenBookmarks => "Open Bookmarks Manager",
             Self::OpenDownloads => "Open Downloads",
             Self::TogglePinCurrentTab => "Pin / Unpin Current Tab",
             Self::ReopenClosedTab => "Reopen Closed Tab",
             Self::ToggleRamBadge => "Toggle RAM Badge",
             Self::ToggleLayoutMode => "Switch Layout (Zen Sidebar / Chrome Top)",
+            Self::ToggleCompactMode => "Toggle Compact Mode",
+            Self::ToggleBookmarksBar => "Toggle Bookmarks Bar",
+            Self::ToggleSplitView => "Toggle Split View",
+            Self::NewPrivateWindow => "New Private Window (InPrivate)",
             Self::ToggleTheme => "Toggle Theme",
             Self::ClearHistory => "Clear Browsing History",
             Self::NewTab => "New Tab",
@@ -99,11 +115,16 @@ impl PaletteCommand {
             Self::ToggleAdblockGlobal => "adblock-rust",
             Self::ToggleAdblockSite => "Site allowlist",
             Self::BookmarkCurrentPage => "Ctrl+D",
-            Self::OpenDownloads => "Popover",
+            Self::OpenBookmarks => "velo://bookmarks",
+            Self::OpenDownloads => "Ctrl+J",
             Self::TogglePinCurrentTab => "Protect tab",
             Self::ReopenClosedTab => "Ctrl+Shift+T",
             Self::ToggleRamBadge => "App RAM metric",
             Self::ToggleLayoutMode => "Sidebar / Top tabs",
+            Self::ToggleCompactMode => "Alt+C",
+            Self::ToggleBookmarksBar => "Ctrl+Shift+B",
+            Self::ToggleSplitView => "Ctrl+Alt+S",
+            Self::NewPrivateWindow => "Ctrl+Shift+N",
             Self::ToggleTheme => "Dark / Light",
             Self::ClearHistory => "SQLite",
             Self::NewTab => "Ctrl+T",
@@ -142,6 +163,10 @@ pub enum PaletteItem {
         pinned: bool,
         memory_state: TabMemoryState,
         is_web: bool,
+    },
+    SwitchWorkspace {
+        workspace_id: WorkspaceId,
+        name: String,
     },
     BookmarkHit {
         title: String,
@@ -198,13 +223,21 @@ impl PaletteState {
         }
     }
 
-    /// Computes filtered results matching the current query against URLs, open tabs,
-    /// SQLite bookmarks, SQLite history, and `>` commands.
+    /// Opens the palette pre-scoped to `@tabs ` (`Ctrl+Shift+A` Chrome Tab Search).
+    pub fn open_with_prefix(&mut self, prefix: &str) {
+        self.is_open = true;
+        prefix.clone_into(&mut self.query);
+        self.selected_index = 0;
+    }
+
+    /// Computes filtered results matching the current query against `@tabs`, `@bookmarks`,
+    /// `@history`, `@workspaces`, URLs, open tabs, RAM-cached bookmarks, async history, and `>` commands.
     #[must_use]
     pub fn items(
         &self,
         tabs: &[TabMeta],
         active_tab_id: Option<TabId>,
+        workspaces: &[Workspace],
         search_engine: &SearchEngine,
         bookmarks: &[Bookmark],
         history: &[HistoryEntry],
@@ -217,6 +250,78 @@ impl PaletteState {
             for cmd in PaletteCommand::ALL {
                 if cmd.matches(filter) {
                     results.push(PaletteItem::Command(cmd));
+                }
+            }
+            results.truncate(MAX_VISIBLE_ITEMS);
+            return results;
+        }
+
+        // Scoped `@tabs`, `@bookmarks`, `@history`, `@workspaces` filters (instant in-memory)
+        if let Some(rest) = trimmed.strip_prefix("@tabs") {
+            let lower = rest.trim().to_ascii_lowercase();
+            for tab in tabs {
+                if lower.is_empty()
+                    || tab.title.to_ascii_lowercase().contains(&lower)
+                    || tab.display_url().to_ascii_lowercase().contains(&lower)
+                {
+                    results.push(PaletteItem::SwitchTab {
+                        tab_id: tab.id,
+                        title: tab.title.clone(),
+                        url: tab.display_url().to_owned(),
+                        is_active: Some(tab.id) == active_tab_id,
+                        pinned: tab.pinned,
+                        memory_state: tab.memory_state,
+                        is_web: tab.target.is_web(),
+                    });
+                }
+            }
+            results.truncate(MAX_VISIBLE_ITEMS);
+            return results;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("@bookmarks") {
+            let lower = rest.trim().to_ascii_lowercase();
+            for bm in bookmarks {
+                if lower.is_empty()
+                    || bm.title.to_ascii_lowercase().contains(&lower)
+                    || bm.url.to_ascii_lowercase().contains(&lower)
+                    || bm.folder.to_ascii_lowercase().contains(&lower)
+                {
+                    results.push(PaletteItem::BookmarkHit {
+                        title: bm.title.clone(),
+                        url: bm.url.clone(),
+                    });
+                }
+            }
+            results.truncate(MAX_VISIBLE_ITEMS);
+            return results;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("@history") {
+            let lower = rest.trim().to_ascii_lowercase();
+            for entry in history {
+                if lower.is_empty()
+                    || entry.title.to_ascii_lowercase().contains(&lower)
+                    || entry.url.to_ascii_lowercase().contains(&lower)
+                {
+                    results.push(PaletteItem::HistoryHit {
+                        title: entry.title.clone(),
+                        url: entry.url.clone(),
+                    });
+                }
+            }
+            results.truncate(MAX_VISIBLE_ITEMS);
+            return results;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("@workspaces") {
+            let lower = rest.trim().to_ascii_lowercase();
+            for ws in workspaces {
+                if lower.is_empty() || ws.name.to_ascii_lowercase().contains(&lower) {
+                    results.push(PaletteItem::SwitchWorkspace {
+                        workspace_id: ws.id,
+                        name: ws.name.clone(),
+                    });
                 }
             }
             results.truncate(MAX_VISIBLE_ITEMS);
@@ -262,7 +367,24 @@ impl PaletteState {
             }
         }
 
-        for bm in bookmarks.iter().take(4) {
+        for ws in workspaces {
+            if !lower.is_empty() && ws.name.to_ascii_lowercase().contains(&lower) {
+                results.push(PaletteItem::SwitchWorkspace {
+                    workspace_id: ws.id,
+                    name: ws.name.clone(),
+                });
+            }
+        }
+
+        for bm in bookmarks
+            .iter()
+            .filter(|b| {
+                lower.is_empty()
+                    || b.title.to_ascii_lowercase().contains(&lower)
+                    || b.url.to_ascii_lowercase().contains(&lower)
+            })
+            .take(4)
+        {
             results.push(PaletteItem::BookmarkHit {
                 title: bm.title.clone(),
                 url: bm.url.clone(),
@@ -298,13 +420,21 @@ pub fn view<'a>(
     anim_t: f32,
     tabs: &'a [TabMeta],
     active_tab_id: Option<TabId>,
+    workspaces: &'a [Workspace],
     search_engine: &SearchEngine,
     bookmarks: &'a [Bookmark],
     history: &'a [HistoryEntry],
 ) -> Element<'a, Message> {
     let t = anim_t.clamp(0.05, 1.0);
     let slide_top = 56.0 - ((1.0 - t) * 8.0);
-    let items = palette_state.items(tabs, active_tab_id, search_engine, bookmarks, history);
+    let items = palette_state.items(
+        tabs,
+        active_tab_id,
+        workspaces,
+        search_engine,
+        bookmarks,
+        history,
+    );
     let selected = palette_state
         .selected_index
         .min(items.len().saturating_sub(1));
@@ -312,7 +442,7 @@ pub fn view<'a>(
     let faded = move |c: Color| Color { a: c.a * t, ..c };
 
     let input = text_input(
-        "Type URL, search, tab, bookmark, history, or > for commands...",
+        "Search URL, @tabs, @bookmarks, @history, @workspaces, or > commands...",
         &palette_state.query,
     )
     .id(Id::new(PALETTE_INPUT_ID))
@@ -474,6 +604,12 @@ fn result_row(
             };
             (ic, col, truncate_mono(title, 30), truncate_mono(url, 32))
         }
+        PaletteItem::SwitchWorkspace { name, .. } => (
+            Icon::Layers,
+            palette.accent_blue,
+            format!("Workspace · {name}"),
+            String::from("Switch Space"),
+        ),
         PaletteItem::BookmarkHit { title, url } => (
             Icon::StarFilled,
             palette.accent_blue,

@@ -62,11 +62,35 @@ pub fn view_panel(
             palette
         ),
         menu_row(
+            Icon::Lock,
+            "New Private Window",
+            Some("Ctrl+Shift+N"),
+            false,
+            Message::NewPrivateWindow,
+            palette,
+        ),
+        menu_row(
             Icon::Search,
             "Command Palette",
             Some("Ctrl+K"),
             false,
             Message::TogglePalette,
+            palette,
+        ),
+        menu_row(
+            Icon::Columns,
+            "Toggle Split View",
+            Some("Ctrl+Alt+S"),
+            false,
+            Message::ToggleSplitView,
+            palette,
+        ),
+        menu_row(
+            Icon::Sidebar,
+            "Toggle Compact Mode",
+            Some("Alt+C"),
+            false,
+            Message::ToggleCompactMode,
             palette,
         ),
         menu_row(
@@ -129,9 +153,17 @@ pub fn view_panel(
         menu_row(
             Icon::Bookmark,
             "Bookmarks",
-            None,
-            true,
-            Message::NavigateCurrent(String::from("velo://newtab")),
+            Some("Ctrl+Shift+O"),
+            false,
+            Message::OpenBookmarksPage,
+            palette,
+        ),
+        menu_row(
+            Icon::StarFilled,
+            "Bookmarks Bar",
+            Some("Ctrl+Shift+B"),
+            false,
+            Message::ToggleBookmarksBar,
             palette,
         ),
         menu_row(

@@ -16,19 +16,23 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
 };
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IsIconic, IsZoomed, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
-    SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    WINDOWPLACEMENT, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_MOVE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IsIconic, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS,
+    SC_MAXIMIZE, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const SUBCLASS_ID: usize = 0x5645_4C4F; // "VELO"
@@ -130,6 +134,7 @@ impl ClientGeometry {
 
 type ResizeCallback = Box<dyn Fn(ClientGeometry)>;
 type MoveCallback = Box<dyn Fn()>;
+type EdgeHoverCallback = Box<dyn Fn(bool)>;
 
 struct SavedFullscreenState {
     style: isize,
@@ -140,6 +145,9 @@ struct SubclassState {
     metrics: TitlebarMetrics,
     on_resize: Option<ResizeCallback>,
     on_move: Option<MoveCallback>,
+    on_edge_hover: Option<EdgeHoverCallback>,
+    tracking_mouse_leave: bool,
+    edge_revealed: bool,
     saved_before_fullscreen: Option<SavedFullscreenState>,
     last_viewport_rect: Option<RECT>,
     last_resize_dispatch: Option<Instant>,
@@ -419,6 +427,9 @@ pub fn install_frameless_subclass(
         metrics,
         on_resize,
         on_move: None,
+        on_edge_hover: None,
+        tracking_mouse_leave: false,
+        edge_revealed: false,
         saved_before_fullscreen: None,
         last_viewport_rect: None,
         last_resize_dispatch: None,
@@ -492,6 +503,19 @@ pub fn set_move_callback(callback: MoveCallback) {
     });
 }
 
+/// Registers an event-driven (`WM_MOUSEMOVE` + `TrackMouseEvent`) edge-hover callback
+/// for Compact Mode (`Alt+C`) — zero polling timers, 0% idle CPU.
+pub fn set_edge_hover_callback(callback: EdgeHoverCallback) {
+    SUBCLASS_PTR.with(|slot| {
+        if let Some(ptr) = *slot.borrow() {
+            // SAFETY: Accessed solely on the UI thread while subclass is alive.
+            unsafe {
+                (*ptr).on_edge_hover = Some(callback);
+            }
+        }
+    });
+}
+
 /// Updates titlebar hit-test & viewport metrics dynamically (sidebar toggle, layout switch, fullscreen).
 pub fn update_titlebar_metrics(metrics: TitlebarMetrics) {
     SUBCLASS_PTR.with(|slot| {
@@ -523,6 +547,85 @@ unsafe extern "system" fn frameless_wnd_proc(
     let state_ptr = ref_data as *mut SubclassState;
 
     match msg {
+        WM_GETMINMAXINFO => {
+            // Clamp maximized frameless bounds strictly to `rcWork` so Windows never
+            // adds the classic 7-8px off-screen frame overhang when maximized.
+            let is_fullscreen = !state_ptr.is_null() && unsafe { (*state_ptr).metrics.fullscreen };
+            if !is_fullscreen && lparam.0 != 0 {
+                // SAFETY: `lparam` points to `MINMAXINFO` on `WM_GETMINMAXINFO`.
+                unsafe {
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..MONITORINFO::default()
+                    };
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    if GetMonitorInfoW(monitor, &raw mut mi).as_bool() {
+                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                        let work = mi.rcWork;
+                        let mon = mi.rcMonitor;
+                        mmi.ptMaxPosition.x = work.left - mon.left;
+                        mmi.ptMaxPosition.y = work.top - mon.top;
+                        mmi.ptMaxSize.x = work.right - work.left;
+                        mmi.ptMaxSize.y = work.bottom - work.top;
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+
+        WM_MOUSEMOVE => {
+            if !state_ptr.is_null() {
+                // SAFETY: Event-driven Compact Mode edge reveal (`WM_MOUSEMOVE` + `TrackMouseEvent`).
+                unsafe {
+                    let state = &mut *state_ptr;
+                    if let Some(cb) = &state.on_edge_hover {
+                        if !state.tracking_mouse_leave {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&raw mut tme).is_ok() {
+                                state.tracking_mouse_leave = true;
+                            }
+                        }
+                        let (x, y) = unpack_lparam_coords(lparam);
+                        let dpi = window_dpi(hwnd);
+                        let trigger_zone = logical_to_physical(10, dpi);
+                        let hide_zone_x = logical_to_physical(
+                            state.metrics.sidebar_width_logical.max(240) + 12,
+                            dpi,
+                        );
+                        let hide_zone_y = logical_to_physical(96, dpi);
+                        if !state.edge_revealed && (x <= trigger_zone || y <= trigger_zone) {
+                            state.edge_revealed = true;
+                            cb(true);
+                        } else if state.edge_revealed && x > hide_zone_x && y > hide_zone_y {
+                            state.edge_revealed = false;
+                            cb(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        WM_MOUSELEAVE => {
+            if !state_ptr.is_null() {
+                // SAFETY: Reset mouse-leave tracker cleanly without polling.
+                unsafe {
+                    let state = &mut *state_ptr;
+                    state.tracking_mouse_leave = false;
+                    if state.edge_revealed
+                        && let Some(cb) = &state.on_edge_hover
+                    {
+                        state.edge_revealed = false;
+                        cb(false);
+                    }
+                }
+            }
+        }
+
         WM_NCCALCSIZE if wparam.0 != 0 => {
             // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` whenever `wparam != 0`.
             unsafe {

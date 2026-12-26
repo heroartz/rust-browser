@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Browser chrome layout mode: Zen vertical sidebar or Classic Chrome-style top tabs.
@@ -215,6 +216,18 @@ pub struct AppConfig {
     pub search_engine: SearchEngine,
     #[serde(default)]
     pub window_bounds: Option<WindowBoundsConfig>,
+    /// Saved Zen vertical sidebar width in logical pixels (`180..=360`).
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u16,
+    /// Shows the ultra-slim Chrome-style Bookmarks Bar (`Ctrl+Shift+B`).
+    #[serde(default)]
+    pub show_bookmarks_bar: bool,
+    /// Compact Mode (`Alt+C`): hides sidebar & top chrome until mouse hits the edge.
+    #[serde(default)]
+    pub compact_mode: bool,
+    /// Domain-scoped zoom levels in integer percent (`50..=300`, omitted when `100`).
+    #[serde(default)]
+    pub site_zoom_percents: BTreeMap<String, u16>,
 }
 
 impl AppConfig {
@@ -277,6 +290,10 @@ const fn default_renderer_process_limit() -> u32 {
     2
 }
 
+const fn default_sidebar_width() -> u16 {
+    236
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -293,6 +310,10 @@ impl Default for AppConfig {
             suspension: SuspensionPolicy::default(),
             search_engine: SearchEngine::default(),
             window_bounds: None,
+            sidebar_width: default_sidebar_width(),
+            show_bookmarks_bar: false,
+            compact_mode: false,
+            site_zoom_percents: BTreeMap::new(),
         }
     }
 }

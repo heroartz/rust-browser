@@ -17,7 +17,7 @@ use iced::widget::{
     Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
-use velo_core::{PageTarget, TabId, TabMemoryState, TabMeta};
+use velo_core::{PageTarget, TabGroup, TabId, TabMemoryState, TabMeta, WorkspaceId};
 use velo_win_platform::frameless::TitlebarMetrics;
 
 pub const CLASSIC_TAB_ROW_HEIGHT: i32 = 42;
@@ -100,6 +100,8 @@ pub struct ClassicBarProps<'a> {
     pub palette: GeistPalette,
     pub window_width_logical: f32,
     pub tabs: &'a [TabMeta],
+    pub active_workspace: WorkspaceId,
+    pub groups: &'a [TabGroup],
     pub active_tab_id: Option<TabId>,
     pub hovered_tab_id: Option<TabId>,
     pub address_value: &'a str,
@@ -109,22 +111,90 @@ pub struct ClassicBarProps<'a> {
     pub is_bookmarked: bool,
     pub adblock_active_here: bool,
     pub blocked_count: u64,
+    pub zoom_percent: u16,
     pub active_downloads: usize,
     pub menu_open: bool,
+    pub in_private: bool,
 }
 
 pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
     let palette = props.palette;
+    let visible_tabs: Vec<&TabMeta> = props
+        .tabs
+        .iter()
+        .filter(|t| {
+            if !t.essential && t.workspace_id != props.active_workspace {
+                return false;
+            }
+            if let Some(gid) = t.group_id
+                && props.groups.iter().any(|g| g.id == gid && g.collapsed)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
     let layout = compute_tab_strip_layout(props.window_width_logical, props.tabs);
     let normal_w = layout.normal_w as f32;
 
     // -------------------------------------------------------------------------
-    // Row 1 (42px): Chrome-proportioned rounded-top tab strip + [+] + [— □ ×]
+    // Row 1 (42px): Chrome-proportioned rounded-top tab strip + collapsed group chips + [+] + [— □ ×]
     // -------------------------------------------------------------------------
     let mut tab_strip = row![].spacing(2).align_y(Alignment::End);
-    let tab_count = props.tabs.len();
 
-    for (idx, tab) in props.tabs.iter().enumerate() {
+    for group in props
+        .groups
+        .iter()
+        .filter(|g| g.workspace_id == props.active_workspace && g.collapsed)
+    {
+        let (r, g, b) = group.color.rgb_u8();
+        let dot_col = Color::from_rgb(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+        );
+        let count = props
+            .tabs
+            .iter()
+            .filter(|t| t.group_id == Some(group.id))
+            .count();
+        if count > 0 {
+            tab_strip = tab_strip.push(
+                container(
+                    button(
+                        row![
+                            container(
+                                Space::new()
+                                    .width(Length::Fixed(7.0))
+                                    .height(Length::Fixed(7.0)),
+                            )
+                            .style(move |_| box_style(
+                                dot_col,
+                                Color::TRANSPARENT,
+                                0.0,
+                                999.0
+                            )),
+                            text(format!("{} ({count})", group.name))
+                                .size(11.5)
+                                .font(FONT_SANS)
+                                .color(palette.text_primary),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .on_press(Message::ToggleTabGroupCollapsed(group.id))
+                    .style(move |_, status| icon_button_style(palette, status)),
+                )
+                .height(Length::Fixed(TAB_PILL_HEIGHT))
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    let tab_count = visible_tabs.len();
+
+    for (idx, tab) in visible_tabs.iter().copied().enumerate() {
         // Render any collapsing closing tabs that lived at this slot.
         for ghost in &props.anim.closing_tabs {
             if ghost.index == idx {
@@ -159,9 +229,9 @@ pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
             0.0
         };
         let next_is_active =
-            idx + 1 < tab_count && Some(props.tabs[idx + 1].id) == props.active_tab_id;
+            idx + 1 < tab_count && Some(visible_tabs[idx + 1].id) == props.active_tab_id;
 
-        let target_w = if tab.pinned {
+        let target_w = if tab.pinned || tab.essential {
             PINNED_TAB_W as f32
         } else {
             normal_w
@@ -174,7 +244,7 @@ pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
 
         // Subtle vertical divider between adjacent inactive tabs (fades gently on hover)
         if !is_active && !next_is_active && idx + 1 < tab_count {
-            let next_hover = props.anim.tab_hover_factor(props.tabs[idx + 1].id);
+            let next_hover = props.anim.tab_hover_factor(visible_tabs[idx + 1].id);
             let div_alpha = (1.0 - hover_t.max(next_hover)).clamp(0.0, 1.0);
             let div_col = with_alpha(palette.border, div_alpha);
             tab_strip = tab_strip.push(
@@ -332,6 +402,8 @@ pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
         props.is_bookmarked,
         props.adblock_active_here,
         props.blocked_count,
+        props.zoom_percent,
+        props.in_private,
     );
 
     let dl_color = if props.active_downloads > 0 {
@@ -475,6 +547,25 @@ fn classic_tab_pill(
         .height(Length::Fill)
         .align_y(Alignment::Center);
 
+    if tab.is_audible || tab.is_muted {
+        let vol_icon = if tab.is_muted {
+            Icon::VolumeX
+        } else {
+            Icon::Volume2
+        };
+        let vol_color = if tab.is_muted {
+            palette.text_secondary
+        } else {
+            palette.accent_blue
+        };
+        inner = inner.push(
+            button(icons::view(vol_icon, 11.5, vol_color))
+                .padding([3, 4])
+                .on_press(Message::ToggleMuteTab(tab_id))
+                .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
     if !tab.pinned {
         let close_alpha = if is_active {
             lerp(0.65, 0.95, hover_t)
@@ -553,6 +644,7 @@ fn classic_tab_pill(
         .on_enter(Message::TabHovered(Some(tab_id)))
         .on_exit(Message::TabHovered(None))
         .on_middle_press(Message::CloseTab(tab_id))
+        .on_right_press(Message::OpenTabContextMenu(tab_id))
         .into()
 }
 
@@ -618,6 +710,8 @@ fn classic_pill_omnibox<'a>(
     is_bookmarked: bool,
     adblock_active_here: bool,
     blocked_count: u64,
+    zoom_percent: u16,
+    in_private: bool,
 ) -> Element<'a, Message> {
     let border_col = if focused {
         lerp_color(
@@ -664,7 +758,7 @@ fn classic_pill_omnibox<'a>(
                 .style(move |_| box_style(badge_bg, Color::TRANSPARENT, 0.0, 999.0)),
         )
         .padding(1)
-        .on_press(Message::ToggleAdblockForCurrentSite)
+        .on_press(Message::ToggleSiteInfoPopover)
         .style(move |_, status| icon_button_style(palette, status))
         .into()
     };
@@ -736,27 +830,64 @@ fn classic_pill_omnibox<'a>(
         .into()
     };
 
-    container(
-        row![
-            icons::view(Icon::Search, 14.5, palette.text_secondary),
-            middle,
-            shield_badge,
-            star_btn,
-        ]
-        .spacing(7)
+    let site_lock_btn = button(icons::view(
+        if in_private || can_navigate_web {
+            Icon::Lock
+        } else {
+            Icon::Search
+        },
+        13.5,
+        if in_private {
+            palette.accent_blue
+        } else {
+            palette.text_secondary
+        },
+    ))
+    .padding([3, 5])
+    .on_press(Message::ToggleSiteInfoPopover)
+    .style(move |_, status| icon_button_style(palette, status));
+
+    let mut bar_items = row![site_lock_btn, middle]
+        .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center)
         .padding(Padding {
             top: 0.0,
             right: 8.0,
             bottom: 0.0,
-            left: 13.0,
-        }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(34.0))
-    .style(move |_| box_style(palette.bg_base, border_col, border_w, 999.0))
-    .into()
+            left: 8.0,
+        });
+
+    if zoom_percent != 100 && can_navigate_web {
+        bar_items = bar_items.push(
+            button(
+                text(format!("{zoom_percent}%"))
+                    .size(10.5)
+                    .font(FONT_MONO)
+                    .color(palette.accent_blue),
+            )
+            .padding([2, 6])
+            .on_press(Message::ZoomReset)
+            .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
+    if can_navigate_web {
+        bar_items = bar_items.push(
+            button(icons::view(Icon::Copy, 13.0, palette.text_secondary))
+                .padding([4, 5])
+                .on_press(Message::CopyCurrentUrl)
+                .style(move |_, status| icon_button_style(palette, status)),
+        );
+    }
+
+    bar_items = bar_items.push(shield_badge).push(star_btn);
+
+    container(bar_items)
+        .width(Length::Fill)
+        .height(Length::Fixed(34.0))
+        .style(move |_| box_style(palette.bg_base, border_col, border_w, 999.0))
+        .into()
 }
 
 fn toolbar_icon_btn(

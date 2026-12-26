@@ -31,10 +31,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2Controller,
-    ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Profile2,
-    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_2,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19,
+    ICoreWebView2Controller, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
+    ICoreWebView2Profile2, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
@@ -42,14 +42,16 @@ use webview2_com::{
     DownloadStartingEventHandler, FocusChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NewWindowRequestedEventHandler,
     ProcessFailedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-    TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
+    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_ADD, VK_B,
-    VK_CONTROL, VK_D, VK_E, VK_F4, VK_F5, VK_F6, VK_F11, VK_F12, VK_H, VK_HOME, VK_I, VK_J, VK_K,
-    VK_L, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_O, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_PRIOR, VK_Q, VK_R, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
+    GetKeyState, VK_0, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_A, VK_ADD, VK_B,
+    VK_C, VK_CONTROL, VK_D, VK_E, VK_F, VK_F4, VK_F5, VK_F6, VK_F11, VK_F12, VK_H, VK_HOME, VK_I,
+    VK_J, VK_K, VK_L, VK_LEFT, VK_MENU, VK_N, VK_NEXT, VK_NUMPAD0, VK_O, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_Q, VK_R, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T,
+    VK_TAB, VK_V, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
@@ -183,6 +185,7 @@ impl WebView2Engine {
             .with_background_color(bg_rgba)
             .with_theme(wry_theme)
             .with_devtools(config.devtools_enabled)
+            .with_incognito(config.in_private)
             .with_additional_browser_args(browser_args)
             .with_browser_accelerator_keys(true)
             .with_focused(false);
@@ -268,8 +271,9 @@ impl WebView2Engine {
         self.webview.webview()
     }
 
-    /// Adjusts WebView2 zoom level (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), clamped to `0.5..=3.0`.
-    pub fn adjust_zoom(&self, delta: Option<f64>) -> EngineResult<()> {
+    /// Adjusts WebView2 zoom level (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), clamped to `0.5..=3.0`,
+    /// returning the new zoom percentage (e.g. `110`).
+    pub fn adjust_zoom(&self, delta: Option<f64>) -> EngineResult<u16> {
         let controller = self.controller();
         let next = match delta {
             None => 1.0,
@@ -280,14 +284,100 @@ impl WebView2Engine {
                 (current + step).clamp(0.5, 3.0)
             }
         };
+        self.set_zoom_factor(next)?;
+        Ok((next * 100.0).round().clamp(50.0, 300.0) as u16)
+    }
+
+    /// Sets an exact zoom factor (`0.5..=3.0`) on this WebView2 controller.
+    pub fn set_zoom_factor(&self, factor: f64) -> EngineResult<()> {
+        let controller = self.controller();
+        let clamped = factor.clamp(0.5, 3.0);
         // SAFETY: Valid COM controller pointer on UI thread.
         unsafe {
             controller
-                .SetZoomFactor(next)
+                .SetZoomFactor(clamped)
                 .map_err(|source| EngineError::ComError {
                     operation: "ICoreWebView2Controller::SetZoomFactor",
                     source,
                 })
+        }
+    }
+
+    /// Mutes or unmutes audio playback on this tab (`ICoreWebView2_8::SetIsMuted`).
+    pub fn set_muted(&self, muted: bool) -> EngineResult<()> {
+        let Ok(core8): Result<ICoreWebView2_8, _> = self.core_webview2().cast() else {
+            return Ok(());
+        };
+        // SAFETY: Valid `ICoreWebView2_8` COM pointer on UI thread.
+        unsafe {
+            core8
+                .SetIsMuted(muted)
+                .map_err(|source| EngineError::ComError {
+                    operation: "ICoreWebView2_8::SetIsMuted",
+                    source,
+                })
+        }
+    }
+
+    /// Lightweight in-page find (`Ctrl+F`) via native `window.find` + match count postMessage.
+    pub fn find_in_page(&self, query: &str, forward: bool) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            self.clear_find();
+            return;
+        }
+        let escaped = js_quote_string(trimmed);
+        let backwards = if forward { "false" } else { "true" };
+        let script = format!(
+            "(function(){{try{{\
+                const q={escaped};\
+                const txt=(document.body&&document.body.innerText)||'';\
+                const re=new RegExp(q.replace(/[.*+?^${{}}()|[\\]\\\\]/g,'\\\\$&'),'gi');\
+                const total=(txt.match(re)||[]).length;\
+                const ok=window.find(q,false,{backwards},true,false,false,false);\
+                if(window.chrome&&window.chrome.webview){{\
+                    window.chrome.webview.postMessage('VELO_FIND:'+(ok?1:0)+':'+total);\
+                }}\
+            }}catch(_){{}}}})();"
+        );
+        let script_w = windows_core::HSTRING::from(script);
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer and null-terminated HSTRING on UI thread.
+        unsafe {
+            let _ = core.ExecuteScript(&script_w, None);
+        }
+    }
+
+    /// Clears current in-page find selection cleanly (`Esc`).
+    pub fn clear_find(&self) {
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer on UI thread.
+        unsafe {
+            let _ = core.ExecuteScript(
+                w!("(function(){try{const s=window.getSelection();if(s)s.removeAllRanges();}catch(_){}})();"),
+                None,
+            );
+        }
+    }
+
+    /// Clears cookies and web storage (`localStorage` / `sessionStorage`) strictly for `origin_url`.
+    pub fn clear_site_data(&self, origin_url: &str) {
+        let core = self.core_webview2();
+        if let Ok(core2) = core.cast::<ICoreWebView2_2>()
+            && let Ok(cm) = unsafe { core2.CookieManager() }
+        {
+            let uri_w = windows_core::HSTRING::from(origin_url);
+            // SAFETY: Valid `ICoreWebView2CookieManager` pointer on UI thread.
+            unsafe {
+                let _ = cm.DeleteCookies(windows_core::PCWSTR::null(), &uri_w);
+            }
+        }
+        // SAFETY: Valid COM pointer on UI thread.
+        unsafe {
+            let _ = core.ExecuteScript(
+                w!("(function(){try{localStorage.clear();sessionStorage.clear();}catch(_){}})();"),
+                None,
+            );
         }
     }
 
@@ -788,7 +878,7 @@ impl WebView2Engine {
         let _ = unsafe { core.add_ProcessFailed(&crash_handler, &raw mut crash_token) };
 
         // Route middle-click / `target="_blank"` popups cleanly into a Velo tab instead of Edge popup.
-        let new_tab_cb = on_event;
+        let new_tab_cb = Arc::clone(&on_event);
         let new_window_handler =
             NewWindowRequestedEventHandler::create(Box::new(move |_wv, args| {
                 let Some(args) = args else {
@@ -819,6 +909,54 @@ impl WebView2Engine {
         let mut new_win_token = 0_i64;
         // SAFETY: Valid `ICoreWebView2` pointer on UI thread.
         let _ = unsafe { core.add_NewWindowRequested(&new_window_handler, &raw mut new_win_token) };
+
+        // Lightweight Zen Glance (`Alt + Left Click` on links) + in-page Find result bridge.
+        let glance_script = w!("document.addEventListener('click',function(e){\
+                if(e.altKey&&e.button===0&&!e.ctrlKey&&!e.shiftKey){\
+                    var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;\
+                    if(a&&a.href&&(a.href.startsWith('http://')||a.href.startsWith('https://'))){\
+                        e.preventDefault();e.stopPropagation();\
+                        if(window.chrome&&window.chrome.webview){\
+                            window.chrome.webview.postMessage('VELO_GLANCE:'+a.href);\
+                        }\
+                    }\
+                }\
+            },true);");
+        // SAFETY: Valid COM pointer on UI thread.
+        unsafe {
+            let _ = core.AddScriptToExecuteOnDocumentCreated(glance_script, None);
+        }
+
+        let msg_cb = on_event;
+        let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut pwstr = PWSTR::null();
+            // SAFETY: Valid COM args pointer on UI thread.
+            if unsafe { args.TryGetWebMessageAsString(&raw mut pwstr) }.is_ok() {
+                let text = take_pwstr(pwstr);
+                if let Some(url) = text.strip_prefix("VELO_GLANCE:") {
+                    let lower = url.trim().to_ascii_lowercase();
+                    if lower.starts_with("https://") || lower.starts_with("http://") {
+                        msg_cb(EngineEvent::GlanceRequested(url.trim().to_owned()));
+                    }
+                } else if let Some(rest) = text.strip_prefix("VELO_FIND:")
+                    && let Some((a, b)) = rest.split_once(':')
+                {
+                    let active_match = a.parse::<u32>().unwrap_or(0);
+                    let total_matches = b.parse::<u32>().unwrap_or(0);
+                    msg_cb(EngineEvent::FindResult {
+                        active_match,
+                        total_matches,
+                    });
+                }
+            }
+            Ok(())
+        }));
+        let mut msg_token = 0_i64;
+        // SAFETY: Valid `ICoreWebView2` pointer on UI thread.
+        let _ = unsafe { core.add_WebMessageReceived(&msg_handler, &raw mut msg_token) };
     }
 }
 
@@ -923,9 +1061,30 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
         };
     }
 
+    if ctrl && alt && !shift {
+        if vk == u32::from(VK_S.0) {
+            return Some(BrowserShortcut::ToggleSplitView);
+        }
+        if vk == u32::from(VK_H.0) {
+            return Some(BrowserShortcut::SplitVertical);
+        }
+        if vk == u32::from(VK_V.0) {
+            return Some(BrowserShortcut::SplitHorizontal);
+        }
+    }
+
     if ctrl && !alt && shift {
         if vk == u32::from(VK_T.0) {
             return Some(BrowserShortcut::ReopenClosedTab);
+        }
+        if vk == u32::from(VK_A.0) {
+            return Some(BrowserShortcut::TabSearch);
+        }
+        if vk == u32::from(VK_B.0) {
+            return Some(BrowserShortcut::ToggleBookmarksBar);
+        }
+        if vk == u32::from(VK_N.0) {
+            return Some(BrowserShortcut::NewPrivateWindow);
         }
         if vk == u32::from(VK_TAB.0) {
             return Some(BrowserShortcut::PrevTab);
@@ -947,6 +1106,9 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
     if ctrl && !alt && !shift {
         if vk == u32::from(VK_L.0) {
             return Some(BrowserShortcut::FocusAddressBar);
+        }
+        if vk == u32::from(VK_F.0) {
+            return Some(BrowserShortcut::FindInPage);
         }
         if vk == u32::from(VK_K.0) || vk == u32::from(VK_E.0) {
             return Some(BrowserShortcut::TogglePalette);
@@ -1020,6 +1182,33 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
     }
 
     if alt && !ctrl && !shift {
+        if vk == u32::from(VK_C.0) {
+            return Some(BrowserShortcut::ToggleCompactMode);
+        }
+        if vk == u32::from(VK_1.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(0));
+        }
+        if vk == u32::from(VK_2.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(1));
+        }
+        if vk == u32::from(VK_3.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(2));
+        }
+        if vk == u32::from(VK_4.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(3));
+        }
+        if vk == u32::from(VK_5.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(4));
+        }
+        if vk == u32::from(VK_6.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(5));
+        }
+        if vk == u32::from(VK_7.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(6));
+        }
+        if vk == u32::from(VK_8.0) {
+            return Some(BrowserShortcut::SwitchWorkspace(7));
+        }
         if vk == u32::from(VK_LEFT.0) {
             return Some(BrowserShortcut::GoBack);
         }
@@ -1183,4 +1372,27 @@ impl RenderEngine for WebView2Engine {
     fn current_url(&self) -> Option<String> {
         self.webview.url().ok()
     }
+}
+
+fn js_quote_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use velo_core::{AppConfig, TabMeta, UpdateCache};
+use velo_core::{AppConfig, TabMeta, UpdateCache, WorkspaceSessionMeta};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(350);
 
@@ -29,6 +29,7 @@ pub enum DbWriteOp {
     SaveConfig(Box<AppConfig>),
     SaveAdblockAllowlist(Vec<String>),
     SaveUpdateCache(UpdateCache),
+    SaveWorkspaceMeta(WorkspaceSessionMeta),
     UpsertDownload {
         url: String,
         filename: String,
@@ -93,6 +94,7 @@ struct PendingBatch {
     config: Option<Box<AppConfig>>,
     allowlist: Option<Vec<String>>,
     update_cache: Option<UpdateCache>,
+    workspace_meta: Option<WorkspaceSessionMeta>,
     downloads: Vec<(String, String, PathBuf, u64, String)>,
 }
 
@@ -104,6 +106,7 @@ impl PendingBatch {
             && self.config.is_none()
             && self.allowlist.is_none()
             && self.update_cache.is_none()
+            && self.workspace_meta.is_none()
             && self.downloads.is_empty()
     }
 
@@ -123,6 +126,9 @@ impl PendingBatch {
             }
             DbWriteOp::SaveUpdateCache(cache) => {
                 self.update_cache = Some(cache);
+            }
+            DbWriteOp::SaveWorkspaceMeta(meta) => {
+                self.workspace_meta = Some(meta);
             }
             DbWriteOp::UpsertDownload {
                 url,
@@ -179,6 +185,11 @@ impl PendingBatch {
             && let Err(err) = db.save_update_cache(&cache)
         {
             warn!(?err, "Async DB save_update_cache failed");
+        }
+        if let Some(meta) = self.workspace_meta.take()
+            && let Err(err) = db.save_workspace_meta(&meta)
+        {
+            warn!(?err, "Async DB save_workspace_meta failed");
         }
         for (url, filename, file_path, total_bytes, status) in self.downloads.drain(..) {
             if let Err(err) =

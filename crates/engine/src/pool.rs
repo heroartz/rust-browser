@@ -32,9 +32,12 @@ pub struct WebView2Pool {
     devtools_enabled: bool,
     renderer_process_limit: u32,
     eco_mode: bool,
+    in_private: bool,
     shared_env: Option<ICoreWebView2Environment>,
     browser_pid: Option<u32>,
     instances: HashMap<TabId, WebView2Engine>,
+    /// Single pooled controller for Zen Glance previews (reuses `shared_env`, freed on close).
+    glance_instance: Option<WebView2Engine>,
     adblock: Arc<AdblockEngine>,
     on_event: TabEventCallback,
 }
@@ -47,6 +50,7 @@ impl WebView2Pool {
         devtools_enabled: bool,
         renderer_process_limit: u32,
         eco_mode: bool,
+        in_private: bool,
         adblock: Arc<AdblockEngine>,
         on_event: TabEventCallback,
     ) -> Self {
@@ -56,9 +60,11 @@ impl WebView2Pool {
             devtools_enabled,
             renderer_process_limit,
             eco_mode,
+            in_private,
             shared_env: None,
             browser_pid: None,
             instances: HashMap::new(),
+            glance_instance: None,
             adblock,
             on_event,
         }
@@ -95,6 +101,7 @@ impl WebView2Pool {
             initially_visible: true,
             renderer_process_limit: self.renderer_process_limit,
             eco_mode: self.eco_mode,
+            in_private: self.in_private,
             adblock: Some(Arc::clone(&self.adblock)),
             on_event: Some(tab_cb),
         };
@@ -153,12 +160,115 @@ impl WebView2Pool {
         active_controller
     }
 
+    /// Shows TWO Split View panes simultaneously at their exact physical bounds while hiding
+    /// every other tab and hinting `MemoryUsageTargetLevel::LOW` on all background tabs.
+    pub fn show_split(
+        &self,
+        primary: Option<(TabId, ViewportBounds)>,
+        secondary: Option<(TabId, ViewportBounds)>,
+    ) -> (
+        Option<ICoreWebView2Controller>,
+        Option<ICoreWebView2Controller>,
+    ) {
+        let p_id = primary.map(|(id, _)| id);
+        let s_id = secondary.map(|(id, _)| id);
+        let mut p_ctrl = None;
+        let mut s_ctrl = None;
+
+        for (&id, engine) in &self.instances {
+            if Some(id) == p_id
+                && let Some((_, bounds)) = primary
+            {
+                let _ = engine.resume();
+                let _ = engine.show_at_bounds(bounds);
+                p_ctrl = Some(engine.controller());
+            } else if Some(id) == s_id
+                && let Some((_, bounds)) = secondary
+            {
+                let _ = engine.resume();
+                let _ = engine.show_at_bounds(bounds);
+                s_ctrl = Some(engine.controller());
+            } else {
+                let _ = engine.set_visible(false);
+                let _ = engine.set_low_memory_mode(true);
+            }
+        }
+        if let Some(glance) = &self.glance_instance {
+            let _ = glance.set_visible(false);
+        }
+
+        (p_ctrl, s_ctrl)
+    }
+
+    /// Immediately hides and switches departed Workspace tabs to `LOW` memory target.
+    pub fn demote_workspace_tabs(&self, tab_ids: &[TabId]) {
+        for id in tab_ids {
+            if let Some(engine) = self.instances.get(id) {
+                let _ = engine.set_visible(false);
+                let _ = engine.set_low_memory_mode(true);
+            }
+        }
+    }
+
+    /// Opens or navigates the SINGLE pooled Glance preview controller reusing `shared_env`
+    /// (zero extra WebView2 Environments). Hides background tab controllers cleanly.
+    pub fn open_glance(
+        &mut self,
+        url: &str,
+        bounds: ViewportBounds,
+        color_scheme: WebColorScheme,
+    ) -> EngineResult<ICoreWebView2Controller> {
+        self.hide_all();
+        if let Some(existing) = &self.glance_instance {
+            existing.navigate(url)?;
+            existing.show_at_bounds(bounds)?;
+            return Ok(existing.controller());
+        }
+
+        let config = EngineConfig {
+            initial_url: url.to_owned(),
+            user_data_dir: self.user_data_dir.clone(),
+            bounds,
+            color_scheme,
+            devtools_enabled: self.devtools_enabled,
+            initially_visible: true,
+            renderer_process_limit: self.renderer_process_limit,
+            eco_mode: self.eco_mode,
+            in_private: self.in_private,
+            adblock: Some(Arc::clone(&self.adblock)),
+            on_event: None,
+        };
+        let engine =
+            WebView2Engine::attach_child(self.parent_hwnd, &config, self.shared_env.clone())?;
+        if self.shared_env.is_none() {
+            self.shared_env = Some(engine.environment());
+        }
+        if self.browser_pid.is_none() {
+            self.browser_pid = engine.browser_process_id();
+        }
+        let ctrl = engine.controller();
+        let _ = engine.show_at_bounds(bounds);
+        self.glance_instance = Some(engine);
+        Ok(ctrl)
+    }
+
+    /// Immediately closes and frees the pooled Glance controller so zero hidden previews linger.
+    pub fn close_glance(&mut self) {
+        if let Some(glance) = self.glance_instance.take() {
+            let _ = glance.set_visible(false);
+            drop(glance);
+        }
+    }
+
     /// Hides all live WebView2 instances (used when modals or `InternalPage` views are open).
     pub fn hide_all(&self) {
         for (&id, engine) in &self.instances {
             if let Err(err) = engine.set_visible(false) {
                 debug!(?err, tab = id.raw(), "Failed to hide WebView2 tab");
             }
+        }
+        if let Some(glance) = &self.glance_instance {
+            let _ = glance.set_visible(false);
         }
     }
 
@@ -209,6 +319,7 @@ impl WebView2Pool {
     /// Cleanly hides and drops every live WebView2 instance on application exit so
     /// no background WebView2 processes linger after Velo closes.
     pub fn close_all(&mut self) {
+        self.close_glance();
         for engine in self.instances.values() {
             let _ = engine.set_visible(false);
         }

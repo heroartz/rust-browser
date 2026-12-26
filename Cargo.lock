@@ -3626,7 +3626,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "velo-adblock"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "adblock",
  "thiserror 2.0.24",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "velo-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "velo-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.24",
@@ -3658,7 +3658,7 @@ dependencies = [
 
 [[package]]
 name = "velo-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -3669,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "velo-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "iced",
  "tracing",
@@ -3685,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "velo-win-platform"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror 2.0.24",
  "windows 0.62.2",

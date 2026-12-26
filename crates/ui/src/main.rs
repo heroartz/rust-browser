@@ -8,6 +8,7 @@ mod classic_bar;
 mod downloads;
 mod icons;
 mod menu;
+mod overlays;
 mod pages;
 mod palette;
 mod sidebar;
@@ -32,6 +33,7 @@ fn parse_launch_options() -> LaunchOptions {
             "--portable" => opts.portable = true,
             "--fresh" => opts.fresh = true,
             "--reset-profile" => opts.reset_profile = true,
+            "--private" | "--incognito" => opts.in_private = true,
             other if !other.starts_with('-') && opts.initial_url.is_none() => {
                 opts.initial_url = Some(other.to_owned());
             }
@@ -57,17 +59,18 @@ fn main() -> iced::Result {
         return Ok(());
     }
 
-    // 2. Single-instance enforcement (isolated per Release vs. Debug channel):
-    // if Velo is already running, focus it & forward any URL argument, then exit cleanly.
-    let instance_channel = if cfg!(debug_assertions) {
-        "Dev"
-    } else if launch_opts.portable {
-        "Portable"
+    // 2. Single-instance enforcement (skipped for InPrivate windows so they stay isolated):
+    let _instance_guard = if launch_opts.in_private {
+        None
     } else {
-        "Release"
-    };
+        let instance_channel = if cfg!(debug_assertions) {
+            "Dev"
+        } else if launch_opts.portable {
+            "Portable"
+        } else {
+            "Release"
+        };
 
-    let _instance_guard =
         match acquire_or_forward(instance_channel, launch_opts.initial_url.as_deref()) {
             SingleInstanceOutcome::ForwardedToExisting => return Ok(()),
             SingleInstanceOutcome::Primary(guard) => {
@@ -76,9 +79,10 @@ fn main() -> iced::Result {
                     let _ = tx.unbounded_send(cmd);
                 });
                 set_single_instance_rx(rx);
-                guard
+                Some(guard)
             }
-        };
+        }
+    };
 
     // 3. Install release crash-log panic hook under isolated profile logs/ directory.
     if let Ok(paths) = StoragePaths::initialize_with_options(launch_opts.portable, false) {

@@ -1,5 +1,6 @@
 use crate::config::SuspensionPolicy;
 use crate::page::{InternalPage, PageTarget};
+use crate::workspace::{TabGroupId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,6 +45,16 @@ pub struct TabMeta {
     pub target: PageTarget,
     pub title: String,
     pub pinned: bool,
+    /// Shared Zen Essential tab displayed as a compact icon tile across ALL Workspaces.
+    /// Always lazy-initialized on first click (0 MB WebView2 at startup).
+    #[serde(default)]
+    pub essential: bool,
+    /// Workspace (Space) owning this tab (ignored when `essential == true`).
+    #[serde(default)]
+    pub workspace_id: WorkspaceId,
+    /// Optional Chrome-style collapsible Tab Group membership.
+    #[serde(default)]
+    pub group_id: Option<TabGroupId>,
     pub memory_state: TabMemoryState,
     pub scroll_y: u32,
     /// Monotonic seconds elapsed since process start when this tab was last active.
@@ -52,6 +63,9 @@ pub struct TabMeta {
     /// True while WebView2 reports audio/video playback in this tab (exempt from auto-sleep).
     #[serde(skip)]
     pub is_audible: bool,
+    /// True when the user muted this tab's audio output.
+    #[serde(skip)]
+    pub is_muted: bool,
     /// True while this tab has an active file download (exempt from auto-sleep).
     #[serde(skip)]
     pub has_active_download: bool,
@@ -70,10 +84,14 @@ impl TabMeta {
             target,
             title,
             pinned: false,
+            essential: false,
+            workspace_id: WorkspaceId::DEFAULT,
+            group_id: None,
             memory_state: TabMemoryState::Discarded,
             scroll_y: 0,
             last_active_secs: 0,
             is_audible: false,
+            is_muted: false,
             has_active_download: false,
             crashed: false,
         }
@@ -113,7 +131,7 @@ impl TabMeta {
     /// Returns `true` when this tab is protected from automatic suspension/discarding.
     #[must_use]
     pub const fn is_protected_from_sleep(&self) -> bool {
-        self.pinned || self.is_audible || self.has_active_download
+        self.pinned || self.essential || self.is_audible || self.has_active_download
     }
 }
 
@@ -148,12 +166,28 @@ pub fn evaluate_suspension_with_pressure(
     policy: SuspensionPolicy,
     total_ram_mb: u64,
 ) -> Vec<SuspensionAction> {
+    let visible = active_tab_id.as_slice();
+    evaluate_suspension_for_visible(tabs, visible, now_secs, policy, total_ram_mb)
+}
+
+/// Evaluates suspension while protecting every visible pane in `visible_tab_ids` (e.g. both Split View panes).
+#[must_use]
+pub fn evaluate_suspension_for_visible(
+    tabs: &[TabMeta],
+    visible_tab_ids: &[TabId],
+    now_secs: u64,
+    policy: SuspensionPolicy,
+    total_ram_mb: u64,
+) -> Vec<SuspensionAction> {
     let mut actions = Vec::new();
     let mut discarded_ids = Vec::new();
 
     // Stage 1 & Stage 2: time-based soft sleep and discard.
     for tab in tabs {
-        if Some(tab.id) == active_tab_id || tab.is_protected_from_sleep() || !tab.target.is_web() {
+        if visible_tab_ids.contains(&tab.id)
+            || tab.is_protected_from_sleep()
+            || !tab.target.is_web()
+        {
             continue;
         }
 
@@ -202,7 +236,7 @@ pub fn evaluate_suspension_with_pressure(
         let mut candidates: Vec<&TabMeta> = tabs
             .iter()
             .filter(|t| {
-                Some(t.id) != active_tab_id
+                !visible_tab_ids.contains(&t.id)
                     && t.target.is_web()
                     && !t.is_protected_from_sleep()
                     && t.memory_state != TabMemoryState::Discarded
