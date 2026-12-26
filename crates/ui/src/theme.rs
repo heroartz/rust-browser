@@ -108,7 +108,12 @@ impl GeistPalette {
 
 /// Flat surface container style with optional 1px hairline border and corner radius.
 #[must_use]
-pub fn box_style(bg: Color, border_color: Color, border_width: f32, radius: f32) -> container::Style {
+pub fn box_style(
+    bg: Color,
+    border_color: Color,
+    border_width: f32,
+    radius: f32,
+) -> container::Style {
     container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
@@ -159,13 +164,26 @@ pub fn tab_button_style(
     status: button::Status,
 ) -> button::Style {
     let (bg, fg, border_width, border_color) = if is_active {
-        (palette.bg_elevated, palette.text_primary, 1.0, palette.border_strong)
+        (
+            palette.bg_elevated,
+            palette.text_primary,
+            1.0,
+            palette.border_strong,
+        )
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => {
-                (palette.bg_hover, palette.text_primary, 0.0, Color::TRANSPARENT)
-            }
-            _ => (Color::TRANSPARENT, palette.text_secondary, 0.0, Color::TRANSPARENT),
+            button::Status::Hovered | button::Status::Pressed => (
+                palette.bg_hover,
+                palette.text_primary,
+                0.0,
+                Color::TRANSPARENT,
+            ),
+            _ => (
+                Color::TRANSPARENT,
+                palette.text_secondary,
+                0.0,
+                Color::TRANSPARENT,
+            ),
         }
     };
     button::Style {
@@ -237,9 +255,11 @@ pub fn pill_button_style(
         (palette.accent_blue, Color::WHITE, palette.accent_blue)
     } else {
         match status {
-            button::Status::Hovered | button::Status::Pressed => {
-                (palette.bg_elevated, palette.text_primary, palette.border_strong)
-            }
+            button::Status::Hovered | button::Status::Pressed => (
+                palette.bg_elevated,
+                palette.text_primary,
+                palette.border_strong,
+            ),
             _ => (palette.bg_hover, palette.text_primary, palette.border),
         }
     };
@@ -338,10 +358,14 @@ pub fn toggle_switch(
         palette.text_secondary
     };
 
-    let thumb = container(Space::new().width(Length::Fixed(14.0)).height(Length::Fixed(14.0)))
-        .width(Length::Fixed(14.0))
-        .height(Length::Fixed(14.0))
-        .style(move |_| box_style(thumb_color, Color::TRANSPARENT, 0.0, 999.0));
+    let thumb = container(
+        Space::new()
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0)),
+    )
+    .width(Length::Fixed(14.0))
+    .height(Length::Fixed(14.0))
+    .style(move |_| box_style(thumb_color, Color::TRANSPARENT, 0.0, 999.0));
 
     let inner = if is_on {
         row![Space::new().width(Length::Fill), thumb]

@@ -10,8 +10,7 @@ use crate::theme::{
 use iced::widget::{Id, Space, button, column, container, mouse_area, row, text, text_input};
 use iced::{Alignment, Color, Element, Length, Padding};
 use velo_core::{
-    Bookmark, HistoryEntry, PageTarget, SearchEngine, TabId, TabMemoryState, TabMeta,
-    resolve_input,
+    Bookmark, HistoryEntry, PageTarget, SearchEngine, TabId, TabMemoryState, TabMeta, resolve_input,
 };
 
 /// Widget ID used to focus the command palette input immediately when opened.
@@ -413,8 +412,12 @@ pub fn view<'a>(
 
     container(
         column![
-            mouse_area(Space::new().width(Length::Fill).height(Length::Fixed(slide_top)))
-                .on_press(Message::EscapePressed),
+            mouse_area(
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(slide_top))
+            )
+            .on_press(Message::EscapePressed),
             row![
                 mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
                     .on_press(Message::EscapePressed),

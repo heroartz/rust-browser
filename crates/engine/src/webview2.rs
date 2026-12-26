@@ -32,14 +32,16 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2DownloadOperation,
-    ICoreWebView2Environment, ICoreWebView2Settings4, ICoreWebView2Settings5,
-    ICoreWebView2Settings6,
+    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2Controller,
+    ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Profile2,
+    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
-    FocusChangedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+    DownloadStartingEventHandler, FocusChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NewWindowRequestedEventHandler,
+    ProcessFailedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
     TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
@@ -70,11 +72,20 @@ thread_local! {
 
 /// Builds the clean, driver-safe Chromium/Edge WebView2 command-line arguments:
 /// - Preserves Windows' native DirectComposition + ANGLE D3D11 GPU pipeline (zero page load hangs)
-/// - Disables only background bloat/telemetry (`SpareRendererForSitePerProcess`, `BackForwardCache`, etc.)
-fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
-    let limit = renderer_process_limit.clamp(1, 8);
+/// - Disables background bloat, telemetry, and speculative prerender/prefetch RAM overhead
+fn build_low_ram_browser_args(renderer_process_limit: u32, eco_mode: bool) -> String {
+    let limit = if eco_mode {
+        1
+    } else {
+        renderer_process_limit.clamp(1, 8)
+    };
+    let disk_cache_arg = if eco_mode {
+        " --disk-cache-size=33554432"
+    } else {
+        ""
+    };
     format!(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache \
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache,Prerender2 \
          --process-per-site \
          --renderer-process-limit={limit} \
          --disable-background-networking \
@@ -88,7 +99,7 @@ fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
          --disable-breakpad \
          --disable-print-preview \
          --disable-speech-api \
-         --no-first-run"
+         --no-first-run{disk_cache_arg}"
     )
 }
 
@@ -162,7 +173,8 @@ impl WebView2Engine {
             "Initializing low-RAM WebView2 child HWND instance"
         );
 
-        let browser_args = build_low_ram_browser_args(config.renderer_process_limit);
+        let browser_args =
+            build_low_ram_browser_args(config.renderer_process_limit, config.eco_mode);
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(&config.initial_url)
@@ -187,6 +199,14 @@ impl WebView2Engine {
 
             let nav_cb = Arc::clone(&cb);
             builder = builder.with_navigation_handler(move |url| {
+                // Security: block external web pages from navigating into Velo's internal schemes.
+                let lower = url.trim().to_ascii_lowercase();
+                if lower.starts_with("velo://")
+                    || lower.starts_with("app://")
+                    || lower.starts_with("chrome://")
+                {
+                    return false;
+                }
                 if !url.is_empty() && url != "about:blank" {
                     nav_cb(EngineEvent::UrlChanged(url));
                 }
@@ -288,12 +308,7 @@ impl WebView2Engine {
     pub fn hard_reload(&self) -> EngineResult<()> {
         let core = self.core_webview2();
         // SAFETY: Valid COM pointer on UI thread.
-        let _ = unsafe {
-            core.ExecuteScript(
-                w!("window.location.reload()"),
-                None,
-            )
-        };
+        let _ = unsafe { core.ExecuteScript(w!("window.location.reload()"), None) };
         self.reload()
     }
 
@@ -310,12 +325,37 @@ impl WebView2Engine {
                     true
                 }
                 Err(err) => {
-                    debug!(?err, download_id, "ICoreWebView2DownloadOperation::Cancel failed");
+                    debug!(
+                        ?err,
+                        download_id, "ICoreWebView2DownloadOperation::Cancel failed"
+                    );
                     false
                 }
             }
         } else {
             false
+        }
+    }
+
+    /// Clears all WebView2 profile browsing data (cookies, cache, DOM storage) via `ICoreWebView2Profile2`.
+    pub fn clear_browsing_data_all(&self) {
+        let Ok(core13): Result<ICoreWebView2_13, _> = self.core_webview2().cast() else {
+            return;
+        };
+        // SAFETY: Valid `ICoreWebView2_13` pointer on UI thread.
+        let Ok(profile) = (unsafe { core13.Profile() }) else {
+            return;
+        };
+        let Ok(profile2): Result<ICoreWebView2Profile2, _> = profile.cast() else {
+            return;
+        };
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|hr| {
+            debug!(?hr, "WebView2 ClearBrowsingDataAll completed");
+            Ok(())
+        }));
+        // SAFETY: Valid `ICoreWebView2Profile2` COM interface on UI thread.
+        unsafe {
+            let _ = profile2.ClearBrowsingDataAll(&handler);
         }
     }
 
@@ -457,9 +497,8 @@ impl WebView2Engine {
                 return Ok(());
             }
 
-            let request = match unsafe { args.Request() } {
-                Ok(r) => r,
-                Err(_) => return Ok(()),
+            let Ok(request) = (unsafe { args.Request() }) else {
+                return Ok(());
             };
 
             let mut uri_pwstr = PWSTR::null();
@@ -467,6 +506,11 @@ impl WebView2Engine {
                 return Ok(());
             }
             let req_url = take_pwstr(uri_pwstr);
+
+            // Bypass internal/non-network schemes BEFORE touching COM `Source()` or adblock engine.
+            if velo_adblock::should_bypass_scheme(&req_url) {
+                return Ok(());
+            }
 
             let source_url = webview
                 .and_then(|wv| {
@@ -687,7 +731,7 @@ impl WebView2Engine {
         }
 
         // Sync HTML5 video fullscreen (e.g. YouTube) to native Windows borderless fullscreen.
-        let fs_cb = on_event;
+        let fs_cb = Arc::clone(&on_event);
         let fs_handler =
             ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _args| {
                 if let Some(wv) = wv {
@@ -709,6 +753,72 @@ impl WebView2Engine {
                 "Failed to register WebView2 ContainsFullScreenElementChanged handler"
             );
         }
+
+        // Track active audio/video playback so audible tabs are NEVER auto-suspended or discarded.
+        if let Ok(core8) = core.cast::<ICoreWebView2_8>() {
+            let audio_cb = Arc::clone(&on_event);
+            let audio_handler =
+                IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |wv, _args| {
+                    if let Some(wv) = wv
+                        && let Ok(wv8) = wv.cast::<ICoreWebView2_8>()
+                    {
+                        let mut playing = windows_core::BOOL(0);
+                        // SAFETY: Valid `ICoreWebView2_8` pointer on UI thread.
+                        if unsafe { wv8.IsDocumentPlayingAudio(&raw mut playing) }.is_ok() {
+                            audio_cb(EngineEvent::AudibleChanged(playing.as_bool()));
+                        }
+                    }
+                    Ok(())
+                }));
+            let mut audio_token = 0_i64;
+            // SAFETY: Valid `ICoreWebView2_8` pointer on UI thread.
+            let _ = unsafe {
+                core8.add_IsDocumentPlayingAudioChanged(&audio_handler, &raw mut audio_token)
+            };
+        }
+
+        // Recover gracefully if a tab's WebView2 renderer or GPU process crashes.
+        let crash_cb = Arc::clone(&on_event);
+        let crash_handler = ProcessFailedEventHandler::create(Box::new(move |_wv, _args| {
+            crash_cb(EngineEvent::ProcessFailed);
+            Ok(())
+        }));
+        let mut crash_token = 0_i64;
+        // SAFETY: Valid `ICoreWebView2` pointer on UI thread.
+        let _ = unsafe { core.add_ProcessFailed(&crash_handler, &raw mut crash_token) };
+
+        // Route middle-click / `target="_blank"` popups cleanly into a Velo tab instead of Edge popup.
+        let new_tab_cb = on_event;
+        let new_window_handler =
+            NewWindowRequestedEventHandler::create(Box::new(move |_wv, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut uri_pwstr = PWSTR::null();
+                // SAFETY: Valid COM args pointer on UI thread.
+                let uri = if unsafe { args.Uri(&raw mut uri_pwstr) }.is_ok() {
+                    take_pwstr(uri_pwstr)
+                } else {
+                    String::new()
+                };
+                let lower = uri.trim().to_ascii_lowercase();
+                // Always suppress raw Edge popup windows; only open safe http(s) URLs in a Velo tab.
+                unsafe {
+                    let _ = args.SetHandled(true);
+                }
+                if lower.starts_with("https://") || lower.starts_with("http://") {
+                    // Middle-click / Ctrl-click opens in background; standard target="_blank" in foreground.
+                    let background = key_is_down(VK_CONTROL.0);
+                    new_tab_cb(EngineEvent::NewTabRequested {
+                        url: uri,
+                        background,
+                    });
+                }
+                Ok(())
+            }));
+        let mut new_win_token = 0_i64;
+        // SAFETY: Valid `ICoreWebView2` pointer on UI thread.
+        let _ = unsafe { core.add_NewWindowRequested(&new_window_handler, &raw mut new_win_token) };
     }
 }
 

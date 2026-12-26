@@ -11,7 +11,7 @@ members = [
 default-members = ["crates/ui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -32,10 +32,15 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
@@ -80,6 +85,13 @@ missing_panics_doc = "allow"
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+similar_names = "allow"
+too_many_arguments = "allow"
 
 # Optimize both workspace crates (opt-level = 2) and external dependencies (opt-level = 3)
 # even in `dev` builds so `cargo run` hits full 120 FPS with fast incremental compiles.

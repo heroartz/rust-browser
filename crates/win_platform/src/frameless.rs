@@ -7,9 +7,11 @@
 //! - **Windows 11 Snap Layouts** flyout on hovering the Maximize button (`HTMAXBUTTON`)
 //! - Synchronous `WM_SIZE` & `WM_MOVE` callbacks for zero-lag child WebView2 sync
 
+use crate::system::clamp_window_bounds_to_monitor;
 use crate::{PlatformError, PlatformResult};
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -18,18 +20,21 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_TOP, IsZoomed, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_DPICHANGED, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IsIconic, IsZoomed, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
+    SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    WINDOWPLACEMENT, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_MOVE, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const SUBCLASS_ID: usize = 0x5645_4C4F; // "VELO"
 const STANDARD_DPI: u32 = 96;
+/// Minimum interval between coalesced `WM_SIZE` / `WM_MOVE` WebView2 updates during live drags.
+const DRAG_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Logical (96-DPI) layout metrics for both `ZenSidebar`, `ClassicTop`, and `Fullscreen` modes.
 #[derive(Debug, Clone, Copy)]
@@ -101,8 +106,9 @@ impl ClientGeometry {
     /// Physical rectangle for the WebView2 viewport.
     #[must_use]
     pub const fn viewport_rect(self) -> RECT {
-        let left =
-            self.sidebar_width_physical + self.frame_padding_physical + self.panel_left_inset_physical;
+        let left = self.sidebar_width_physical
+            + self.frame_padding_physical
+            + self.panel_left_inset_physical;
         let top = if self.viewport_top_physical < self.height {
             self.viewport_top_physical
         } else {
@@ -135,6 +141,9 @@ struct SubclassState {
     on_resize: Option<ResizeCallback>,
     on_move: Option<MoveCallback>,
     saved_before_fullscreen: Option<SavedFullscreenState>,
+    last_viewport_rect: Option<RECT>,
+    last_resize_dispatch: Option<Instant>,
+    last_move_dispatch: Option<Instant>,
 }
 
 thread_local! {
@@ -317,6 +326,84 @@ pub fn focus_window(hwnd: HWND) {
     }
 }
 
+/// Restores the window if minimized and brings it to the foreground (single-instance activation).
+pub fn bring_window_to_foreground(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    // SAFETY: Valid HWND on the UI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// Returns `true` when this window is currently minimized (`IsIconic`).
+#[must_use]
+pub fn is_window_minimized(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: Valid HWND.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// Returns `true` when this window is currently the active foreground window.
+#[must_use]
+pub fn is_window_focused(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: Read-only Win32 query.
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Reads the normal (restored) window bounds and maximize state for session persistence.
+#[must_use]
+pub fn get_window_bounds(hwnd: HWND) -> Option<(i32, i32, u32, u32, bool)> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..WINDOWPLACEMENT::default()
+    };
+    // SAFETY: Valid HWND and initialized `WINDOWPLACEMENT::length`.
+    unsafe { GetWindowPlacement(hwnd, &raw mut wp).ok()? };
+    let r = wp.rcNormalPosition;
+    let width = (r.right - r.left).max(760) as u32;
+    let height = (r.bottom - r.top).max(480) as u32;
+    let maximized = is_window_maximized(hwnd);
+    Some((r.left, r.top, width, height, maximized))
+}
+
+/// Restores saved window position/size onto the nearest connected monitor work-area
+/// (guaranteeing the window never opens off-screen after unplugging an external display).
+pub fn restore_window_bounds(hwnd: HWND, x: i32, y: i32, width: u32, height: u32, maximized: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let (cx, cy, cw, ch) = clamp_window_bounds_to_monitor(x, y, width, height);
+    // SAFETY: Valid HWND on the UI thread.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            cx,
+            cy,
+            cw as i32,
+            ch as i32,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+        if maximized {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+    }
+}
+
 /// Installs the frameless Win32 subclass on `hwnd`, ensuring native resize,
 /// Aero Snap, Windows 11 Snap Layouts, and accurate maximize/fullscreen bounds.
 pub fn install_frameless_subclass(
@@ -333,6 +420,9 @@ pub fn install_frameless_subclass(
         on_resize,
         on_move: None,
         saved_before_fullscreen: None,
+        last_viewport_rect: None,
+        last_resize_dispatch: None,
+        last_move_dispatch: None,
     });
     let state_ptr = Box::into_raw(state);
 
@@ -481,8 +571,12 @@ unsafe extern "system" fn frameless_wnd_proc(
                 } else {
                     SC_MAXIMIZE
                 };
-                let _ =
-                    SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(cmd as usize)), Some(LPARAM(0)));
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SYSCOMMAND,
+                    Some(WPARAM(cmd as usize)),
+                    Some(LPARAM(0)),
+                );
             }
             return LRESULT(0);
         }
@@ -492,7 +586,13 @@ unsafe extern "system" fn frameless_wnd_proc(
             if !state_ptr.is_null() {
                 // SAFETY: `state_ptr` is alive until `WM_NCDESTROY`.
                 unsafe {
-                    if let Some(cb) = &(*state_ptr).on_move {
+                    let state = &mut *state_ptr;
+                    let now = Instant::now();
+                    let due = state
+                        .last_move_dispatch
+                        .is_none_or(|t| now.saturating_duration_since(t) >= DRAG_COALESCE_INTERVAL);
+                    if due && let Some(cb) = &state.on_move {
+                        state.last_move_dispatch = Some(now);
                         cb();
                     }
                 }
@@ -505,10 +605,44 @@ unsafe extern "system" fn frameless_wnd_proc(
             if !state_ptr.is_null() {
                 // SAFETY: `state_ptr` is alive until `WM_NCDESTROY`.
                 unsafe {
-                    let state = &*state_ptr;
-                    if let (Some(cb), Ok(geom)) = (&state.on_resize, client_geometry(hwnd, state.metrics))
+                    let state = &mut *state_ptr;
+                    if let (Some(cb), Ok(geom)) =
+                        (&state.on_resize, client_geometry(hwnd, state.metrics))
                     {
+                        let rect = geom.viewport_rect();
+                        let changed = state.last_viewport_rect != Some(rect);
+                        let now = Instant::now();
+                        let due = msg == WM_DPICHANGED
+                            || state.last_resize_dispatch.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= DRAG_COALESCE_INTERVAL
+                            });
+                        if changed && due {
+                            state.last_viewport_rect = Some(rect);
+                            state.last_resize_dispatch = Some(now);
+                            cb(geom);
+                        }
+                    }
+                }
+            }
+            return res;
+        }
+
+        WM_EXITSIZEMOVE => {
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if !state_ptr.is_null() {
+                // SAFETY: Final exact flush after interactive window move/resize finishes.
+                unsafe {
+                    let state = &mut *state_ptr;
+                    if let (Some(cb), Ok(geom)) =
+                        (&state.on_resize, client_geometry(hwnd, state.metrics))
+                    {
+                        state.last_viewport_rect = Some(geom.viewport_rect());
+                        state.last_resize_dispatch = Some(Instant::now());
                         cb(geom);
+                    }
+                    if let Some(cb) = &state.on_move {
+                        state.last_move_dispatch = Some(Instant::now());
+                        cb();
                     }
                 }
             }

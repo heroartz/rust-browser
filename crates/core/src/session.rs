@@ -100,7 +100,11 @@ impl DetectedBrowserProfile {
     pub fn label(&self) -> String {
         match &self.google_email {
             Some(mail) if !mail.is_empty() => {
-                format!("{} · {} ({mail})", self.browser.display_name(), self.display_name)
+                format!(
+                    "{} · {} ({mail})",
+                    self.browser.display_name(),
+                    self.display_name
+                )
             }
             _ => format!("{} · {}", self.browser.display_name(), self.display_name),
         }

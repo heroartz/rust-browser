@@ -279,7 +279,9 @@ impl FpsMeter {
                 let d_total = total_frames.saturating_sub(prev_total);
                 let d_dropped = dropped_frames.saturating_sub(prev_dropped);
                 let delivered = d_total.saturating_sub(d_dropped);
-                let measured = (delivered as f64 / elapsed).round().clamp(0.0, f64::from(refresh_hz)) as u32;
+                let measured = (delivered as f64 / elapsed)
+                    .round()
+                    .clamp(0.0, f64::from(refresh_hz)) as u32;
                 self.displayed_fps = if measured == 0 { refresh_hz } else { measured };
                 self.last_dwm = Some((now, total_frames, dropped_frames));
                 self.last_publish = now;
@@ -309,6 +311,8 @@ impl FpsMeter {
 /// Consolidated micro-animation controller for the entire Velo chrome.
 #[derive(Debug)]
 pub struct UiAnimations {
+    /// When `true` (Eco / Low-Hardware mode), transitions snap immediately (0 `window::frames()`).
+    pub reduced_motion: bool,
     /// Command palette (`Ctrl+K`) open/close 140ms fade + vertical `-8px -> 0px` slide.
     pub palette: Tween,
     /// Address bar focus 100ms border/surface highlight.
@@ -334,6 +338,7 @@ pub struct UiAnimations {
 impl Default for UiAnimations {
     fn default() -> Self {
         Self {
+            reduced_motion: false,
             palette: Tween::settled(0.0),
             address_focus: Tween::settled(0.0),
             tab_enter: None,
@@ -349,9 +354,27 @@ impl Default for UiAnimations {
 }
 
 impl UiAnimations {
+    /// Enables or disables reduced-motion (Eco mode). When enabled, all running tweens settle immediately.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.palette = Tween::settled(self.palette.to);
+            self.address_focus = Tween::settled(self.address_focus.to);
+            self.tab_enter = None;
+            self.tab_activate = None;
+            self.tab_hovers.clear();
+            self.closing_tabs.clear();
+            self.panel_open = Tween::settled(1.0);
+            self.settings_section = Tween::settled(1.0);
+        }
+    }
+
     /// Returns `true` ONLY when at least one micro-animation requires frame ticks.
     #[must_use]
     pub fn is_active(&self) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
         self.palette.is_active()
             || self.address_focus.is_active()
             || self.tab_enter.as_ref().is_some_and(|(_, t)| t.is_active())
@@ -367,42 +390,77 @@ impl UiAnimations {
     }
 
     pub fn open_palette(&mut self, now: Instant) {
+        if self.reduced_motion {
+            self.palette = Tween::settled(1.0);
+            return;
+        }
         self.palette = Tween::settled(0.0);
         self.palette.animate_to(1.0, 140, now);
     }
 
     pub fn close_palette(&mut self, now: Instant) {
+        if self.reduced_motion {
+            self.palette = Tween::settled(0.0);
+            return;
+        }
         self.palette.animate_to(0.0, 110, now);
     }
 
     pub fn set_address_focused(&mut self, focused: bool, now: Instant) {
-        self.address_focus
-            .animate_to(if focused { 1.0 } else { 0.0 }, 100, now);
+        let target = if focused { 1.0 } else { 0.0 };
+        if self.reduced_motion {
+            self.address_focus = Tween::settled(target);
+            return;
+        }
+        self.address_focus.animate_to(target, 100, now);
     }
 
     pub fn trigger_tab_enter(&mut self, tab_id: TabId, now: Instant) {
+        if self.reduced_motion {
+            self.tab_enter = None;
+            return;
+        }
         let mut tween = Tween::settled(0.0);
         tween.animate_to(1.0, 135, now);
         self.tab_enter = Some((tab_id, tween));
     }
 
     pub fn trigger_tab_activate(&mut self, tab_id: TabId, now: Instant) {
+        if self.reduced_motion {
+            self.tab_activate = None;
+            return;
+        }
         let mut tween = Tween::settled(0.0);
         tween.animate_to(1.0, 120, now);
         self.tab_activate = Some((tab_id, tween));
     }
 
     pub fn trigger_panel_open(&mut self, now: Instant) {
+        if self.reduced_motion {
+            self.panel_open = Tween::settled(1.0);
+            return;
+        }
         self.panel_open = Tween::settled(0.0);
         self.panel_open.animate_to(1.0, 125, now);
     }
 
     pub fn trigger_settings_section(&mut self, now: Instant) {
+        if self.reduced_motion {
+            self.settings_section = Tween::settled(1.0);
+            return;
+        }
         self.settings_section = Tween::settled(0.0);
         self.settings_section.animate_to(1.0, 115, now);
     }
 
     pub fn set_tab_hovered(&mut self, next: Option<TabId>, now: Instant) {
+        if self.reduced_motion {
+            self.tab_hovers.clear();
+            if let Some(id) = next {
+                self.tab_hovers.push((id, Tween::settled(1.0)));
+            }
+            return;
+        }
         for (id, tween) in &mut self.tab_hovers {
             if Some(*id) == next {
                 tween.animate_to(1.0, 95, now);
@@ -420,8 +478,16 @@ impl UiAnimations {
     }
 
     pub fn trigger_tab_close(&mut self, tab: TabMeta, index: usize, now: Instant) {
+        if self.reduced_motion {
+            self.closing_tabs.clear();
+            return;
+        }
         let closed_id = tab.id;
-        if self.tab_enter.as_ref().is_some_and(|(id, _)| *id == closed_id) {
+        if self
+            .tab_enter
+            .as_ref()
+            .is_some_and(|(id, _)| *id == closed_id)
+        {
             self.tab_enter = None;
         }
         self.tab_hovers.retain(|(id, _)| *id != closed_id);

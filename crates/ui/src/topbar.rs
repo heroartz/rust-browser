@@ -69,10 +69,14 @@ pub const fn fullscreen_titlebar_metrics() -> TitlebarMetrics {
 /// Renders the calm 30px Zen top drag strip above the right-side viewport:
 /// pure `HTCAPTION` drag area with a subtle centered pill handle + `[— □ ×]` on the right.
 pub fn view_strip(palette: GeistPalette) -> Element<'static, Message> {
-    let grab_pill = container(Space::new().width(Length::Fixed(38.0)).height(Length::Fixed(3.0)))
-        .width(Length::Fixed(38.0))
-        .height(Length::Fixed(3.0))
-        .style(move |_| box_style(palette.border_strong, Color::TRANSPARENT, 0.0, 999.0));
+    let grab_pill = container(
+        Space::new()
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(3.0)),
+    )
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(3.0))
+    .style(move |_| box_style(palette.border_strong, Color::TRANSPARENT, 0.0, 999.0));
 
     let window_controls = row![
         window_control_btn(Icon::Minimize, Message::Minimize, false, palette),
@@ -99,10 +103,7 @@ pub fn view_strip(palette: GeistPalette) -> Element<'static, Message> {
 
 /// Renders the `2px` smooth top loading progress bar right at the top edge of the viewport.
 #[must_use]
-pub fn progress_bar<'a>(
-    palette: GeistPalette,
-    loading: &LoadingBarState,
-) -> Element<'a, Message> {
+pub fn progress_bar<'a>(palette: GeistPalette, loading: &LoadingBarState) -> Element<'a, Message> {
     if !loading.is_visible() {
         return container(Space::new().width(Length::Fill).height(Length::Fixed(2.0)))
             .width(Length::Fill)
@@ -169,17 +170,32 @@ fn window_control_btn(
 /// - Left: optional minimal single-line update badge (non-intrusive, dismissible)
 /// - Right: live Total RAM (browser + all WebView2 children), App RAM (`velo.exe`), and DWM FPS
 #[must_use]
-pub fn status_bar<'a>(
+pub fn status_bar(
     palette: GeistPalette,
     show_metrics: bool,
     total_ram_mb: u64,
     app_ram_mb: u64,
     fps: u32,
-    update_version: Option<&'a str>,
-) -> Element<'a, Message> {
+    eco_active: bool,
+    update_version: Option<&str>,
+    update_can_install: bool,
+    update_installing: bool,
+) -> Element<'_, Message> {
     let mut bar_row = row![].height(Length::Fill).align_y(Alignment::Center);
 
     if let Some(version) = update_version {
+        let action_label = if update_installing {
+            "Verifying..."
+        } else if update_can_install {
+            "Install"
+        } else {
+            "Download"
+        };
+        let action_msg = if update_can_install {
+            Message::InstallVerifiedUpdate
+        } else {
+            Message::OpenUpdateDownload
+        };
         let update_pill = row![
             icons::view(Icon::Upload, 11.0, palette.accent_blue),
             text(format!("v{version} available"))
@@ -187,13 +203,13 @@ pub fn status_bar<'a>(
                 .font(FONT_MONO)
                 .color(palette.text_primary),
             button(
-                text("Download")
+                text(action_label)
                     .size(10.5)
                     .font(FONT_MONO)
                     .color(palette.accent_blue),
             )
             .padding([1, 6])
-            .on_press(Message::OpenUpdateDownload)
+            .on_press(action_msg)
             .style(move |_, status| icon_button_style(palette, status)),
             button(icons::view(Icon::Close, 9.5, palette.text_secondary))
                 .padding([2, 4])
@@ -222,36 +238,55 @@ pub fn status_bar<'a>(
             format!("{fps} FPS")
         };
 
-        let badge = button(
-            row![
-                icons::view(Icon::Cpu, 11.5, palette.text_secondary),
+        let mut metrics_row = row![icons::view(Icon::Cpu, 11.5, palette.text_secondary)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if eco_active {
+            metrics_row = metrics_row
+                .push(
+                    text("ECO")
+                        .size(10.5)
+                        .font(FONT_MONO)
+                        .color(palette.accent_blue),
+                )
+                .push(
+                    text("·")
+                        .size(11)
+                        .font(FONT_MONO)
+                        .color(palette.border_strong),
+                );
+        }
+        metrics_row = metrics_row
+            .push(
                 text(format!("Total {total_ram_mb} MB"))
                     .size(11)
                     .font(FONT_MONO)
                     .color(palette.text_primary),
+            )
+            .push(
                 text("·")
                     .size(11)
                     .font(FONT_MONO)
                     .color(palette.border_strong),
+            )
+            .push(
                 text(format!("App {app_ram_mb} MB"))
                     .size(11)
                     .font(FONT_MONO)
                     .color(palette.text_secondary),
+            )
+            .push(
                 text("·")
                     .size(11)
                     .font(FONT_MONO)
                     .color(palette.border_strong),
-                text(fps_label)
-                    .size(11)
-                    .font(FONT_MONO)
-                    .color(fps_color),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([2, 8])
-        .on_press(Message::NavigateCurrent(String::from("velo://about")))
-        .style(move |_, status| icon_button_style(palette, status));
+            )
+            .push(text(fps_label).size(11).font(FONT_MONO).color(fps_color));
+
+        let badge = button(metrics_row)
+            .padding([2, 8])
+            .on_press(Message::NavigateCurrent(String::from("velo://about")))
+            .style(move |_, status| icon_button_style(palette, status));
 
         bar_row = bar_row.push(badge);
     }

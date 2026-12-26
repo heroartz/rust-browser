@@ -155,12 +155,15 @@ pub fn view<'a>(
     // -------------------------------------------------------------------------
     // Left 240px Chrome-style Navigation Rail
     // -------------------------------------------------------------------------
-    let mut sidebar = column![].spacing(4).width(Length::Fixed(236.0)).padding(Padding {
-        top: 16.0,
-        right: 12.0,
-        bottom: 16.0,
-        left: 12.0,
-    });
+    let mut sidebar = column![]
+        .spacing(4)
+        .width(Length::Fixed(236.0))
+        .padding(Padding {
+            top: 16.0,
+            right: 12.0,
+            bottom: 16.0,
+            left: 12.0,
+        });
 
     for (kind, label, ic) in HistoryFilter::ALL_TABS {
         sidebar = sidebar.push(filter_nav_pill(kind, label, ic, filter == kind, palette));
@@ -214,10 +217,14 @@ pub fn view<'a>(
                     .font(FONT_SANS)
                     .color(palette.text_secondary),
                 Space::new().height(Length::Fixed(6.0)),
-                button(text("Import History from Chrome").size(12.5).font(FONT_SANS))
-                    .padding([7, 14])
-                    .on_press(Message::OpenImportSettings)
-                    .style(move |_, status| pill_button_style(palette, true, status)),
+                button(
+                    text("Import History from Chrome")
+                        .size(12.5)
+                        .font(FONT_SANS)
+                )
+                .padding([7, 14])
+                .on_press(Message::OpenImportSettings)
+                .style(move |_, status| pill_button_style(palette, true, status)),
             ]
             .spacing(8)
             .align_x(Alignment::Center)
@@ -339,12 +346,12 @@ fn history_group_card<'a>(
         .into()
 }
 
-fn history_item_row<'a>(
-    entry: &'a HistoryEntry,
+fn history_item_row(
+    entry: &HistoryEntry,
     now_unix: i64,
     show_visit_badge: bool,
     palette: GeistPalette,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
     let host = short_host(&entry.url);
     let badge_letter = host
         .chars()
@@ -423,11 +430,15 @@ fn history_item_row<'a>(
         .style(move |_, status| palette_row_style(palette, false, status));
 
     let new_tab_btn = button(
-        container(icons::view(Icon::ExternalLink, 12.5, palette.text_secondary))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
+        container(icons::view(
+            Icon::ExternalLink,
+            12.5,
+            palette.text_secondary,
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fixed(28.0))
     .height(Length::Fixed(28.0))
@@ -485,14 +496,11 @@ fn filter_nav_pill(
     button(
         row![
             icons::view(ic, 14.5, fg),
-            text(label)
-                .size(13)
-                .font(FONT_SANS)
-                .color(if selected {
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                }),
+            text(label).size(13).font(FONT_SANS).color(if selected {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            }),
         ]
         .spacing(11)
         .align_y(Alignment::Center)
@@ -538,14 +546,11 @@ fn sidebar_action_row(
     button(
         row![
             icons::view(ic, 14.0, tint),
-            text(label)
-                .size(12.5)
-                .font(FONT_SANS)
-                .color(if danger {
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                }),
+            text(label).size(12.5).font(FONT_SANS).color(if danger {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            }),
         ]
         .spacing(11)
         .align_y(Alignment::Center)

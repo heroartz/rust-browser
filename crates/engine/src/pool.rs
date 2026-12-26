@@ -31,6 +31,7 @@ pub struct WebView2Pool {
     user_data_dir: PathBuf,
     devtools_enabled: bool,
     renderer_process_limit: u32,
+    eco_mode: bool,
     shared_env: Option<ICoreWebView2Environment>,
     browser_pid: Option<u32>,
     instances: HashMap<TabId, WebView2Engine>,
@@ -45,6 +46,7 @@ impl WebView2Pool {
         user_data_dir: PathBuf,
         devtools_enabled: bool,
         renderer_process_limit: u32,
+        eco_mode: bool,
         adblock: Arc<AdblockEngine>,
         on_event: TabEventCallback,
     ) -> Self {
@@ -53,6 +55,7 @@ impl WebView2Pool {
             user_data_dir,
             devtools_enabled,
             renderer_process_limit,
+            eco_mode,
             shared_env: None,
             browser_pid: None,
             instances: HashMap::new(),
@@ -91,15 +94,13 @@ impl WebView2Pool {
             devtools_enabled: self.devtools_enabled,
             initially_visible: true,
             renderer_process_limit: self.renderer_process_limit,
+            eco_mode: self.eco_mode,
             adblock: Some(Arc::clone(&self.adblock)),
             on_event: Some(tab_cb),
         };
 
-        let engine = WebView2Engine::attach_child(
-            self.parent_hwnd,
-            &config,
-            self.shared_env.clone(),
-        )?;
+        let engine =
+            WebView2Engine::attach_child(self.parent_hwnd, &config, self.shared_env.clone())?;
 
         if self.shared_env.is_none() {
             self.shared_env = Some(engine.environment());
@@ -138,7 +139,11 @@ impl WebView2Pool {
                 active_controller = Some(engine.controller());
             } else {
                 if let Err(err) = engine.set_visible(false) {
-                    debug!(?err, tab = id.raw(), "Failed to hide background WebView2 tab");
+                    debug!(
+                        ?err,
+                        tab = id.raw(),
+                        "Failed to hide background WebView2 tab"
+                    );
                 }
                 // Immediately shrink Blink/V8/image caches on background tabs!
                 let _ = engine.set_low_memory_mode(true);
@@ -172,7 +177,10 @@ impl WebView2Pool {
         };
         let _ = engine.set_visible(false);
         engine.try_suspend()?;
-        info!(tab = tab_id.raw(), "Stage 1 soft-suspended tab via TrySuspend");
+        info!(
+            tab = tab_id.raw(),
+            "Stage 1 soft-suspended tab via TrySuspend"
+        );
         Ok(true)
     }
 
@@ -208,6 +216,13 @@ impl WebView2Pool {
         self.shared_env = None;
     }
 
+    /// Clears WebView2 profile cookies, cache, and DOM storage on the shared environment.
+    pub fn clear_browsing_data_all(&self) {
+        if let Some(engine) = self.instances.values().next() {
+            engine.clear_browsing_data_all();
+        }
+    }
+
     /// Returns a reference to a tab's live engine if currently resident in RAM.
     #[must_use]
     pub fn get(&self, tab_id: TabId) -> Option<&WebView2Engine> {
@@ -218,7 +233,11 @@ impl WebView2Pool {
     pub fn set_color_scheme_all(&self, scheme: WebColorScheme) {
         for (&id, engine) in &self.instances {
             if let Err(err) = engine.set_color_scheme(scheme) {
-                warn!(?err, tab = id.raw(), "Failed to update WebView2 tab color scheme");
+                warn!(
+                    ?err,
+                    tab = id.raw(),
+                    "Failed to update WebView2 tab color scheme"
+                );
             }
         }
     }

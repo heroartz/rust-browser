@@ -95,6 +95,7 @@ pub fn classic_titlebar_metrics(window_width_logical: f32, tabs: &[TabMeta]) -> 
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ClassicBarProps<'a> {
     pub palette: GeistPalette,
     pub window_width_logical: f32,
@@ -112,7 +113,7 @@ pub struct ClassicBarProps<'a> {
     pub menu_open: bool,
 }
 
-pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
+pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
     let palette = props.palette;
     let layout = compute_tab_strip_layout(props.window_width_logical, props.tabs);
     let normal_w = layout.normal_w as f32;
@@ -142,19 +143,23 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         }
 
         let is_active = Some(tab.id) == props.active_tab_id;
-        let hover_t = props.anim.tab_hover_factor(tab.id).max(if Some(tab.id) == props.hovered_tab_id {
-            0.05
-        } else {
-            0.0
-        });
+        let hover_t =
+            props
+                .anim
+                .tab_hover_factor(tab.id)
+                .max(if Some(tab.id) == props.hovered_tab_id {
+                    0.05
+                } else {
+                    0.0
+                });
         let enter_t = props.anim.tab_enter_factor(tab.id);
         let activate_t = if is_active {
             props.anim.tab_activate_factor(tab.id)
         } else {
             0.0
         };
-        let next_is_active = idx + 1 < tab_count
-            && Some(props.tabs[idx + 1].id) == props.active_tab_id;
+        let next_is_active =
+            idx + 1 < tab_count && Some(props.tabs[idx + 1].id) == props.active_tab_id;
 
         let target_w = if tab.pinned {
             PINNED_TAB_W as f32
@@ -164,13 +169,7 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         let animated_w = lerp(target_w * 0.58, target_w, enter_t);
 
         tab_strip = tab_strip.push(classic_tab_pill(
-            tab,
-            is_active,
-            hover_t,
-            enter_t,
-            activate_t,
-            animated_w,
-            palette,
+            tab, is_active, hover_t, enter_t, activate_t, animated_w, palette,
         ));
 
         // Subtle vertical divider between adjacent inactive tabs (fades gently on hover)
@@ -180,11 +179,15 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
             let div_col = with_alpha(palette.border, div_alpha);
             tab_strip = tab_strip.push(
                 container(
-                    container(Space::new().width(Length::Fixed(1.0)).height(Length::Fixed(18.0)))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(div_col)),
-                            ..container::Style::default()
-                        }),
+                    container(
+                        Space::new()
+                            .width(Length::Fixed(1.0))
+                            .height(Length::Fixed(18.0)),
+                    )
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(div_col)),
+                        ..container::Style::default()
+                    }),
                 )
                 .height(Length::Fixed(TAB_PILL_HEIGHT))
                 .align_y(Alignment::Center),
@@ -288,7 +291,13 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
     // Row 2 (46px): [← → ↻] + Full Pill Omnibox + [↓] + [App RAM MB] + [•••]
     // -------------------------------------------------------------------------
     let nav_cluster = row![
-        toolbar_icon_btn(Icon::ArrowLeft, Message::GoBack, palette, props.can_navigate_web, false),
+        toolbar_icon_btn(
+            Icon::ArrowLeft,
+            Message::GoBack,
+            palette,
+            props.can_navigate_web,
+            false
+        ),
         toolbar_icon_btn(
             Icon::ArrowRight,
             Message::GoForward,
@@ -296,7 +305,13 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
             props.can_navigate_web,
             false,
         ),
-        toolbar_icon_btn(Icon::Refresh, Message::Reload, palette, props.can_navigate_web, false),
+        toolbar_icon_btn(
+            Icon::Refresh,
+            Message::Reload,
+            palette,
+            props.can_navigate_web,
+            false
+        ),
     ]
     .spacing(3)
     .align_y(Alignment::Center);
@@ -344,9 +359,7 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
         true,
         props.menu_open,
     );
-    let right_actions = row![dl_btn, menu_btn]
-        .spacing(5)
-        .align_y(Alignment::Center);
+    let right_actions = row![dl_btn, menu_btn].spacing(5).align_y(Alignment::Center);
 
     let nav_row = container(
         row![nav_cluster, omnibox, right_actions]
@@ -367,15 +380,15 @@ pub fn view<'a>(props: ClassicBarProps<'a>) -> Element<'a, Message> {
     column![tab_row, nav_row].width(Length::Fill).into()
 }
 
-fn classic_tab_pill<'a>(
-    tab: &'a TabMeta,
+fn classic_tab_pill(
+    tab: &TabMeta,
     is_active: bool,
     hover_t: f32,
     enter_t: f32,
     activate_t: f32,
     width: f32,
     palette: GeistPalette,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
     let tab_id = tab.id;
     let is_sleeping = !is_active
         && tab.target.is_web()
@@ -391,11 +404,18 @@ fn classic_tab_pill<'a>(
     };
     let title_color = if is_active {
         with_alpha(
-            lerp_color(palette.text_secondary, palette.text_primary, activate_t.max(0.45)),
+            lerp_color(
+                palette.text_secondary,
+                palette.text_primary,
+                activate_t.max(0.45),
+            ),
             enter_t,
         )
     } else {
-        with_alpha(lerp_color(rest_title, palette.text_primary, hover_t), enter_t)
+        with_alpha(
+            lerp_color(rest_title, palette.text_primary, hover_t),
+            enter_t,
+        )
     };
 
     let ic = if tab.pinned {
@@ -514,7 +534,11 @@ fn classic_tab_pill<'a>(
             background: Some(Background::Color(bg)),
             border: Border {
                 color: border_col,
-                width: if is_active || hover_t > 0.06 { 1.0 } else { 0.0 },
+                width: if is_active || hover_t > 0.06 {
+                    1.0
+                } else {
+                    0.0
+                },
                 radius: Radius {
                     top_left: 10.0,
                     top_right: 10.0,
@@ -533,12 +557,12 @@ fn classic_tab_pill<'a>(
 }
 
 /// Smoothly collapsing ghost tab rendered for `135ms` right after a tab is closed.
-fn closing_tab_ghost<'a>(
-    tab: &'a TabMeta,
+fn closing_tab_ghost(
+    tab: &TabMeta,
     base_width: f32,
     t: f32,
     palette: GeistPalette,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
     let w = (base_width * t).max(1.0);
     let fg = with_alpha(palette.text_secondary, t * 0.8);
     let bg = with_alpha(palette.bg_hover, t * 0.85);
@@ -596,7 +620,11 @@ fn classic_pill_omnibox<'a>(
     blocked_count: u64,
 ) -> Element<'a, Message> {
     let border_col = if focused {
-        lerp_color(palette.border_strong, palette.border_focus, focus_t.max(0.5))
+        lerp_color(
+            palette.border_strong,
+            palette.border_focus,
+            focus_t.max(0.5),
+        )
     } else {
         palette.border
     };

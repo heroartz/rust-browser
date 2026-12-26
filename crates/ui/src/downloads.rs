@@ -33,12 +33,12 @@ pub struct DownloadItem {
 impl DownloadItem {
     #[must_use]
     pub fn from_update(update: &DownloadUpdate) -> Self {
-        let filename = update
+        let raw_name = update
             .file_path
             .file_name()
             .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| String::from("download"), ToOwned::to_owned);
+            .unwrap_or("download");
+        let filename = velo_core::sanitize_download_filename(raw_name);
 
         Self {
             id: update.download_id,
@@ -62,7 +62,7 @@ impl DownloadItem {
             if let Some(name) = update.file_path.file_name().and_then(|n| n.to_str())
                 && !name.is_empty()
             {
-                self.filename = name.to_owned();
+                self.filename = velo_core::sanitize_download_filename(name);
             }
         }
         self.received_bytes = update.received_bytes;
@@ -98,7 +98,10 @@ impl DownloadItem {
                 match self.total_bytes {
                     Some(total) if total > 0 => {
                         let eta = if self.speed_bps > 0 && total > self.received_bytes {
-                            format!(" · {}s left", (total - self.received_bytes) / self.speed_bps)
+                            format!(
+                                " · {}s left",
+                                (total - self.received_bytes) / self.speed_bps
+                            )
                         } else {
                             String::new()
                         };
@@ -118,11 +121,11 @@ impl DownloadItem {
 }
 
 /// Renders the docked Vercel/Zen Downloads side panel beside the live WebView2 page.
-pub fn view_panel<'a>(
-    items: &'a [DownloadItem],
+pub fn view_panel(
+    items: &[DownloadItem],
     palette: GeistPalette,
     open_t: f32,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
     let t = open_t.clamp(0.0, 1.0);
     let top_slide = lerp(7.0, 0.0, t);
     let mut anim_palette = palette;
@@ -201,10 +204,10 @@ pub fn view_panel<'a>(
         sep_bot,
         footer,
     ])
-        .width(Length::Fixed(DOWNLOADS_PANEL_WIDTH as f32))
-        .height(Length::Fill)
-        .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, 0.0))
-        .into()
+    .width(Length::Fixed(DOWNLOADS_PANEL_WIDTH as f32))
+    .height(Length::Fill)
+    .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, 0.0))
+    .into()
 }
 
 fn download_row<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Element<'a, Message> {

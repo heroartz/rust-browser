@@ -45,7 +45,8 @@ impl HighResTimer {
             // Relative wait in negative 100-nanosecond intervals.
             let ticks_100ns = -((duration.as_nanos() / 100).max(1) as i64);
             // SAFETY: `handle` is a valid waitable timer owned by `self`.
-            let armed = unsafe { SetWaitableTimer(handle, &raw const ticks_100ns, 0, None, None, false) };
+            let armed =
+                unsafe { SetWaitableTimer(handle, &raw const ticks_100ns, 0, None, None, false) };
             if armed.is_ok() {
                 // SAFETY: Valid waitable timer handle.
                 unsafe {
@@ -89,6 +90,9 @@ mod tests {
         }
         let elapsed_ms = start.elapsed().as_millis();
         // 6 ticks * 8.33ms = ~50ms (default 15.6ms Windows sleep would take >= 93ms).
-        assert!(elapsed_ms >= 35 && elapsed_ms < 120, "unexpected elapsed: {elapsed_ms}ms");
+        assert!(
+            (35..120).contains(&elapsed_ms),
+            "unexpected elapsed: {elapsed_ms}ms"
+        );
     }
 }

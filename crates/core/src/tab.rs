@@ -49,6 +49,15 @@ pub struct TabMeta {
     /// Monotonic seconds elapsed since process start when this tab was last active.
     #[serde(default)]
     pub last_active_secs: u64,
+    /// True while WebView2 reports audio/video playback in this tab (exempt from auto-sleep).
+    #[serde(skip)]
+    pub is_audible: bool,
+    /// True while this tab has an active file download (exempt from auto-sleep).
+    #[serde(skip)]
+    pub has_active_download: bool,
+    /// True if this tab's WebView2 renderer/GPU process crashed (shows safe in-tab reload UI).
+    #[serde(skip)]
+    pub crashed: bool,
 }
 
 impl TabMeta {
@@ -64,6 +73,9 @@ impl TabMeta {
             memory_state: TabMemoryState::Discarded,
             scroll_y: 0,
             last_active_secs: 0,
+            is_audible: false,
+            has_active_download: false,
+            crashed: false,
         }
     }
 
@@ -89,24 +101,34 @@ impl TabMeta {
     pub fn set_target(&mut self, target: PageTarget) {
         self.title = target.default_title();
         self.target = target;
+        self.crashed = false;
+        self.is_audible = false;
     }
 
     /// Marks this tab as recently interacted with at `now_secs`.
     pub const fn touch(&mut self, now_secs: u64) {
         self.last_active_secs = now_secs;
     }
+
+    /// Returns `true` when this tab is protected from automatic suspension/discarding.
+    #[must_use]
+    pub const fn is_protected_from_sleep(&self) -> bool {
+        self.pinned || self.is_audible || self.has_active_download
+    }
 }
 
-/// Action recommended by the two-stage hybrid suspension evaluator.
+/// Action recommended by the three-stage hybrid suspension & pressure evaluator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspensionAction {
     /// Stage 1: invoke WebView2 `MemoryUsageTargetLevel::LOW` + `TrySuspend`.
     SoftSuspend(TabId),
-    /// Stage 2: tear down WebView2 controller completely and retain only metadata.
+    /// Stage 2/3: tear down WebView2 controller completely and retain only metadata.
     Discard(TabId),
 }
 
-/// Evaluates all tabs against `SuspensionPolicy` and returns due Stage 1 / Stage 2 actions.
+/// Evaluates all tabs against `SuspensionPolicy` (idle time + max-live-tab cap + RAM pressure)
+/// and returns due Stage 1 / Stage 2 / Stage 3 actions, protecting active, pinned, audible,
+/// and actively downloading tabs.
 #[must_use]
 pub fn evaluate_suspension(
     tabs: &[TabMeta],
@@ -114,10 +136,24 @@ pub fn evaluate_suspension(
     now_secs: u64,
     policy: SuspensionPolicy,
 ) -> Vec<SuspensionAction> {
-    let mut actions = Vec::new();
+    evaluate_suspension_with_pressure(tabs, active_tab_id, now_secs, policy, 0)
+}
 
+/// Full three-stage suspension evaluator accounting for live tab budget and total RAM pressure (MB).
+#[must_use]
+pub fn evaluate_suspension_with_pressure(
+    tabs: &[TabMeta],
+    active_tab_id: Option<TabId>,
+    now_secs: u64,
+    policy: SuspensionPolicy,
+    total_ram_mb: u64,
+) -> Vec<SuspensionAction> {
+    let mut actions = Vec::new();
+    let mut discarded_ids = Vec::new();
+
+    // Stage 1 & Stage 2: time-based soft sleep and discard.
     for tab in tabs {
-        if Some(tab.id) == active_tab_id || tab.pinned || !tab.target.is_web() {
+        if Some(tab.id) == active_tab_id || tab.is_protected_from_sleep() || !tab.target.is_web() {
             continue;
         }
 
@@ -127,6 +163,7 @@ pub fn evaluate_suspension(
             TabMemoryState::Active => {
                 if idle_secs >= policy.discard_after_secs {
                     actions.push(SuspensionAction::Discard(tab.id));
+                    discarded_ids.push(tab.id);
                 } else if idle_secs >= policy.soft_suspend_after_secs {
                     actions.push(SuspensionAction::SoftSuspend(tab.id));
                 }
@@ -134,9 +171,51 @@ pub fn evaluate_suspension(
             TabMemoryState::SoftSleep => {
                 if idle_secs >= policy.discard_after_secs {
                     actions.push(SuspensionAction::Discard(tab.id));
+                    discarded_ids.push(tab.id);
                 }
             }
             TabMemoryState::Discarded => {}
+        }
+    }
+
+    // Stage 3: cap concurrent live WebView2 instances & relieve high RAM pressure by
+    // discarding least-recently-used eligible background tabs first.
+    let live_remaining = tabs
+        .iter()
+        .filter(|t| {
+            t.target.is_web()
+                && t.memory_state != TabMemoryState::Discarded
+                && !discarded_ids.contains(&t.id)
+        })
+        .count();
+
+    let over_tab_cap = live_remaining.saturating_sub(policy.max_live_tabs.max(1));
+    let under_ram_pressure = policy.ram_pressure_mb > 0 && total_ram_mb >= policy.ram_pressure_mb;
+
+    let extra_discards_needed = if over_tab_cap > 0 {
+        over_tab_cap
+    } else {
+        usize::from(under_ram_pressure && live_remaining > 1)
+    };
+
+    if extra_discards_needed > 0 {
+        let mut candidates: Vec<&TabMeta> = tabs
+            .iter()
+            .filter(|t| {
+                Some(t.id) != active_tab_id
+                    && t.target.is_web()
+                    && !t.is_protected_from_sleep()
+                    && t.memory_state != TabMemoryState::Discarded
+                    && !discarded_ids.contains(&t.id)
+            })
+            .collect();
+        // Evict least-recently-active tabs first.
+        candidates.sort_by_key(|t| t.last_active_secs);
+
+        for victim in candidates.into_iter().take(extra_discards_needed) {
+            // Upgrade any queued SoftSuspend for the same tab into a Discard.
+            actions.retain(|a| *a != SuspensionAction::SoftSuspend(victim.id));
+            actions.push(SuspensionAction::Discard(victim.id));
         }
     }
 
@@ -148,7 +227,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hybrid_suspension_triggers_stage1_then_stage2_and_skips_pinned() {
+    fn hybrid_suspension_triggers_stage1_then_stage2_and_skips_protected() {
         let policy = SuspensionPolicy::default();
 
         let mut active = TabMeta::new("https://vercel.com");
@@ -168,15 +247,27 @@ mod tests {
         pinned.pinned = true;
         pinned.last_active_secs = 0;
 
+        let mut audible = TabMeta::new("https://music.youtube.com");
+        audible.memory_state = TabMemoryState::Active;
+        audible.is_audible = true;
+        audible.last_active_secs = 0;
+
+        let mut downloading = TabMeta::new("https://releases.ubuntu.com");
+        downloading.memory_state = TabMemoryState::Active;
+        downloading.has_active_download = true;
+        downloading.last_active_secs = 0;
+
         let tabs = vec![
             active.clone(),
             idle_soft.clone(),
             idle_discard.clone(),
             pinned,
+            audible,
+            downloading,
         ];
 
-        let at_350 = evaluate_suspension(&tabs, Some(active.id), 350, policy);
-        assert_eq!(at_350, vec![SuspensionAction::SoftSuspend(idle_soft.id)]);
+        let at_250 = evaluate_suspension(&tabs, Some(active.id), 250, policy);
+        assert_eq!(at_250, vec![SuspensionAction::SoftSuspend(idle_soft.id)]);
 
         let at_1250 = evaluate_suspension(&tabs, Some(active.id), 1250, policy);
         assert_eq!(
@@ -184,6 +275,28 @@ mod tests {
             vec![
                 SuspensionAction::Discard(idle_soft.id),
                 SuspensionAction::Discard(idle_discard.id),
+            ]
+        );
+    }
+
+    #[test]
+    fn stage3_discards_lru_when_exceeding_eco_live_tab_budget() {
+        let policy = SuspensionPolicy::default().eco_effective(); // max_live_tabs = 5
+        let mut tabs = Vec::new();
+        for i in 0..7_u64 {
+            let mut t = TabMeta::new(format!("https://site{i}.example.com"));
+            t.memory_state = TabMemoryState::Active;
+            t.last_active_secs = 100 + i;
+            tabs.push(t);
+        }
+        let active_id = tabs[6].id;
+        // Elapsed only 10s (below soft-suspend), but 7 live > 5 cap -> 2 oldest evicted.
+        let actions = evaluate_suspension_with_pressure(&tabs, Some(active_id), 116, policy, 400);
+        assert_eq!(
+            actions,
+            vec![
+                SuspensionAction::Discard(tabs[0].id),
+                SuspensionAction::Discard(tabs[1].id),
             ]
         );
     }

@@ -18,6 +18,7 @@ use velo_core::{
     ImportReport, ImportedEmail, InternalPage, SavedAccount, UpdateReleaseInfo,
 };
 use velo_win_platform::memory::MemorySnapshot;
+use velo_win_platform::system::SystemHardwareProfile;
 
 /// Shared context passed to internal page renderers.
 pub struct InternalPageContext<'a> {
@@ -52,19 +53,19 @@ pub struct InternalPageContext<'a> {
     pub accounts_search: &'a str,
     pub settings_transition_t: f32,
     pub update_checking: bool,
+    pub update_installing: bool,
     pub update_status_text: Option<&'a str>,
     pub available_update: Option<&'a UpdateReleaseInfo>,
+    pub hardware: SystemHardwareProfile,
+    pub eco_active: bool,
 }
 
 /// Renders the requested `InternalPage` using the active Zen/Geist palette.
 pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     match page {
-        InternalPage::NewTab => newtab::view(
-            ctx.palette,
-            ctx.newtab_query,
-            ctx.bookmarks,
-            ctx.top_sites,
-        ),
+        InternalPage::NewTab => {
+            newtab::view(ctx.palette, ctx.newtab_query, ctx.bookmarks, ctx.top_sites)
+        }
         InternalPage::History => history::view(
             ctx.palette,
             ctx.history_entries,

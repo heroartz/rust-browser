@@ -15,9 +15,11 @@ use iced::widget::{Space, button, column, container, row, scrollable, text, text
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use velo_core::{
     AppConfig, DetectedBrowserProfile, ImportOptions, ImportReport, ImportedEmail, LayoutMode,
-    SavedAccount, SearchEngine, ThemeMode, UpdateReleaseInfo, WebThemePreference,
+    PerformanceProfile, SavedAccount, SearchEngine, StartupBehavior, ThemeMode, UpdateReleaseInfo,
+    WebThemePreference,
 };
 use velo_win_platform::memory::MemorySnapshot;
+use velo_win_platform::system::SystemHardwareProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
@@ -43,9 +45,8 @@ impl SettingsSection {
         (Self::Memory, "Memory & Engine", Icon::Cpu),
     ];
 
-    const GROUP_PRIVACY: [(Self, &'static str, Icon); 1] = [
-        (Self::Privacy, "Privacy & Adblock", Icon::Shield),
-    ];
+    const GROUP_PRIVACY: [(Self, &'static str, Icon); 1] =
+        [(Self::Privacy, "Privacy & Adblock", Icon::Shield)];
 }
 
 pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
@@ -110,7 +111,13 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
         if !query_lower.is_empty() && !label.to_ascii_lowercase().contains(&query_lower) {
             continue;
         }
-        sidebar = sidebar.push(sidebar_nav_item(sec, label, ic, sec == active_section, palette));
+        sidebar = sidebar.push(sidebar_nav_item(
+            sec,
+            label,
+            ic,
+            sec == active_section,
+            palette,
+        ));
     }
 
     sidebar = sidebar.push(Space::new().height(Length::Fixed(8.0)));
@@ -118,7 +125,13 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     sidebar = sidebar.push(Space::new().height(Length::Fixed(8.0)));
 
     for (sec, label, ic) in SettingsSection::GROUP_PRIVACY {
-        sidebar = sidebar.push(sidebar_nav_item(sec, label, ic, sec == active_section, palette));
+        sidebar = sidebar.push(sidebar_nav_item(
+            sec,
+            label,
+            ic,
+            sec == active_section,
+            palette,
+        ));
     }
 
     sidebar = sidebar.push(external_nav_item(
@@ -150,7 +163,10 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
             config,
             homepage_draft,
             memory,
+            ctx.hardware,
+            ctx.eco_active,
             ctx.update_checking,
+            ctx.update_installing,
             ctx.update_status_text,
             ctx.available_update,
         ),
@@ -171,9 +187,13 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
         ),
         SettingsSection::Shortcuts => shortcuts_panel(palette),
         SettingsSection::Memory => memory_panel(palette, config, memory),
-        SettingsSection::Privacy => {
-            privacy_panel(palette, config, allowlisted_hosts, blocked_count, db_path_display)
-        }
+        SettingsSection::Privacy => privacy_panel(
+            palette,
+            config,
+            allowlisted_hosts,
+            blocked_count,
+            db_path_display,
+        ),
     };
 
     let section_top_offset = lerp(7.0, 0.0, ctx.settings_transition_t.clamp(0.0, 1.0));
@@ -215,42 +235,117 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
         .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn general_panel<'a>(
     palette: GeistPalette,
     config: &'a AppConfig,
     homepage_draft: &'a str,
     memory: MemorySnapshot,
+    hardware: SystemHardwareProfile,
+    eco_active: bool,
     update_checking: bool,
+    update_installing: bool,
     update_status_text: Option<&'a str>,
     available_update: Option<&'a UpdateReleaseInfo>,
 ) -> Element<'a, Message> {
+    let mode_tag = if eco_active { "Eco Mode" } else { "Standard" };
     let banner = grouped_card(
-        vec![row![
-            icons::view(Icon::Cpu, 16.0, palette.accent_blue),
-            text(format!(
-                "Velo native DX12 + WebView2 · {} MB App RAM",
-                memory.browser_megabytes()
-            ))
-            .size(13)
-            .font(FONT_SANS)
-            .color(palette.text_primary),
-            Space::new().width(Length::Fill),
-            option_pill(
-                "Import from Chrome",
-                true,
-                Message::SelectSettingsSection(SettingsSection::Import),
-                palette,
-            ),
-            option_pill("Trim Memory", false, Message::TrimMemoryNow, palette),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()],
+        vec![
+            row![
+                icons::view(Icon::Cpu, 16.0, palette.accent_blue),
+                text(format!(
+                    "Velo DX12 + WebView2 · {} MB Total · {} ({} GB RAM, {} threads)",
+                    memory.total_megabytes(),
+                    mode_tag,
+                    hardware.total_ram_mb / 1024,
+                    hardware.logical_cores
+                ))
+                .size(12.5)
+                .font(FONT_SANS)
+                .color(palette.text_primary),
+                Space::new().width(Length::Fill),
+                option_pill(
+                    "Import from Chrome",
+                    true,
+                    Message::SelectSettingsSection(SettingsSection::Import),
+                    palette,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        ],
         palette,
     );
 
     let startup_card = grouped_card(
         vec![
+            row![
+                column![
+                    text("Performance Profile")
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text(
+                        "Eco disables animations/DWM extras and tightens tab sleep for low-spec PCs"
+                    )
+                    .size(11.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_secondary),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                option_pill(
+                    "Auto",
+                    config.performance_profile == PerformanceProfile::Auto,
+                    Message::SetPerformanceProfile(PerformanceProfile::Auto),
+                    palette,
+                ),
+                option_pill(
+                    "Eco (Low-Spec)",
+                    config.performance_profile == PerformanceProfile::Eco,
+                    Message::SetPerformanceProfile(PerformanceProfile::Eco),
+                    palette,
+                ),
+                option_pill(
+                    "Standard",
+                    config.performance_profile == PerformanceProfile::Standard,
+                    Message::SetPerformanceProfile(PerformanceProfile::Standard),
+                    palette,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            row![
+                column![
+                    text("On Startup")
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text("Clean New Tab prevents leftover tabs from opening on launch")
+                        .size(11.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                option_pill(
+                    "Clean New Tab",
+                    config.startup_behavior == StartupBehavior::NewTab,
+                    Message::SetStartupBehavior(StartupBehavior::NewTab),
+                    palette,
+                ),
+                option_pill(
+                    "Restore Session",
+                    config.startup_behavior == StartupBehavior::RestoreSession,
+                    Message::SetStartupBehavior(StartupBehavior::RestoreSession),
+                    palette,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
             row![
                 text("Browser Layout Style")
                     .size(13)
@@ -287,11 +382,11 @@ fn general_panel<'a>(
             ),
             row![
                 column![
-                    text("Startup Page")
+                    text("Homepage")
                         .size(13)
                         .font(FONT_SANS)
                         .color(palette.text_primary),
-                    text("Fallback page when no previous session exists")
+                    text("Page opened by Alt+Home")
                         .size(11.5)
                         .font(FONT_SANS)
                         .color(palette.text_secondary),
@@ -332,9 +427,8 @@ fn general_panel<'a>(
                 .font(FONT_SANS)
                 .color(palette.text_primary),
                 text(
-                    update_status_text.unwrap_or(
-                        "Checks GitHub Releases silently in the background"
-                    )
+                    update_status_text
+                        .unwrap_or("Checks GitHub Releases silently in the background")
                 )
                 .size(11.5)
                 .font(FONT_MONO)
@@ -365,11 +459,26 @@ fn general_panel<'a>(
     ];
 
     if let Some(rel) = available_update {
-        let dl_label = if rel.is_installer {
-            "Download Installer"
-        } else {
-            "Open Release"
-        };
+        let can_verify_install = rel.is_installer && rel.sha256sums_url.is_some();
+        let mut actions = row![].spacing(6).align_y(Alignment::Center);
+        if can_verify_install {
+            actions = actions.push(option_pill(
+                if update_installing {
+                    "Verifying SHA-256..."
+                } else {
+                    "Update Now (SHA-256)"
+                },
+                true,
+                Message::InstallVerifiedUpdate,
+                palette,
+            ));
+        }
+        actions = actions.push(option_pill(
+            "Open Release",
+            !can_verify_install,
+            Message::OpenUpdateDownload,
+            palette,
+        ));
         update_rows.push(
             row![
                 icons::view(Icon::Upload, 14.0, palette.accent_blue),
@@ -378,18 +487,14 @@ fn general_panel<'a>(
                         .size(13)
                         .font(FONT_SANS)
                         .color(palette.text_primary),
-                    text(
-                        rel.asset_name
-                            .as_deref()
-                            .unwrap_or("GitHub Releases page")
-                    )
-                    .size(11.5)
-                    .font(FONT_MONO)
-                    .color(palette.text_secondary),
+                    text(rel.asset_name.as_deref().unwrap_or("GitHub Releases page"))
+                        .size(11.5)
+                        .font(FONT_MONO)
+                        .color(palette.text_secondary),
                 ]
                 .spacing(1),
                 Space::new().width(Length::Fill),
-                option_pill(dl_label, true, Message::OpenUpdateDownload, palette),
+                actions,
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -411,7 +516,7 @@ fn general_panel<'a>(
     .into()
 }
 
-fn appearance_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a, Message> {
+fn appearance_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message> {
     let theme_card = grouped_card(
         vec![
             row![
@@ -512,7 +617,7 @@ fn appearance_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element
     .into()
 }
 
-fn tabs_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a, Message> {
+fn tabs_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message> {
     let soft_mins = config.suspension.soft_suspend_after_secs / 60;
     let discard_mins = config.suspension.discard_after_secs / 60;
 
@@ -531,10 +636,30 @@ fn tabs_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a, M
                 ]
                 .spacing(2),
                 Space::new().width(Length::Fill),
-                option_pill("1m", soft_mins == 1, Message::SetSoftSuspendMins(1), palette),
-                option_pill("5m", soft_mins == 5, Message::SetSoftSuspendMins(5), palette),
-                option_pill("10m", soft_mins == 10, Message::SetSoftSuspendMins(10), palette),
-                option_pill("15m", soft_mins == 15, Message::SetSoftSuspendMins(15), palette),
+                option_pill(
+                    "1m",
+                    soft_mins == 1,
+                    Message::SetSoftSuspendMins(1),
+                    palette
+                ),
+                option_pill(
+                    "5m",
+                    soft_mins == 5,
+                    Message::SetSoftSuspendMins(5),
+                    palette
+                ),
+                option_pill(
+                    "10m",
+                    soft_mins == 10,
+                    Message::SetSoftSuspendMins(10),
+                    palette
+                ),
+                option_pill(
+                    "15m",
+                    soft_mins == 15,
+                    Message::SetSoftSuspendMins(15),
+                    palette
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -553,9 +678,24 @@ fn tabs_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a, M
                 .spacing(2),
                 Space::new().width(Length::Fill),
                 option_pill("5m", discard_mins == 5, Message::SetDiscardMins(5), palette),
-                option_pill("20m", discard_mins == 20, Message::SetDiscardMins(20), palette),
-                option_pill("30m", discard_mins == 30, Message::SetDiscardMins(30), palette),
-                option_pill("60m", discard_mins == 60, Message::SetDiscardMins(60), palette),
+                option_pill(
+                    "20m",
+                    discard_mins == 20,
+                    Message::SetDiscardMins(20),
+                    palette
+                ),
+                option_pill(
+                    "30m",
+                    discard_mins == 30,
+                    Message::SetDiscardMins(30),
+                    palette
+                ),
+                option_pill(
+                    "60m",
+                    discard_mins == 60,
+                    Message::SetDiscardMins(60),
+                    palette
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -573,36 +713,38 @@ fn tabs_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a, M
     .into()
 }
 
-fn search_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a, Message> {
+fn search_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message> {
     let card = grouped_card(
-        vec![row![
-            text("Default Search Engine")
-                .size(13)
-                .font(FONT_SANS)
-                .color(palette.text_primary),
-            Space::new().width(Length::Fill),
-            option_pill(
-                "Google",
-                config.search_engine == SearchEngine::Google,
-                Message::SetSearchEngine(SearchEngine::Google),
-                palette,
-            ),
-            option_pill(
-                "DuckDuckGo",
-                config.search_engine == SearchEngine::DuckDuckGo,
-                Message::SetSearchEngine(SearchEngine::DuckDuckGo),
-                palette,
-            ),
-            option_pill(
-                "Kagi",
-                config.search_engine == SearchEngine::Kagi,
-                Message::SetSearchEngine(SearchEngine::Kagi),
-                palette,
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()],
+        vec![
+            row![
+                text("Default Search Engine")
+                    .size(13)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+                Space::new().width(Length::Fill),
+                option_pill(
+                    "Google",
+                    config.search_engine == SearchEngine::Google,
+                    Message::SetSearchEngine(SearchEngine::Google),
+                    palette,
+                ),
+                option_pill(
+                    "DuckDuckGo",
+                    config.search_engine == SearchEngine::DuckDuckGo,
+                    Message::SetSearchEngine(SearchEngine::DuckDuckGo),
+                    palette,
+                ),
+                option_pill(
+                    "Kagi",
+                    config.search_engine == SearchEngine::Kagi,
+                    Message::SetSearchEngine(SearchEngine::Kagi),
+                    palette,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        ],
         palette,
     );
 
@@ -622,7 +764,11 @@ fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
         shortcut_row("Reopen Closed Tab", "Ctrl + Shift + T", palette),
         shortcut_row("Jump to Tab 1 – 8", "Ctrl + 1 .. Ctrl + 8", palette),
         shortcut_row("Jump to Last Tab", "Ctrl + 9", palette),
-        shortcut_row("Next / Previous Tab", "Ctrl + Tab / Ctrl + PageDown / PageUp", palette),
+        shortcut_row(
+            "Next / Previous Tab",
+            "Ctrl + Tab / Ctrl + PageDown / PageUp",
+            palette,
+        ),
     ];
 
     let nav_rows = vec![
@@ -630,14 +776,26 @@ fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
         shortcut_row("Command Palette & Search", "Ctrl + K / Ctrl + E", palette),
         shortcut_row("Back / Forward", "Alt + Left / Alt + Right", palette),
         shortcut_row("Homepage", "Alt + Home", palette),
-        shortcut_row("Reload / Hard Reload", "F5 / Ctrl + R / Ctrl + Shift + R", palette),
+        shortcut_row(
+            "Reload / Hard Reload",
+            "F5 / Ctrl + R / Ctrl + Shift + R",
+            palette,
+        ),
         shortcut_row("Find in Page / Print", "Ctrl + F / Ctrl + P", palette),
-        shortcut_row("Zoom In / Out / Reset", "Ctrl + + / Ctrl + - / Ctrl + 0", palette),
+        shortcut_row(
+            "Zoom In / Out / Reset",
+            "Ctrl + + / Ctrl + - / Ctrl + 0",
+            palette,
+        ),
     ];
 
     let tool_rows = vec![
         shortcut_row("Bookmark Page", "Ctrl + D", palette),
-        shortcut_row("History / Bookmarks", "Ctrl + H / Ctrl + Shift + O", palette),
+        shortcut_row(
+            "History / Bookmarks",
+            "Ctrl + H / Ctrl + Shift + O",
+            palette,
+        ),
         shortcut_row("Downloads", "Ctrl + J", palette),
         shortcut_row("Toggle Sidebar", "Ctrl + B", palette),
         shortcut_row("Fullscreen", "F11", palette),
@@ -658,11 +816,11 @@ fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
     .into()
 }
 
-fn memory_panel<'a>(
+fn memory_panel(
     palette: GeistPalette,
-    config: &'a AppConfig,
+    config: &AppConfig,
     memory: MemorySnapshot,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
     let limit = config.renderer_process_limit;
     let card = grouped_card(
         vec![
@@ -679,10 +837,30 @@ fn memory_panel<'a>(
                 ]
                 .spacing(2),
                 Space::new().width(Length::Fill),
-                option_pill("1", limit == 1, Message::SetRendererProcessLimit(1), palette),
-                option_pill("2", limit == 2, Message::SetRendererProcessLimit(2), palette),
-                option_pill("3", limit == 3, Message::SetRendererProcessLimit(3), palette),
-                option_pill("4", limit == 4, Message::SetRendererProcessLimit(4), palette),
+                option_pill(
+                    "1",
+                    limit == 1,
+                    Message::SetRendererProcessLimit(1),
+                    palette
+                ),
+                option_pill(
+                    "2",
+                    limit == 2,
+                    Message::SetRendererProcessLimit(2),
+                    palette
+                ),
+                option_pill(
+                    "3",
+                    limit == 3,
+                    Message::SetRendererProcessLimit(3),
+                    palette
+                ),
+                option_pill(
+                    "4",
+                    limit == 4,
+                    Message::SetRendererProcessLimit(4),
+                    palette
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -708,8 +886,18 @@ fn memory_panel<'a>(
                     .font(FONT_SANS)
                     .color(palette.text_primary),
                 Space::new().width(Length::Fill),
-                option_pill("Suspend Inactive", false, Message::SuspendInactiveTabs, palette),
-                option_pill("Discard Inactive", false, Message::DiscardInactiveTabs, palette),
+                option_pill(
+                    "Suspend Inactive",
+                    false,
+                    Message::SuspendInactiveTabs,
+                    palette
+                ),
+                option_pill(
+                    "Discard Inactive",
+                    false,
+                    Message::DiscardInactiveTabs,
+                    palette
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -720,7 +908,10 @@ fn memory_panel<'a>(
 
     column![
         section_title("Memory & Engine", palette),
-        subsection_label("Shared CoreWebView2Environment & Win32 Working Set", palette),
+        subsection_label(
+            "Shared CoreWebView2Environment & Win32 Working Set",
+            palette
+        ),
         card,
     ]
     .spacing(14)
@@ -787,23 +978,64 @@ fn privacy_panel<'a>(
     }
 
     let data_card = grouped_card(
-        vec![row![
-            column![
-                text("Local SQLite (WAL) Storage")
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                text(db_path_display)
-                    .size(11)
-                    .font(FONT_MONO)
-                    .color(palette.text_secondary),
+        vec![
+            row![
+                column![
+                    text("Local SQLite (WAL) Storage")
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text(db_path_display)
+                        .size(11)
+                        .font(FONT_MONO)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                option_pill("Clear History", false, Message::ClearHistory, palette),
             ]
-            .spacing(2),
-            Space::new().width(Length::Fill),
-            option_pill("Clear History", false, Message::ClearHistory, palette),
-        ]
-        .align_y(Alignment::Center)
-        .into()],
+            .align_y(Alignment::Center)
+            .into(),
+            row![
+                column![
+                    text("Clear Browsing Data")
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text("Clears history, saved session, downloads, and WebView2 cookies/cache")
+                        .size(11.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                option_pill(
+                    "Clear Browsing Data",
+                    false,
+                    Message::ClearBrowsingData,
+                    palette,
+                ),
+            ]
+            .align_y(Alignment::Center)
+            .into(),
+            row![
+                column![
+                    text("Reset Browser")
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text("Resets all settings, tabs, history, and WebView2 data to a clean first launch")
+                        .size(11.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_secondary),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                option_pill("Reset Browser", false, Message::ResetBrowser, palette),
+            ]
+            .align_y(Alignment::Center)
+            .into(),
+        ],
         palette,
     );
 
@@ -835,50 +1067,54 @@ fn import_panel<'a>(
 
     if let Some(banner_msg) = status_banner {
         let banner = grouped_card(
-            vec![row![
-                icons::view(Icon::Check, 15.0, palette.accent_blue),
-                text(banner_msg)
-                    .size(12.5)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()],
+            vec![
+                row![
+                    icons::view(Icon::Check, 15.0, palette.accent_blue),
+                    text(banner_msg)
+                        .size(12.5)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            ],
             palette,
         );
         root_col = root_col.push(banner);
     }
 
     if let Some(rep) = report {
-        let mut rep_rows: Vec<Element<'a, Message>> = vec![row![
-            icons::view(Icon::Check, 15.0, palette.accent_blue),
-            column![
-                text(format!("Imported from {}", rep.source_label))
-                    .size(13)
-                    .font(FONT_SANS)
-                    .color(palette.text_primary),
-                text(format!(
-                    "{} history · {} bookmarks · {} emails · {} accounts{}",
-                    rep.history_imported,
-                    rep.bookmarks_imported,
-                    rep.emails_imported,
-                    rep.accounts_imported,
-                    if rep.passwords_imported > 0 {
-                        format!(" · {} DPAPI passwords", rep.passwords_imported)
-                    } else {
-                        String::new()
-                    }
-                ))
-                .size(11.5)
-                .font(FONT_MONO)
-                .color(palette.text_secondary),
+        let mut rep_rows: Vec<Element<'a, Message>> = vec![
+            row![
+                icons::view(Icon::Check, 15.0, palette.accent_blue),
+                column![
+                    text(format!("Imported from {}", rep.source_label))
+                        .size(13)
+                        .font(FONT_SANS)
+                        .color(palette.text_primary),
+                    text(format!(
+                        "{} history · {} bookmarks · {} emails · {} accounts{}",
+                        rep.history_imported,
+                        rep.bookmarks_imported,
+                        rep.emails_imported,
+                        rep.accounts_imported,
+                        if rep.passwords_imported > 0 {
+                            format!(" · {} DPAPI passwords", rep.passwords_imported)
+                        } else {
+                            String::new()
+                        }
+                    ))
+                    .size(11.5)
+                    .font(FONT_MONO)
+                    .color(palette.text_secondary),
+                ]
+                .spacing(2),
             ]
-            .spacing(2),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()];
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        ];
 
         for warning in &rep.warnings {
             rep_rows.push(
@@ -893,23 +1129,25 @@ fn import_panel<'a>(
     }
 
     // 1. Detected Chrome / Edge / Brave Profiles
-    let mut profile_rows: Vec<Element<'a, Message>> = vec![row![
-        column![
-            text("Detected Local Browser Profiles")
-                .size(13)
-                .font(FONT_SANS)
-                .color(palette.text_primary),
-            text("Reads safe temp copies so you can migrate even while Chrome is open")
-                .size(11.5)
-                .font(FONT_SANS)
-                .color(palette.text_secondary),
+    let mut profile_rows: Vec<Element<'a, Message>> = vec![
+        row![
+            column![
+                text("Detected Local Browser Profiles")
+                    .size(13)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+                text("Reads safe temp copies so you can migrate even while Chrome is open")
+                    .size(11.5)
+                    .font(FONT_SANS)
+                    .color(palette.text_secondary),
+            ]
+            .spacing(2),
+            Space::new().width(Length::Fill),
+            option_pill("Rescan", false, Message::RescanBrowserProfiles, palette),
         ]
-        .spacing(2),
-        Space::new().width(Length::Fill),
-        option_pill("Rescan", false, Message::RescanBrowserProfiles, palette),
-    ]
-    .align_y(Alignment::Center)
-    .into()];
+        .align_y(Alignment::Center)
+        .into(),
+    ];
 
     if profiles.is_empty() {
         profile_rows.push(
@@ -1156,29 +1394,29 @@ fn import_panel<'a>(
         }
     }
 
-    root_col = root_col.push(subsection_label("Imported Emails & Quick Mail Sign-In", palette));
+    root_col = root_col.push(subsection_label(
+        "Imported Emails & Quick Mail Sign-In",
+        palette,
+    ));
     root_col = root_col.push(grouped_card(email_rows, palette));
 
     // 5. Saved Accounts Directory
-    let mut account_rows: Vec<Element<'a, Message>> = vec![row![
-        icons::view(Icon::Search, 13.5, palette.text_secondary),
-        text_input("Filter saved accounts by site or email...", accounts_search)
-            .on_input(Message::AccountsSearchChanged)
-            .font(FONT_SANS)
-            .size(12.5)
-            .padding([6, 8])
-            .width(Length::Fill)
-            .style(move |_, status| input_style(palette, true, status)),
-        option_pill(
-            "Clear All",
-            false,
-            Message::ClearImportedAccounts,
-            palette,
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .into()];
+    let mut account_rows: Vec<Element<'a, Message>> = vec![
+        row![
+            icons::view(Icon::Search, 13.5, palette.text_secondary),
+            text_input("Filter saved accounts by site or email...", accounts_search)
+                .on_input(Message::AccountsSearchChanged)
+                .font(FONT_SANS)
+                .size(12.5)
+                .padding([6, 8])
+                .width(Length::Fill)
+                .style(move |_, status| input_style(palette, true, status)),
+            option_pill("Clear All", false, Message::ClearImportedAccounts, palette,),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+    ];
 
     if accounts.is_empty() {
         account_rows.push(
@@ -1292,10 +1530,7 @@ fn subsection_label(label: &'static str, palette: GeistPalette) -> Element<'stat
     .into()
 }
 
-fn grouped_card<'a>(
-    rows: Vec<Element<'a, Message>>,
-    palette: GeistPalette,
-) -> Element<'a, Message> {
+fn grouped_card(rows: Vec<Element<'_, Message>>, palette: GeistPalette) -> Element<'_, Message> {
     let mut col = column![].spacing(0);
     let total = rows.len();
     for (idx, item) in rows.into_iter().enumerate() {

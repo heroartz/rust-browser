@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
     Synchronizes version across Cargo.toml and installer/velo.iss, verifies CHANGELOG.md,
-    runs workspace tests, commits, creates tag vX.Y.Z, and pushes main + tag to GitHub
-    to trigger the automated Windows release workflow.
+    blocks accidental local profile/DB leaks, runs formatting/clippy/tests, commits,
+    creates tag vX.Y.Z, and pushes main + tag to GitHub to trigger the automated Release workflow.
 
 .EXAMPLE
-    .\scripts\release.ps1 -Version 0.1.0
+    .\scripts\release.ps1 -Version 1.0.0
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -24,7 +24,19 @@ try {
     $tag = "v$Version"
     Write-Host "Preparing Velo release $tag..." -ForegroundColor Cyan
 
-    # 1. Verify CHANGELOG.md contains an explicit section for this version.
+    # 1. Hygiene gate: fail if any local SQLite DB, WebView2 profile, or session artifact exists in repo.
+    $forbidden = Get-ChildItem -Path $repoRoot -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.FullName -notmatch '\\(\.git|target|dist)\\' -and (
+            $_.Name -match '\.(db|db-wal|db-shm|dat|log)$' -or
+            $_.Name -in @('WebView2', 'EBWebView', 'VeloData', 'Velo-Dev', 'portable.flag')
+        )
+    }
+    if ($forbidden) {
+        $list = ($forbidden | ForEach-Object { $_.FullName }) -join "`n  "
+        throw "Refusing to release: local profile/database artifacts detected in repository:`n  $list"
+    }
+
+    # 2. Verify CHANGELOG.md contains an explicit section for this version.
     $changelogPath = Join-Path $repoRoot "CHANGELOG.md"
     if (-not (Test-Path $changelogPath)) {
         throw "CHANGELOG.md not found at $changelogPath"
@@ -35,13 +47,13 @@ try {
         throw "CHANGELOG.md does not contain a '## [$Version]' heading. Add release notes before running this script."
     }
 
-    # 2. Ensure tag does not already exist locally.
+    # 3. Ensure tag does not already exist locally.
     $existingTag = git tag -l $tag
     if ($existingTag) {
         throw "Git tag '$tag' already exists locally."
     }
 
-    # 3. Sync version in root Cargo.toml ([workspace.package]).
+    # 4. Sync version in root Cargo.toml ([workspace.package]).
     $cargoPath = Join-Path $repoRoot "Cargo.toml"
     $cargoRaw = Get-Content -Raw -Path $cargoPath
     $updatedCargo = [regex]::Replace(
@@ -55,7 +67,7 @@ try {
         Write-Host "Updated Cargo.toml workspace version to $Version"
     }
 
-    # 4. Sync default fallback version in installer/velo.iss.
+    # 5. Sync default fallback version in installer/velo.iss.
     $issPath = Join-Path $repoRoot "installer\velo.iss"
     if (Test-Path $issPath) {
         $issRaw = Get-Content -Raw -Path $issPath
@@ -71,8 +83,20 @@ try {
         }
     }
 
-    # 5. Verify compilation and unit tests before tagging.
+    # 6. Verify formatting, clippy lints, and unit tests before tagging.
     if (-not $SkipTests) {
+        Write-Host "Running cargo fmt --all -- --check..." -ForegroundColor Cyan
+        cargo fmt --all -- --check
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo fmt check failed with exit code $LASTEXITCODE"
+        }
+
+        Write-Host "Running cargo clippy --workspace --all-targets -- -D warnings..." -ForegroundColor Cyan
+        cargo clippy --workspace --all-targets -- -D warnings
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo clippy failed with exit code $LASTEXITCODE"
+        }
+
         Write-Host "Running cargo test --workspace..." -ForegroundColor Cyan
         cargo test --workspace
         if ($LASTEXITCODE -ne 0) {
@@ -80,7 +104,7 @@ try {
         }
     }
 
-    # 6. Commit any pending release/version changes, tag, and push main + tag.
+    # 7. Commit any pending release/version changes, tag, and push main + tag.
     git add -A
     $status = git status --porcelain
     if ($status) {

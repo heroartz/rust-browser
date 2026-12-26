@@ -86,7 +86,10 @@ pub fn discover_browser_profiles() -> Vec<DetectedBrowserProfile> {
     let roots = [
         (
             BrowserSourceKind::Chrome,
-            local_app_data.join("Google").join("Chrome").join("User Data"),
+            local_app_data
+                .join("Google")
+                .join("Chrome")
+                .join("User Data"),
         ),
         (
             BrowserSourceKind::Chrome,
@@ -131,12 +134,17 @@ pub fn discover_browser_profiles() -> Vec<DetectedBrowserProfile> {
             BrowserSourceKind::Edge => 1u8,
             BrowserSourceKind::Brave => 2u8,
         };
-        let dir_rank = |d: &str| if d == "Default" { 0u8 } else { 1u8 };
-        (browser_rank(a.browser), dir_rank(&a.profile_dir), &a.profile_dir).cmp(&(
-            browser_rank(b.browser),
-            dir_rank(&b.profile_dir),
-            &b.profile_dir,
-        ))
+        let dir_rank = |d: &str| u8::from(d != "Default");
+        (
+            browser_rank(a.browser),
+            dir_rank(&a.profile_dir),
+            &a.profile_dir,
+        )
+            .cmp(&(
+                browser_rank(b.browser),
+                dir_rank(&b.profile_dir),
+                &b.profile_dir,
+            ))
     });
 
     profiles
@@ -354,7 +362,10 @@ pub fn extract_profile_data(
                     origin_url: String::from("https://mail.google.com"),
                     username: norm,
                     encrypted_password: None,
-                    note: format!("{} signed-in Google account", profile.browser.display_name()),
+                    note: format!(
+                        "{} signed-in Google account",
+                        profile.browser.display_name()
+                    ),
                     source: source_tag.clone(),
                 });
             }
@@ -408,7 +419,8 @@ pub fn extract_profile_data(
                 }
                 Err(err) => {
                     warn!(?err, path = %web_data_path.display(), "Failed reading Chrome Web Data");
-                    data.warnings.push(format!("Autofill emails skipped: {err}"));
+                    data.warnings
+                        .push(format!("Autofill emails skipped: {err}"));
                 }
             }
         }
@@ -542,9 +554,7 @@ where
         if origin_url.is_empty() || username.is_empty() {
             continue;
         }
-        let password_plain = pass_idx
-            .and_then(|i| row.get(i))
-            .map_or("", String::as_str);
+        let password_plain = pass_idx.and_then(|i| row.get(i)).map_or("", String::as_str);
         let encrypted_password = if password_plain.is_empty() {
             None
         } else {
@@ -1039,18 +1049,18 @@ fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
                         let _ = chars.next();
                     }
                     row.push(std::mem::take(&mut field));
-                    if !row.iter().all(String::is_empty) {
-                        records.push(std::mem::take(&mut row));
-                    } else {
+                    if row.iter().all(String::is_empty) {
                         row.clear();
+                    } else {
+                        records.push(std::mem::take(&mut row));
                     }
                 }
                 '\n' => {
                     row.push(std::mem::take(&mut field));
-                    if !row.iter().all(String::is_empty) {
-                        records.push(std::mem::take(&mut row));
-                    } else {
+                    if row.iter().all(String::is_empty) {
                         row.clear();
+                    } else {
+                        records.push(std::mem::take(&mut row));
                     }
                 }
                 other => field.push(other),
@@ -1120,6 +1130,7 @@ impl Drop for TempFileCopy {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1182,8 +1193,7 @@ mod tests {
             Google,https://accounts.google.com,berat@gmail.com,\"p@ss,with\"\"quote\",Primary mail\r\n\
             GitHub,https://github.com,heroartz,sec123,\r\n";
 
-        let (accounts, emails) =
-            parse_chrome_passwords_csv(csv, |pw| Some(pw.as_bytes().to_vec()));
+        let (accounts, emails) = parse_chrome_passwords_csv(csv, |pw| Some(pw.as_bytes().to_vec()));
         assert_eq!(accounts.len(), 2);
         assert_eq!(accounts[0].username, "berat@gmail.com");
         assert_eq!(

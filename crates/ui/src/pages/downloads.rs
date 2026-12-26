@@ -158,7 +158,11 @@ pub fn view<'a>(
     // Filter out persisted records whose path is currently actively downloading above.
     let history_records: Vec<&DownloadRecord> = saved_records
         .iter()
-        .filter(|rec| !in_progress.iter().any(|live| live.file_path == rec.file_path))
+        .filter(|rec| {
+            !in_progress
+                .iter()
+                .any(|live| live.file_path == rec.file_path)
+        })
         .collect();
 
     if in_progress.is_empty() && history_records.is_empty() {
@@ -351,10 +355,7 @@ fn live_download_card<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Elem
     .into()
 }
 
-fn persisted_download_card<'a>(
-    rec: &'a DownloadRecord,
-    palette: GeistPalette,
-) -> Element<'a, Message> {
+fn persisted_download_card(rec: &DownloadRecord, palette: GeistPalette) -> Element<'_, Message> {
     let is_interrupted = rec.status == "interrupted";
     let exists_on_disk = rec.file_path.exists();
     let badge = file_type_badge(&rec.filename, !is_interrupted && exists_on_disk, palette);
@@ -465,7 +466,11 @@ fn persisted_download_card<'a>(
     .into()
 }
 
-fn file_type_badge(filename: &str, active: bool, palette: GeistPalette) -> Element<'static, Message> {
+fn file_type_badge(
+    filename: &str,
+    active: bool,
+    palette: GeistPalette,
+) -> Element<'static, Message> {
     let ext = Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())

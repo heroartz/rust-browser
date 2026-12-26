@@ -65,6 +65,9 @@ pub enum EngineEvent {
     LoadStarted,
     LoadFinished,
     FullScreenChanged(bool),
+    AudibleChanged(bool),
+    ProcessFailed,
+    NewTabRequested { url: String, background: bool },
     WebViewFocused,
     Shortcut(BrowserShortcut),
     Download(DownloadUpdate),
@@ -104,6 +107,7 @@ pub struct EngineConfig {
     pub devtools_enabled: bool,
     pub initially_visible: bool,
     pub renderer_process_limit: u32,
+    pub eco_mode: bool,
     pub adblock: Option<Arc<AdblockEngine>>,
     pub on_event: Option<EngineEventCallback>,
 }

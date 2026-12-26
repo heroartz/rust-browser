@@ -8,6 +8,8 @@ pub mod dwm;
 pub mod frameless;
 pub mod http;
 pub mod memory;
+pub mod single_instance;
+pub mod system;
 pub mod timer;
 pub mod vault;
 
@@ -51,10 +53,9 @@ pub fn open_path_default(path: &std::path::Path) -> std::io::Result<()> {
 
 /// Opens the current Windows user's Downloads folder in File Explorer.
 pub fn open_downloads_folder() -> std::io::Result<()> {
-    let downloads = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("Downloads"))
-        .unwrap_or_else(std::env::temp_dir);
+    let downloads = std::env::var_os("USERPROFILE").map_or_else(std::env::temp_dir, |p| {
+        std::path::PathBuf::from(p).join("Downloads")
+    });
     std::process::Command::new("explorer.exe")
         .arg(downloads)
         .spawn()

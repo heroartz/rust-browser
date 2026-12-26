@@ -14,9 +14,32 @@ mod sidebar;
 mod theme;
 mod topbar;
 
-use app::BrowserApp;
+use app::{BrowserApp, LaunchOptions, set_launch_options, set_single_instance_rx};
+use iced::futures::channel::mpsc;
 use iced::{Size, window};
 use tracing_subscriber::EnvFilter;
+use velo_storage::StoragePaths;
+use velo_win_platform::single_instance::{SingleInstanceOutcome, acquire_or_forward};
+use velo_win_platform::system::{
+    SystemHardwareProfile, install_crash_log_panic_hook, is_webview2_runtime_installed,
+    show_webview2_missing_dialog,
+};
+
+fn parse_launch_options() -> LaunchOptions {
+    let mut opts = LaunchOptions::default();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--portable" => opts.portable = true,
+            "--fresh" => opts.fresh = true,
+            "--reset-profile" => opts.reset_profile = true,
+            other if !other.starts_with('-') && opts.initial_url.is_none() => {
+                opts.initial_url = Some(other.to_owned());
+            }
+            _ => {}
+        }
+    }
+    opts
+}
 
 fn main() -> iced::Result {
     tracing_subscriber::fmt()
@@ -26,14 +49,55 @@ fn main() -> iced::Result {
         .with_target(false)
         .init();
 
-    // Use hardware-accelerated DX12 with native Windows DWM VSync (`AutoVsync`) so
-    // iced never starves WebView2 or floods integrated GPUs.
-    // SAFETY: Called at startup before any worker threads are spawned.
+    let launch_opts = parse_launch_options();
+
+    // 1. Verify Microsoft Edge WebView2 Runtime before opening a blank browser window.
+    if !is_webview2_runtime_installed() {
+        show_webview2_missing_dialog();
+        return Ok(());
+    }
+
+    // 2. Single-instance enforcement (isolated per Release vs. Debug channel):
+    // if Velo is already running, focus it & forward any URL argument, then exit cleanly.
+    let instance_channel = if cfg!(debug_assertions) {
+        "Dev"
+    } else if launch_opts.portable {
+        "Portable"
+    } else {
+        "Release"
+    };
+
+    let _instance_guard =
+        match acquire_or_forward(instance_channel, launch_opts.initial_url.as_deref()) {
+            SingleInstanceOutcome::ForwardedToExisting => return Ok(()),
+            SingleInstanceOutcome::Primary(guard) => {
+                let (tx, rx) = mpsc::unbounded();
+                guard.start_listener(move |cmd| {
+                    let _ = tx.unbounded_send(cmd);
+                });
+                set_single_instance_rx(rx);
+                guard
+            }
+        };
+
+    // 3. Install release crash-log panic hook under isolated profile logs/ directory.
+    if let Ok(paths) = StoragePaths::initialize_with_options(launch_opts.portable, false) {
+        install_crash_log_panic_hook(paths.logs_dir);
+    }
+
+    // 4. Configure DX12 backend + low-power GPU hint on low-spec ("Patates PC") hardware.
+    let hw = SystemHardwareProfile::detect();
+    // SAFETY: Called on main thread at startup before iced/wgpu worker threads are spawned.
     unsafe {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             std::env::set_var("WGPU_BACKEND", "dx12");
         }
+        if hw.is_low_spec && std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
+            std::env::set_var("WGPU_POWER_PREFERENCE", "low-power");
+        }
     }
+
+    set_launch_options(launch_opts);
 
     iced::application(BrowserApp::boot, BrowserApp::update, BrowserApp::view)
         .title(BrowserApp::title)

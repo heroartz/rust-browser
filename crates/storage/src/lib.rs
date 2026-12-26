@@ -1,8 +1,11 @@
-//! Local Windows storage (`%LOCALAPPDATA%\Velo\`) backed by bundled SQLite in
-//! WAL mode (`velo.db`): browsing history, bookmarks, crash/restart lazy session
-//! recovery, and persistent `AppConfig` + adblock allowlist settings.
+//! Local Windows storage (`%LOCALAPPDATA%\Velo\` in Release, `%LOCALAPPDATA%\Velo-Dev\`
+//! in Debug, or `<exe_dir>\VeloData\` in explicit Portable mode) backed by bundled
+//! SQLite in WAL mode (`velo.db`) + debounced background writer (`AsyncDbWriter`).
 
 pub mod chrome_import;
+pub mod writer;
+
+pub use writer::{AsyncDbWriter, DbWriteOp};
 
 use chrome_import::{RawAccountImport, RawBookmarkImport, RawEmailImport, RawHistoryImport};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,13 +14,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 use velo_core::{
     AppConfig, Bookmark, DownloadRecord, HistoryEntry, ImportedEmail, PageTarget, SavedAccount,
     SearchEngine, TabLifecycle, TabMeta, UpdateCache, resolve_input,
 };
 
-const APP_DIR_NAME: &str = "Velo";
+const APP_DIR_RELEASE: &str = "Velo";
+const APP_DIR_DEBUG: &str = "Velo-Dev";
+const PORTABLE_FLAG_NAME: &str = "portable.flag";
+const PORTABLE_DATA_DIR: &str = "VeloData";
 const KEY_APP_CONFIG: &str = "app_config_json";
 const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
 const KEY_UPDATE_CACHE: &str = "update_cache_json";
@@ -44,28 +50,81 @@ pub enum StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
-/// Resolved Windows `%LOCALAPPDATA%\Velo\` directory layout.
+/// Pure profile root resolver guaranteeing strict Debug vs. Release isolation and
+/// opt-in Portable mode (`--portable` flag or `portable.flag` beside `velo.exe`).
+#[must_use]
+pub fn resolve_storage_root(
+    local_app_data: &Path,
+    exe_dir: Option<&Path>,
+    is_debug_build: bool,
+    force_portable: bool,
+) -> PathBuf {
+    let has_portable_flag = exe_dir.is_some_and(|dir| dir.join(PORTABLE_FLAG_NAME).exists());
+    if (force_portable || has_portable_flag)
+        && let Some(dir) = exe_dir
+    {
+        return dir.join(PORTABLE_DATA_DIR);
+    }
+
+    let folder_name = if is_debug_build {
+        APP_DIR_DEBUG
+    } else {
+        APP_DIR_RELEASE
+    };
+    local_app_data.join(folder_name)
+}
+
+/// Resolved Windows user profile directory layout (isolated between Debug and Release).
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
     pub root: PathBuf,
     pub webview2_data: PathBuf,
     pub database_file: PathBuf,
     pub custom_filters_file: PathBuf,
+    pub adblock_cache_file: PathBuf,
+    pub logs_dir: PathBuf,
+    /// True when this profile had no existing `velo.db` prior to launch (guaranteed clean first run).
+    pub is_first_run: bool,
+    /// True when running in explicit `--portable` / `portable.flag` mode.
+    pub is_portable: bool,
 }
 
 impl StoragePaths {
-    /// Resolves and ensures `%LOCALAPPDATA%\Velo\` and its subdirectories exist.
+    /// Resolves and ensures the profile directory exists using standard Debug/Release isolation.
     pub fn initialize() -> StorageResult<Self> {
-        let base = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir);
+        Self::initialize_with_options(false, false)
+    }
 
-        let root = base.join(APP_DIR_NAME);
+    /// Resolves and initializes the profile directory, honoring `--portable` and `--reset-profile`.
+    pub fn initialize_with_options(
+        force_portable: bool,
+        reset_profile: bool,
+    ) -> StorageResult<Self> {
+        let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
+
+        let exe_dir = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+
+        let is_debug = cfg!(debug_assertions);
+        let root = resolve_storage_root(&base, exe_dir.as_deref(), is_debug, force_portable);
+        let is_portable = exe_dir
+            .as_deref()
+            .is_some_and(|dir| root == dir.join(PORTABLE_DATA_DIR));
+
         let webview2_data = root.join("WebView2");
         let database_file = root.join("velo.db");
         let custom_filters_file = root.join("filters.txt");
+        let adblock_cache_file = root.join("adblock-cache.dat");
+        let logs_dir = root.join("logs");
 
-        for dir in [&root, &webview2_data] {
+        if reset_profile && root.exists() {
+            Self::wipe_profile_files(&root, &database_file, &adblock_cache_file, &webview2_data);
+        }
+
+        let is_first_run = !database_file.exists();
+
+        for dir in [&root, &webview2_data, &logs_dir] {
             fs::create_dir_all(dir).map_err(|source| StorageError::CreateDir {
                 path: dir.clone(),
                 source,
@@ -77,7 +136,34 @@ impl StoragePaths {
             webview2_data,
             database_file,
             custom_filters_file,
+            adblock_cache_file,
+            logs_dir,
+            is_first_run,
+            is_portable,
         })
+    }
+
+    /// Deletes local database, WAL sidecars, adblock cache, and WebView2 profile files cleanly.
+    pub fn reset_profile_on_disk(&self) {
+        Self::wipe_profile_files(
+            &self.root,
+            &self.database_file,
+            &self.adblock_cache_file,
+            &self.webview2_data,
+        );
+        let _ = fs::create_dir_all(&self.webview2_data);
+        let _ = fs::create_dir_all(&self.logs_dir);
+    }
+
+    fn wipe_profile_files(root: &Path, db_file: &Path, adblock_cache: &Path, webview2_dir: &Path) {
+        let _ = fs::remove_file(db_file);
+        let _ = fs::remove_file(root.join("velo.db-wal"));
+        let _ = fs::remove_file(root.join("velo.db-shm"));
+        let _ = fs::remove_file(adblock_cache);
+        if webview2_dir.exists() {
+            let _ = fs::remove_dir_all(webview2_dir);
+        }
+        info!(root = %root.display(), "Reset Velo profile data cleanly");
     }
 }
 
@@ -359,13 +445,24 @@ impl VeloDatabase {
                 total_bytes = MAX(downloads.total_bytes, excluded.total_bytes),
                 status = excluded.status,
                 created_at_unix = excluded.created_at_unix",
-            params![url, filename, path_str.as_ref(), total_bytes as i64, status, now],
+            params![
+                url,
+                filename,
+                path_str.as_ref(),
+                total_bytes as i64,
+                status,
+                now
+            ],
         )?;
         Ok(())
     }
 
     /// Searches persisted downloads ordered newest-first.
-    pub fn search_downloads(&self, query: &str, limit: usize) -> StorageResult<Vec<DownloadRecord>> {
+    pub fn search_downloads(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<DownloadRecord>> {
         let trimmed = query.trim();
         let mut out = Vec::new();
         if trimmed.is_empty() {
@@ -541,12 +638,20 @@ impl VeloDatabase {
         })?;
 
         for row in rows {
-            let (url, title, pinned, is_active) = row?;
-            let target = if url.starts_with("http://") || url.starts_with("https://") {
-                PageTarget::Web(url)
-            } else {
-                resolve_input(&url, search_engine)
+            let Ok((url, title, pinned, is_active)) = row else {
+                warn!("Skipping corrupt session_tabs row during recovery");
+                continue;
             };
+            let trimmed_url = url.trim();
+            if trimmed_url.is_empty() {
+                continue;
+            }
+            let target =
+                if trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://") {
+                    PageTarget::Web(trimmed_url.to_owned())
+                } else {
+                    resolve_input(trimmed_url, search_engine)
+                };
             let mut tab = TabMeta::from_target(target);
             if !title.trim().is_empty() {
                 tab.title = title;
@@ -565,6 +670,36 @@ impl VeloDatabase {
             let clamped = active_idx.min(tabs.len() - 1);
             Ok(Some((tabs, clamped)))
         }
+    }
+
+    /// Clears saved session tabs from SQLite.
+    pub fn clear_session(&self) -> StorageResult<()> {
+        self.conn.execute("DELETE FROM session_tabs", [])?;
+        Ok(())
+    }
+
+    /// Clears browsing history, saved session tabs, and download records atomically.
+    pub fn clear_browsing_data(&mut self) -> StorageResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        tx.execute("DELETE FROM downloads", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Resets all user tables and settings back to factory clean state.
+    pub fn reset_all_tables(&mut self) -> StorageResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM bookmarks", [])?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        tx.execute("DELETE FROM downloads", [])?;
+        tx.execute("DELETE FROM imported_emails", [])?;
+        tx.execute("DELETE FROM saved_accounts", [])?;
+        tx.execute("DELETE FROM settings", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -591,7 +726,16 @@ impl VeloDatabase {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => match serde_json::from_str(&json) {
+                Ok(cfg) => Ok(Some(cfg)),
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        "Corrupt AppConfig JSON detected; falling back to defaults"
+                    );
+                    Ok(None)
+                }
+            },
             None => Ok(None),
         }
     }
@@ -853,15 +997,19 @@ impl VeloDatabase {
 
     /// Deletes a single imported email record.
     pub fn delete_imported_email(&self, email_id: i64) -> StorageResult<()> {
-        self.conn
-            .execute("DELETE FROM imported_emails WHERE id = ?1", params![email_id])?;
+        self.conn.execute(
+            "DELETE FROM imported_emails WHERE id = ?1",
+            params![email_id],
+        )?;
         Ok(())
     }
 
     /// Deletes a single saved account record.
     pub fn delete_saved_account(&self, account_id: i64) -> StorageResult<()> {
-        self.conn
-            .execute("DELETE FROM saved_accounts WHERE id = ?1", params![account_id])?;
+        self.conn.execute(
+            "DELETE FROM saved_accounts WHERE id = ?1",
+            params![account_id],
+        )?;
         Ok(())
     }
 
@@ -924,6 +1072,7 @@ fn unix_now() -> i64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -931,14 +1080,16 @@ mod tests {
     fn persists_history_bookmarks_config_and_lazy_session() {
         let mut db = VeloDatabase::open_in_memory().expect("in-memory sqlite should open");
 
-        db.record_visit("https://vercel.com", "Vercel").expect("visit 1");
+        db.record_visit("https://vercel.com", "Vercel")
+            .expect("visit 1");
         db.record_visit("https://vercel.com", "Vercel: Build and deploy")
             .expect("visit 2");
         let hits = db.search_history("vercel", 10).expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].visit_count, 2);
 
-        db.add_bookmark("https://github.com", "GitHub").expect("bookmark");
+        db.add_bookmark("https://github.com", "GitHub")
+            .expect("bookmark");
         assert!(db.is_bookmarked("https://github.com").expect("check"));
         assert_eq!(db.search_bookmarks("git", 5).expect("bm search").len(), 1);
 
@@ -960,5 +1111,50 @@ mod tests {
         let cfg = AppConfig::default();
         db.save_config(&cfg).expect("save cfg");
         assert_eq!(db.load_config().expect("load cfg"), Some(cfg));
+    }
+
+    #[test]
+    fn isolates_debug_release_and_portable_profile_paths() {
+        let local = PathBuf::from(r"C:\Users\Test\AppData\Local");
+        let exe = PathBuf::from(r"C:\Apps\Velo");
+
+        assert_eq!(
+            resolve_storage_root(&local, Some(&exe), true, false),
+            local.join("Velo-Dev")
+        );
+        assert_eq!(
+            resolve_storage_root(&local, Some(&exe), false, false),
+            local.join("Velo")
+        );
+        assert_eq!(
+            resolve_storage_root(&local, Some(&exe), false, true),
+            exe.join("VeloData")
+        );
+    }
+
+    #[test]
+    fn recovers_gracefully_from_corrupt_config_and_empty_or_broken_session() {
+        let db = VeloDatabase::open_in_memory().expect("in-memory sqlite");
+        // Corrupt JSON in settings must not crash startup
+        db.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                params![KEY_APP_CONFIG, "{broken json"],
+            )
+            .expect("insert corrupt config");
+        assert_eq!(db.load_config().expect("corrupt config fallback"), None);
+
+        // Blank/corrupt session rows must fall back cleanly to None -> single velo://newtab
+        db.conn
+            .execute(
+                "INSERT INTO session_tabs (position, url, title, pinned, is_active) VALUES (0, '   ', '', 0, 1)",
+                [],
+            )
+            .expect("insert blank session row");
+        assert!(
+            db.load_session(&SearchEngine::Google)
+                .expect("session load")
+                .is_none()
+        );
     }
 }

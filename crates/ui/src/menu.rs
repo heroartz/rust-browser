@@ -53,7 +53,14 @@ pub fn view_panel(
     });
 
     let group_tabs = column![
-        menu_row(Icon::Plus, "New Tab", Some("Ctrl+T"), false, Message::NewTab, palette),
+        menu_row(
+            Icon::Plus,
+            "New Tab",
+            Some("Ctrl+T"),
+            false,
+            Message::NewTab,
+            palette
+        ),
         menu_row(
             Icon::Search,
             "Command Palette",
@@ -310,7 +317,11 @@ fn menu_row(
                 .color(palette.text_secondary),
         );
     } else if chevron {
-        r = r.push(icons::view(Icon::ChevronRight, 12.0, palette.text_secondary));
+        r = r.push(icons::view(
+            Icon::ChevronRight,
+            12.0,
+            palette.text_secondary,
+        ));
     }
 
     button(r.padding(Padding::from([7, 10])))

@@ -9,18 +9,22 @@ use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Length, Padding};
 use velo_win_platform::memory::MemorySnapshot;
 
-pub fn view<'a>(
+pub fn view(
     palette: GeistPalette,
     memory: MemorySnapshot,
     live_webviews: usize,
     total_tabs: usize,
     blocked_count: u64,
-    db_path_display: &'a str,
-) -> Element<'a, Message> {
+    db_path_display: &str,
+) -> Element<'_, Message> {
     let rows = column![
         spec_row("Version", env!("CARGO_PKG_VERSION"), palette),
         divider(palette),
-        spec_row("Platform", "Windows 10/11 (x64 Native Win32 / DWM)", palette),
+        spec_row(
+            "Platform",
+            "Windows 10/11 (x64 Native Win32 / DWM)",
+            palette
+        ),
         divider(palette),
         spec_row("UI Chrome", "iced 0.14 · wgpu DirectX 12", palette),
         divider(palette),

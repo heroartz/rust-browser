@@ -14,14 +14,17 @@ use crate::pages::settings::SettingsSection;
 use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
 use crate::palette::{self, PALETTE_INPUT_ID, PaletteCommand, PaletteItem, PaletteState};
 use crate::sidebar::{self, SidebarProps};
-use crate::theme::{GeistPalette, RADIUS_LG, box_style};
+use crate::theme::{FONT_MONO, FONT_SANS, GeistPalette, RADIUS_LG, box_style, pill_button_style};
 use crate::topbar::{self, ADDRESS_BAR_ID, FRAME_PADDING, STATUS_BAR_HEIGHT};
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::futures::channel::oneshot;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{Id, Space, column, container, operation, row};
-use iced::{Color, Element, Length, Padding, Subscription, Task, Theme, clipboard, stream, time, window};
+use iced::widget::{Id, Space, button, column, container, operation, row, text};
+use iced::{
+    Alignment, Color, Element, Length, Padding, Subscription, Task, Theme, clipboard, stream, time,
+    window,
+};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -33,9 +36,11 @@ use velo_adblock::AdblockEngine;
 use velo_core::{
     AppConfig, Bookmark, DEFAULT_UPDATE_CHECK_INTERVAL_SECS, DetectedBrowserProfile,
     DownloadRecord, HistoryEntry, ImportOptions, ImportReport, ImportedEmail, InternalPage,
-    LayoutMode, PageTarget, SavedAccount, SearchEngine, SuspensionAction, TabId, TabMemoryState,
-    TabMeta, ThemeMode, UpdateCache, UpdateCheckOutcome, WebThemePreference, evaluate_suspension,
-    parse_github_owner_repo, parse_github_release_response, resolve_input,
+    LayoutMode, PageTarget, PerformanceProfile, SavedAccount, SearchEngine, StartupBehavior,
+    SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, UpdateCache, UpdateCheckOutcome,
+    UpdateReleaseInfo, WebThemePreference, WindowBoundsConfig, evaluate_suspension_with_pressure,
+    parse_github_owner_repo, parse_github_release_response, parse_sha256_for_asset, resolve_input,
+    verify_sha256_hex,
 };
 use velo_engine::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
@@ -44,35 +49,61 @@ use velo_engine::{
 use velo_storage::chrome_import::{
     discover_browser_profiles, import_chrome_csv_into_db, import_chrome_profile_into_db,
 };
-use velo_storage::{StoragePaths, VeloDatabase};
+use velo_storage::{AsyncDbWriter, DbWriteOp, StoragePaths, VeloDatabase};
 use velo_win_platform::dialog::pick_csv_file;
 use velo_win_platform::dwm::{DwmThemeConfig, apply_dwm_styling, sample_dwm_timing, set_dwm_theme};
 use velo_win_platform::frameless::{
-    TitlebarMetrics, client_geometry, close_window, focus_window, install_frameless_subclass,
-    minimize_window, set_move_callback, set_resize_callback, set_window_fullscreen,
-    toggle_maximize_window, update_titlebar_metrics,
+    TitlebarMetrics, bring_window_to_foreground, client_geometry, close_window, focus_window,
+    get_window_bounds, install_frameless_subclass, is_window_focused, is_window_minimized,
+    minimize_window, restore_window_bounds, set_move_callback, set_resize_callback,
+    set_window_fullscreen, toggle_maximize_window, update_titlebar_metrics,
 };
-use velo_win_platform::http::https_get_json;
+use velo_win_platform::http::{https_download_to_file, https_get_json, https_get_url_text};
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
-use velo_win_platform::{open_downloads_folder, open_path_default, reveal_in_explorer};
+use velo_win_platform::single_instance::SingleInstanceCommand;
+use velo_win_platform::system::{SystemHardwareProfile, sha256_file_hex};
 use velo_win_platform::vault::{protect_secret, unprotect_secret};
+use velo_win_platform::{open_downloads_folder, open_path_default, reveal_in_explorer};
 use windows::Win32::Foundation::HWND;
 
 const BLUR_TARGET_ID: &str = "__velo_blur_sink";
 const MAX_CLOSED_TAB_HISTORY: usize = 25;
 const MAINTENANCE_INTERVAL_SECS: u64 = 30;
-const TELEMETRY_SAMPLE_SECS: u64 = 3;
+const TELEMETRY_SAMPLE_SECS_STANDARD: u64 = 3;
+const TELEMETRY_SAMPLE_SECS_ECO: u64 = 8;
 const UPDATE_STARTUP_DELAY_SECS: u64 = 4;
 const UPDATE_HTTP_TIMEOUT_MS: i32 = 6_500;
+const UPDATE_DOWNLOAD_TIMEOUT_MS: i32 = 30_000;
 
+/// CLI flags passed from `main()` into `BrowserApp::boot()`.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub portable: bool,
+    pub fresh: bool,
+    pub reset_profile: bool,
+    pub initial_url: Option<String>,
+}
+
+static LAUNCH_OPTIONS: OnceLock<LaunchOptions> = OnceLock::new();
 static ENGINE_EVENT_RX: OnceLock<Mutex<Option<UnboundedReceiver<TabEngineEvent>>>> =
     OnceLock::new();
+static SINGLE_INSTANCE_RX: OnceLock<Mutex<Option<UnboundedReceiver<SingleInstanceCommand>>>> =
+    OnceLock::new();
+
+pub fn set_launch_options(opts: LaunchOptions) {
+    let _ = LAUNCH_OPTIONS.set(opts);
+}
+
+pub fn set_single_instance_rx(rx: UnboundedReceiver<SingleInstanceCommand>) {
+    let _ = SINGLE_INSTANCE_RX.set(Mutex::new(Some(rx)));
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowReady(Option<u64>),
     WindowResized(f32),
     EngineEvent(TabEngineEvent),
+    SingleInstance(SingleInstanceCommand),
     AnimFrame,
     TelemetryTick,
     MaintenanceTick,
@@ -159,11 +190,16 @@ pub enum Message {
     // Settings (`velo://settings`)
     SelectSettingsSection(SettingsSection),
     SettingsSearchChanged(String),
+    SetPerformanceProfile(PerformanceProfile),
+    SetStartupBehavior(StartupBehavior),
     SetTheme(ThemeMode),
     SetWebThemePreference(WebThemePreference),
     SetSearchEngine(SearchEngine),
     HomepageDraftChanged(String),
     ApplyHomepage,
+    ClearBrowsingData,
+    ResetBrowser,
+    ReloadCrashedTab,
 
     // Chrome / Chromium Import & Accounts
     OpenImportSettings,
@@ -177,7 +213,10 @@ pub enum Message {
     StartChromeCsvImport,
     ChromeImportCompleted(Result<ImportReport, String>),
     AccountsSearchChanged(String),
-    CopyToClipboard { label: String, text: String },
+    CopyToClipboard {
+        label: String,
+        text: String,
+    },
     CopyAccountPassword(i64),
     OpenUrlInNewTab(String),
     DeleteImportedEmail(i64),
@@ -194,16 +233,20 @@ pub enum Message {
         outcome: UpdateCheckOutcome,
     },
     OpenUpdateDownload,
+    InstallVerifiedUpdate,
+    UpdateInstallCompleted(Result<PathBuf, String>),
     DismissUpdateNotification,
 }
 
 pub struct BrowserApp {
     started_at: Instant,
+    hardware: SystemHardwareProfile,
     config: AppConfig,
     settings_section: SettingsSection,
     settings_search: String,
     storage: Option<StoragePaths>,
     db: Option<VeloDatabase>,
+    db_writer: Option<AsyncDbWriter>,
     db_path_display: String,
     adblock: Arc<AdblockEngine>,
 
@@ -260,72 +303,89 @@ pub struct BrowserApp {
     // In-app lightweight GitHub Releases update checker
     update_cache: UpdateCache,
     update_checking: bool,
+    update_installing: bool,
     update_status_text: Option<String>,
 }
 
 impl BrowserApp {
     pub fn boot() -> (Self, Task<Message>) {
-        let storage = match StoragePaths::initialize() {
+        let launch_opts = LAUNCH_OPTIONS.get().cloned().unwrap_or_default();
+        let hardware = SystemHardwareProfile::detect();
+
+        let storage = match StoragePaths::initialize_with_options(
+            launch_opts.portable,
+            launch_opts.reset_profile,
+        ) {
             Ok(paths) => Some(paths),
             Err(err) => {
-                error!(?err, "Failed to initialize %LOCALAPPDATA%\\Velo storage");
+                error!(?err, "Failed to initialize Velo storage profile");
                 None
             }
         };
 
-        let db_path_display = storage
-            .as_ref()
-            .map_or_else(|| String::from("in-memory"), |p| p.database_file.display().to_string());
+        let is_first_run = storage.as_ref().is_none_or(|p| p.is_first_run);
+        let db_path_display = storage.as_ref().map_or_else(
+            || String::from("in-memory"),
+            |p| p.database_file.display().to_string(),
+        );
 
-        let db = storage
-            .as_ref()
-            .and_then(|paths| match VeloDatabase::open(&paths.database_file) {
-                Ok(db) => Some(db),
-                Err(err) => {
-                    error!(?err, "Failed to open SQLite WAL database");
-                    None
-                }
-            });
+        let db =
+            storage
+                .as_ref()
+                .and_then(|paths| match VeloDatabase::open(&paths.database_file) {
+                    Ok(db) => Some(db),
+                    Err(err) => {
+                        error!(?err, "Failed to open SQLite WAL database");
+                        None
+                    }
+                });
 
-        // Load persisted config, migrating the earlier `velo://newtab` default to Google.
-        let mut config = db
+        let db_writer = storage
+            .as_ref()
+            .map(|paths| AsyncDbWriter::spawn(paths.database_file.clone()));
+
+        let config = db
             .as_ref()
             .and_then(|d| d.load_config().ok().flatten())
             .unwrap_or_default();
-        if config.homepage == "velo://newtab" {
-            config.homepage = String::from("https://www.google.com");
-            if let Some(d) = &db {
-                let _ = d.save_config(&config);
-            }
-        }
 
         let allowlist = db
             .as_ref()
             .map(|d| d.load_adblock_allowlist().unwrap_or_default())
             .unwrap_or_default();
 
-        let custom_filters = storage.as_ref().map(|p| p.custom_filters_file.as_path());
-        let adblock = Arc::new(AdblockEngine::initialize(
+        let custom_filters = storage.as_ref().map(|p| p.custom_filters_file.clone());
+        let adblock_cache = storage.as_ref().map(|p| p.adblock_cache_file.clone());
+        // Non-blocking background initialization so startup never stalls compiling EasyList rules.
+        let adblock = AdblockEngine::initialize_async(
             config.adblock_enabled,
             custom_filters,
+            adblock_cache,
             allowlist,
-        ));
+        );
         let allowlisted_hosts_cache = adblock.allowlisted_hosts();
 
-        let (tabs, active_index) = match db
-            .as_ref()
-            .and_then(|d| d.load_session(&config.search_engine).ok().flatten())
+        // Zero-leak startup policy:
+        // - Fresh profile, `--fresh`, `--reset-profile`, or default `StartupBehavior::NewTab`
+        //   ALWAYS boots with a single clean `velo://newtab` (never leaks dev tabs!).
+        // - Only restores prior session when user explicitly enabled `StartupBehavior::RestoreSession`.
+        let (tabs, active_index) = if let Some(raw_cli_url) = launch_opts.initial_url.as_deref() {
+            let target = resolve_cli_url(raw_cli_url, &config.search_engine);
+            (vec![TabMeta::from_target(target)], 0)
+        } else if !is_first_run
+            && !launch_opts.fresh
+            && !launch_opts.reset_profile
+            && config.startup_behavior == StartupBehavior::RestoreSession
         {
-            Some((restored, idx))
-                if !(restored.len() == 1
-                    && restored[0].target == PageTarget::Internal(InternalPage::NewTab)) =>
+            match db
+                .as_ref()
+                .and_then(|d| d.load_session(&config.search_engine).ok().flatten())
             {
-                (restored, idx)
+                Some((restored, idx)) => (restored, idx),
+                None => (vec![TabMeta::new_tab()], 0),
             }
-            _ => {
-                let initial_target = resolve_input(&config.homepage, &config.search_engine);
-                (vec![TabMeta::from_target(initial_target)], 0)
-            }
+        } else {
+            (vec![TabMeta::new_tab()], 0)
         };
 
         let bookmarks_cache = db
@@ -353,14 +413,19 @@ impl BrowserApp {
         let _ = ENGINE_EVENT_RX.set(Mutex::new(Some(event_rx)));
 
         let homepage_draft = config.homepage.clone();
+        let eco_active = config.is_eco_active(hardware.is_low_spec);
+        let mut anim = UiAnimations::default();
+        anim.set_reduced_motion(eco_active);
 
         let app = Self {
             started_at: Instant::now(),
+            hardware,
             config,
             settings_section: SettingsSection::default(),
             settings_search: String::new(),
             storage,
             db,
+            db_writer,
             db_path_display,
             adblock,
             hwnd: None,
@@ -394,7 +459,7 @@ impl BrowserApp {
             newtab_query: String::new(),
             homepage_draft,
             palette: PaletteState::default(),
-            anim: UiAnimations::default(),
+            anim,
             detected_profiles: Vec::new(),
             selected_profile_idx: 0,
             import_options: ImportOptions::default(),
@@ -406,6 +471,7 @@ impl BrowserApp {
             accounts_search: String::new(),
             update_cache,
             update_checking: false,
+            update_installing: false,
             update_status_text: None,
         };
 
@@ -416,7 +482,10 @@ impl BrowserApp {
             sample_memory_async(None),
         ];
         if should_auto_check {
-            startup_tasks.push(check_updates_async(false, Duration::from_secs(UPDATE_STARTUP_DELAY_SECS)));
+            startup_tasks.push(check_updates_async(
+                false,
+                Duration::from_secs(UPDATE_STARTUP_DELAY_SECS),
+            ));
         }
 
         (app, Task::batch(startup_tasks))
@@ -432,7 +501,7 @@ impl BrowserApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(5);
+        let mut subs = Vec::with_capacity(6);
 
         subs.push(keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed { key, modifiers, .. } => {
@@ -441,10 +510,9 @@ impl BrowserApp {
             _ => None,
         }));
 
-        subs.push(
-            window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
-        );
+        subs.push(window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)));
         subs.push(Subscription::run(engine_event_stream).map(Message::EngineEvent));
+        subs.push(Subscription::run(single_instance_stream).map(Message::SingleInstance));
 
         // Strictly on-demand frame ticks ONLY while a micro-animation is running (0% idle CPU/GPU!).
         if self.anim.is_active() {
@@ -452,10 +520,12 @@ impl BrowserApp {
         }
 
         if self.config.show_metrics_badge && !self.is_fullscreen {
-            subs.push(
-                time::every(Duration::from_secs(TELEMETRY_SAMPLE_SECS))
-                    .map(|_| Message::TelemetryTick),
-            );
+            let interval = if self.eco_active() {
+                TELEMETRY_SAMPLE_SECS_ECO
+            } else {
+                TELEMETRY_SAMPLE_SECS_STANDARD
+            };
+            subs.push(time::every(Duration::from_secs(interval)).map(|_| Message::TelemetryTick));
         }
 
         let needs_maintenance = self.pool.as_ref().is_some_and(|p| p.live_count() > 0);
@@ -500,6 +570,12 @@ impl BrowserApp {
             }
             Message::TelemetryTick => {
                 if self.config.show_metrics_badge {
+                    if let Some(hwnd) = self.hwnd
+                        && (is_window_minimized(hwnd)
+                            || (self.eco_active() && !is_window_focused(hwnd)))
+                    {
+                        return Task::none();
+                    }
                     if let Some(dwm) = sample_dwm_timing() {
                         self.anim.fps.record_dwm_sample(
                             dwm.total_frames,
@@ -512,6 +588,15 @@ impl BrowserApp {
                 }
             }
             Message::EngineEvent(tab_event) => return self.handle_engine_event(tab_event),
+            Message::SingleInstance(cmd) => {
+                if let Some(hwnd) = self.hwnd {
+                    bring_window_to_foreground(hwnd);
+                }
+                if let SingleInstanceCommand::OpenUrl(raw_url) = cmd {
+                    let target = resolve_cli_url(&raw_url, &self.config.search_engine);
+                    return self.open_new_tab(target);
+                }
+            }
             Message::MaintenanceTick => return self.on_maintenance_tick(),
             Message::MemorySampled(snapshot) => {
                 if self.memory.differs_meaningfully(snapshot)
@@ -543,7 +628,23 @@ impl BrowserApp {
                 self.set_fullscreen(!self.is_fullscreen);
             }
             Message::Close => {
+                if !self.is_fullscreen
+                    && let Some(hwnd) = self.hwnd
+                    && let Some((x, y, width, height, maximized)) = get_window_bounds(hwnd)
+                {
+                    self.config.window_bounds = Some(WindowBoundsConfig {
+                        x,
+                        y,
+                        width,
+                        height,
+                        maximized,
+                    });
+                    self.persist_config();
+                }
                 self.persist_session();
+                if let Some(writer) = &mut self.db_writer {
+                    writer.flush_and_stop();
+                }
                 WebView2Engine::clear_download_handles();
                 if let Some(pool) = &mut self.pool {
                     pool.close_all();
@@ -918,6 +1019,19 @@ impl BrowserApp {
             Message::SettingsSearchChanged(query) => {
                 self.settings_search = query;
             }
+            Message::SetPerformanceProfile(profile) => {
+                self.config.performance_profile = profile;
+                let eco = self.eco_active();
+                self.anim.set_reduced_motion(eco);
+                if let Some(hwnd) = self.hwnd {
+                    let _ = set_dwm_theme(hwnd, self.config.theme == ThemeMode::Dark, eco);
+                }
+                self.persist_config();
+            }
+            Message::SetStartupBehavior(behavior) => {
+                self.config.startup_behavior = behavior;
+                self.persist_config();
+            }
             Message::SetTheme(mode) => {
                 self.apply_theme(mode);
                 self.persist_config();
@@ -941,6 +1055,125 @@ impl BrowserApp {
                 if !trimmed.is_empty() {
                     self.config.homepage = trimmed.to_owned();
                     self.persist_config();
+                }
+            }
+            Message::ClearBrowsingData => {
+                if let Some(writer) = &mut self.db_writer {
+                    writer.flush_and_stop();
+                }
+                if let Some(db) = &mut self.db
+                    && let Err(err) = db.clear_browsing_data()
+                {
+                    warn!(?err, "Failed to clear browsing data in SQLite");
+                }
+                if let Some(paths) = &self.storage {
+                    self.db_writer = Some(AsyncDbWriter::spawn(paths.database_file.clone()));
+                }
+                if let Some(pool) = &self.pool {
+                    pool.clear_browsing_data_all();
+                }
+                self.top_sites_cache.clear();
+                self.palette_history.clear();
+                self.history_page_entries.clear();
+                self.downloads_history_cache.clear();
+                self.downloads
+                    .retain(|d| d.status == DownloadStatus::InProgress);
+                self.closed_tabs.clear();
+            }
+            Message::ResetBrowser => {
+                if let Some(writer) = &mut self.db_writer {
+                    writer.flush_and_stop();
+                }
+                WebView2Engine::clear_download_handles();
+                if let Some(pool) = &mut self.pool {
+                    pool.close_all();
+                }
+                *self.active_controller.borrow_mut() = None;
+
+                if let Some(db) = &mut self.db {
+                    let _ = db.reset_all_tables();
+                }
+                self.db = None;
+                if let Some(paths) = &self.storage {
+                    paths.reset_profile_on_disk();
+                    self.db = VeloDatabase::open(&paths.database_file).ok();
+                    self.db_writer = Some(AsyncDbWriter::spawn(paths.database_file.clone()));
+                }
+
+                self.config = AppConfig::default();
+                let eco = self.eco_active();
+                self.anim.set_reduced_motion(eco);
+                self.homepage_draft = self.config.homepage.clone();
+                self.adblock.set_enabled(self.config.adblock_enabled);
+                self.allowlisted_hosts_cache.clear();
+                self.bookmarks_cache.clear();
+                self.top_sites_cache.clear();
+                self.history_page_entries.clear();
+                self.downloads.clear();
+                self.downloads_history_cache.clear();
+                self.imported_emails_cache.clear();
+                self.saved_accounts_cache.clear();
+                self.closed_tabs.clear();
+                self.palette.close();
+                self.menu_open = false;
+                self.downloads_open = false;
+                self.update_cache = UpdateCache::default();
+
+                self.tabs = vec![TabMeta::new_tab()];
+                self.active_index = 0;
+                self.address_input = self.active_tab().display_url().to_owned();
+                self.active_url_bookmarked = false;
+
+                if let Some(hwnd) = self.hwnd {
+                    let _ = set_dwm_theme(hwnd, self.config.theme == ThemeMode::Dark, eco);
+                    let user_data_dir = self
+                        .storage
+                        .as_ref()
+                        .map_or_else(std::env::temp_dir, |p| p.webview2_data.clone());
+                    let tx = self.event_tx.clone();
+                    let on_event = Arc::new(move |evt: TabEngineEvent| {
+                        let _ = tx.unbounded_send(evt);
+                    });
+                    self.pool = Some(WebView2Pool::new(
+                        hwnd,
+                        user_data_dir,
+                        cfg!(debug_assertions),
+                        self.config
+                            .effective_renderer_limit(self.hardware.is_low_spec),
+                        eco,
+                        Arc::clone(&self.adblock),
+                        on_event,
+                    ));
+                    focus_window(hwnd);
+                }
+                self.sync_titlebar_hit_test();
+                return operation::focus(Id::new(NEWTAB_INPUT_ID));
+            }
+            Message::ReloadCrashedTab => {
+                let tab_id = self.active_tab().id;
+                if let PageTarget::Web(url) = self.active_tab().target.clone() {
+                    self.active_tab_mut().crashed = false;
+                    if let Some(pool) = &mut self.pool {
+                        pool.discard(tab_id);
+                    }
+                    if let (Some(bounds), Some(pool)) =
+                        (self.current_viewport_bounds(), &mut self.pool)
+                    {
+                        self.anim.loading.start(Instant::now());
+                        if pool
+                            .ensure_tab(
+                                tab_id,
+                                &url,
+                                bounds,
+                                self.config.effective_web_color_scheme(),
+                                false,
+                            )
+                            .is_ok()
+                        {
+                            self.active_tab_mut().memory_state = TabMemoryState::Active;
+                        }
+                    }
+                    self.sync_active_webview();
                 }
             }
 
@@ -981,7 +1214,10 @@ impl BrowserApp {
                 if self.import_in_progress {
                     return Task::none();
                 }
-                let Some(profile) = self.detected_profiles.get(self.selected_profile_idx).cloned()
+                let Some(profile) = self
+                    .detected_profiles
+                    .get(self.selected_profile_idx)
+                    .cloned()
                 else {
                     self.import_status_banner =
                         Some(String::from("No Chrome profile selected to import."));
@@ -1234,16 +1470,55 @@ impl BrowserApp {
             }
             Message::OpenUpdateDownload => {
                 if let Some(rel) = self.active_update_release().cloned() {
-                    let url = rel.download_url;
+                    let url = rel.release_page_url;
                     return self.open_new_tab(PageTarget::Web(url));
+                }
+            }
+            Message::InstallVerifiedUpdate => {
+                if self.update_installing {
+                    return Task::none();
+                }
+                let Some(rel) = self.active_update_release().cloned() else {
+                    return Task::none();
+                };
+                if !rel.is_installer || rel.sha256sums_url.is_none() || rel.asset_name.is_none() {
+                    let url = rel.release_page_url;
+                    return self.open_new_tab(PageTarget::Web(url));
+                }
+                self.update_installing = true;
+                self.update_status_text = Some(format!(
+                    "Downloading & verifying SHA-256 for v{}...",
+                    rel.version
+                ));
+                return download_and_verify_update_async(rel);
+            }
+            Message::UpdateInstallCompleted(result) => {
+                self.update_installing = false;
+                match result {
+                    Ok(installer_path) => {
+                        info!(path = %installer_path.display(), "SHA-256 verified; launching silent installer");
+                        match std::process::Command::new(&installer_path)
+                            .args(["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"])
+                            .spawn()
+                        {
+                            Ok(_) => return self.update(Message::Close),
+                            Err(err) => {
+                                self.update_status_text =
+                                    Some(format!("Could not start installer: {err}"));
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        warn!(%reason, "Verified update aborted safely");
+                        self.update_status_text =
+                            Some(format!("Update aborted (verification): {reason}"));
+                    }
                 }
             }
             Message::DismissUpdateNotification => {
                 if let Some(rel) = self.active_update_release().cloned() {
                     self.update_cache.dismissed_version = Some(rel.version);
-                    if let Some(db) = &self.db {
-                        let _ = db.save_update_cache(&self.update_cache);
-                    }
+                    self.persist_update_cache();
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 }
@@ -1305,17 +1580,19 @@ impl BrowserApp {
                         accounts_search: &self.accounts_search,
                         settings_transition_t: self.anim.settings_section.value(),
                         update_checking: self.update_checking,
+                        update_installing: self.update_installing,
                         update_status_text: self.update_status_text.as_deref(),
                         available_update: self.update_cache.latest_release.as_ref().filter(|r| {
                             velo_core::SemVer::parse(&r.version)
                                 > velo_core::SemVer::parse(env!("CARGO_PKG_VERSION"))
                         }),
+                        hardware: self.hardware,
+                        eco_active: self.eco_active(),
                     };
                     pages::view(page, &ctx)
                 }
-                PageTarget::Web(_) => {
-                    Space::new().width(Length::Fill).height(Length::Fill).into()
-                }
+                PageTarget::Web(ref url) if active.crashed => crashed_tab_view(palette, url),
+                PageTarget::Web(_) => Space::new().width(Length::Fill).height(Length::Fill).into(),
             }
         };
 
@@ -1344,7 +1621,8 @@ impl BrowserApp {
                     .into()
             }
         } else if self.downloads_open {
-            let panel = downloads::view_panel(&self.downloads, palette, self.anim.panel_open.value());
+            let panel =
+                downloads::view_panel(&self.downloads, palette, self.anim.panel_open.value());
             row![base_viewport, panel]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1367,13 +1645,13 @@ impl BrowserApp {
             .iter()
             .filter(|d| d.status == DownloadStatus::InProgress)
             .count();
-        let adblock_active_here = self.adblock.is_enabled()
-            && !self.adblock.is_site_allowlisted(active.display_url());
+        let adblock_active_here =
+            self.adblock.is_enabled() && !self.adblock.is_site_allowlisted(active.display_url());
         let progress = topbar::progress_bar(palette, &self.anim.loading);
 
         let main_shell: Element<'_, Message> = match self.config.layout {
             LayoutMode::ClassicTop => {
-                let top_chrome = classic_bar::view(ClassicBarProps {
+                let top_chrome = classic_bar::view(&ClassicBarProps {
                     palette,
                     window_width_logical: self.window_width_logical,
                     tabs: &self.tabs,
@@ -1401,7 +1679,7 @@ impl BrowserApp {
                     .into()
             }
             LayoutMode::ZenSidebar => {
-                let left_sidebar = sidebar::view(SidebarProps {
+                let left_sidebar = sidebar::view(&SidebarProps {
                     palette,
                     collapsed: self.sidebar_collapsed,
                     tabs: &self.tabs,
@@ -1453,7 +1731,10 @@ impl BrowserApp {
             }
         };
 
-        let update_badge_ver = self.active_update_release().map(|r| r.version.as_str());
+        let active_update = self.active_update_release();
+        let update_badge_ver = active_update.map(|r| r.version.as_str());
+        let update_can_install =
+            active_update.is_some_and(|r| r.is_installer && r.sha256sums_url.is_some());
         if self.config.show_metrics_badge || update_badge_ver.is_some() {
             let status = topbar::status_bar(
                 palette,
@@ -1461,7 +1742,10 @@ impl BrowserApp {
                 self.memory.total_megabytes(),
                 app_ram_mb,
                 self.anim.fps.fps(),
+                self.eco_active(),
                 update_badge_ver,
+                update_can_install,
+                self.update_installing,
             );
             column![main_shell, status]
                 .width(Length::Fill)
@@ -1470,6 +1754,10 @@ impl BrowserApp {
         } else {
             main_shell
         }
+    }
+
+    const fn eco_active(&self) -> bool {
+        self.config.is_eco_active(self.hardware.is_low_spec)
     }
 
     fn set_layout_mode(&mut self, mode: LayoutMode) {
@@ -1504,7 +1792,9 @@ impl BrowserApp {
     }
 
     fn webview_pid(&self) -> Option<u32> {
-        self.pool.as_ref().and_then(WebView2Pool::browser_process_id)
+        self.pool
+            .as_ref()
+            .and_then(WebView2Pool::browser_process_id)
     }
 
     fn current_metrics(&self) -> TitlebarMetrics {
@@ -1586,7 +1876,9 @@ impl BrowserApp {
     }
 
     fn persist_config(&self) {
-        if let Some(db) = &self.db
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::SaveConfig(Box::new(self.config.clone())));
+        } else if let Some(db) = &self.db
             && let Err(err) = db.save_config(&self.config)
         {
             warn!(?err, "Failed to persist AppConfig to SQLite");
@@ -1594,16 +1886,33 @@ impl BrowserApp {
     }
 
     fn persist_session(&mut self) {
-        if let Some(db) = &mut self.db
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::SaveSession {
+                tabs: self.tabs.clone(),
+                active_index: self.active_index,
+            });
+        } else if let Some(db) = &mut self.db
             && let Err(err) = db.save_session(&self.tabs, self.active_index)
         {
             warn!(?err, "Failed to persist session snapshot to SQLite");
         }
     }
 
+    fn persist_update_cache(&self) {
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::SaveUpdateCache(self.update_cache.clone()));
+        } else if let Some(db) = &self.db {
+            let _ = db.save_update_cache(&self.update_cache);
+        }
+    }
+
     fn sync_adblock_allowlist_persistence(&mut self) {
         self.allowlisted_hosts_cache = self.adblock.allowlisted_hosts();
-        if let Some(db) = &self.db
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::SaveAdblockAllowlist(
+                self.allowlisted_hosts_cache.clone(),
+            ));
+        } else if let Some(db) = &self.db
             && let Err(err) = db.save_adblock_allowlist(&self.allowlisted_hosts_cache)
         {
             warn!(?err, "Failed to save adblock allowlist to SQLite");
@@ -1782,7 +2091,23 @@ impl BrowserApp {
         self.active_tab_mut().touch(now);
 
         let active_id = self.active_tab().id;
-        let actions = evaluate_suspension(&self.tabs, Some(active_id), now, self.config.suspension);
+        let has_in_progress_dl = self
+            .downloads
+            .iter()
+            .any(|d| d.status == DownloadStatus::InProgress);
+        for tab in &mut self.tabs {
+            tab.has_active_download = has_in_progress_dl && tab.id == active_id;
+        }
+        let effective_policy = self
+            .config
+            .effective_suspension_policy(self.hardware.is_low_spec);
+        let actions = evaluate_suspension_with_pressure(
+            &self.tabs,
+            Some(active_id),
+            now,
+            effective_policy,
+            self.memory.total_megabytes(),
+        );
         let mut freed_any = false;
 
         for action in actions {
@@ -1868,29 +2193,37 @@ impl BrowserApp {
         }
     }
 
-    fn handle_download_update(&mut self, update: DownloadUpdate) {
+    fn handle_download_update(&mut self, update: &DownloadUpdate) {
         let item_snapshot = if let Some(existing) = self
             .downloads
             .iter_mut()
             .find(|d| d.id == update.download_id)
         {
-            existing.apply_update(&update);
+            existing.apply_update(update);
             existing.clone()
         } else {
-            let item = DownloadItem::from_update(&update);
+            let item = DownloadItem::from_update(update);
             self.downloads.push(item.clone());
             item
         };
 
-        if let Some(db) = &self.db {
-            let status_str = match item_snapshot.status {
-                DownloadStatus::InProgress => "in_progress",
-                DownloadStatus::Completed => "completed",
-                DownloadStatus::Interrupted => "interrupted",
-            };
-            let bytes = item_snapshot
-                .total_bytes
-                .unwrap_or(item_snapshot.received_bytes);
+        let status_str = match item_snapshot.status {
+            DownloadStatus::InProgress => "in_progress",
+            DownloadStatus::Completed => "completed",
+            DownloadStatus::Interrupted => "interrupted",
+        };
+        let bytes = item_snapshot
+            .total_bytes
+            .unwrap_or(item_snapshot.received_bytes);
+        if let Some(writer) = &self.db_writer {
+            writer.send(DbWriteOp::UpsertDownload {
+                url: item_snapshot.url,
+                filename: item_snapshot.filename,
+                file_path: item_snapshot.file_path,
+                total_bytes: bytes,
+                status: status_str.to_owned(),
+            });
+        } else if let Some(db) = &self.db {
             let _ = db.upsert_download_record(
                 &item_snapshot.url,
                 &item_snapshot.filename,
@@ -1899,7 +2232,9 @@ impl BrowserApp {
                 status_str,
             );
         }
-        self.refresh_downloads_history_cache();
+        if self.active_tab().target == PageTarget::Internal(InternalPage::Downloads) {
+            self.refresh_downloads_history_cache();
+        }
     }
 
     fn handle_engine_event(&mut self, tab_event: TabEngineEvent) -> Task<Message> {
@@ -1917,11 +2252,16 @@ impl BrowserApp {
                     }
                     tab_title.clone_from(&tab.title);
                     if tab.id == active_id && !self.address_focused {
-                        self.address_input = url.clone();
+                        self.address_input.clone_from(&url);
                     }
                 }
                 if changed {
-                    if let Some(db) = &self.db {
+                    if let Some(writer) = &self.db_writer {
+                        writer.send(DbWriteOp::RecordVisit {
+                            url: url.clone(),
+                            title: tab_title,
+                        });
+                    } else if let Some(db) = &self.db {
                         let _ = db.record_visit(&url, &tab_title);
                     }
                     self.refresh_active_bookmark_flag();
@@ -1935,11 +2275,15 @@ impl BrowserApp {
                         && tab.target.is_web()
                         && tab.title != title
                     {
-                        tab.title = title.clone();
+                        tab.title.clone_from(&title);
                         maybe_url = Some(tab.display_url().to_owned());
                     }
-                    if let (Some(db), Some(url)) = (&self.db, maybe_url) {
-                        let _ = db.update_history_title(&url, &title);
+                    if let Some(url) = maybe_url {
+                        if let Some(writer) = &self.db_writer {
+                            writer.send(DbWriteOp::UpdateHistoryTitle { url, title });
+                        } else if let Some(db) = &self.db {
+                            let _ = db.update_history_title(&url, &title);
+                        }
                     }
                 }
             }
@@ -1958,6 +2302,42 @@ impl BrowserApp {
                     self.set_fullscreen(is_fs);
                 }
             }
+            EngineEvent::AudibleChanged(is_audible) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id) {
+                    tab.is_audible = is_audible;
+                }
+            }
+            EngineEvent::ProcessFailed => {
+                warn!(
+                    tab = tab_event.tab_id.raw(),
+                    "WebView2 process crashed; isolating tab"
+                );
+                if let Some(pool) = &mut self.pool {
+                    pool.discard(tab_event.tab_id);
+                }
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id) {
+                    tab.crashed = true;
+                    tab.memory_state = TabMemoryState::Discarded;
+                }
+                if tab_event.tab_id == active_id {
+                    self.anim.loading.reset();
+                    self.sync_active_webview();
+                }
+            }
+            EngineEvent::NewTabRequested { url, background } => {
+                if background {
+                    let now_secs = self.elapsed_secs();
+                    let mut tab = TabMeta::from_target(PageTarget::Web(url));
+                    let new_id = tab.id;
+                    tab.touch(now_secs);
+                    self.tabs.push(tab);
+                    self.anim.trigger_tab_enter(new_id, Instant::now());
+                    self.sync_titlebar_hit_test();
+                    self.persist_session();
+                } else {
+                    return self.open_new_tab(PageTarget::Web(url));
+                }
+            }
             EngineEvent::WebViewFocused => {
                 if self.address_focused {
                     self.unfocus_address_bar();
@@ -1971,7 +2351,7 @@ impl BrowserApp {
                 }
             }
             EngineEvent::Download(update) => {
-                self.handle_download_update(update);
+                self.handle_download_update(&update);
             }
             EngineEvent::Shortcut(shortcut) => {
                 let msg = match shortcut {
@@ -2088,7 +2468,8 @@ impl BrowserApp {
 
         let was_active = pos == self.active_index;
         let removed_tab = self.tabs.remove(pos);
-        self.anim.trigger_tab_close(removed_tab, pos, Instant::now());
+        self.anim
+            .trigger_tab_close(removed_tab, pos, Instant::now());
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len() - 1;
         } else if pos < self.active_index {
@@ -2418,9 +2799,7 @@ impl BrowserApp {
                 self.sync_active_webview();
                 Task::none()
             }
-            PaletteCommand::NewTab => {
-                self.open_new_tab(PageTarget::Internal(InternalPage::NewTab))
-            }
+            PaletteCommand::NewTab => self.open_new_tab(PageTarget::Internal(InternalPage::NewTab)),
             PaletteCommand::ImportFromChrome => {
                 self.settings_section = SettingsSection::Import;
                 self.detected_profiles = discover_browser_profiles();
@@ -2453,7 +2832,7 @@ impl BrowserApp {
         let is_dark = mode == ThemeMode::Dark;
 
         if let Some(hwnd) = self.hwnd
-            && let Err(err) = set_dwm_theme(hwnd, is_dark)
+            && let Err(err) = set_dwm_theme(hwnd, is_dark, self.eco_active())
         {
             warn!(?err, "Failed to update Win32 DWM theme live");
         }
@@ -2466,8 +2845,10 @@ impl BrowserApp {
     fn sync_active_webview(&mut self) {
         self.sync_titlebar_hit_test();
         // Keep WebView2 LIVE and visible while `[•••]` Menu or Downloads panel is docked!
-        // Only hide WebView2 for the centered `Ctrl+K` Command Palette or native Internal pages.
-        let show_web = !self.palette.is_open && self.active_tab().target.is_web();
+        // Hide WebView2 for the centered `Ctrl+K` Command Palette, Internal pages, or crashed tab recovery.
+        let show_web = !self.palette.is_open
+            && self.active_tab().target.is_web()
+            && !self.active_tab().crashed;
         let active_id = self.active_tab().id;
 
         if !show_web {
@@ -2499,12 +2880,18 @@ impl BrowserApp {
         let hwnd = HWND(raw_hwnd as usize as *mut c_void);
         self.hwnd = Some(hwnd);
 
+        let eco = self.eco_active();
         let dwm_theme = match self.config.theme {
             ThemeMode::Dark => DwmThemeConfig::geist_dark(),
             ThemeMode::Light => DwmThemeConfig::geist_light(),
-        };
+        }
+        .with_eco_mode(eco);
         if let Err(err) = apply_dwm_styling(hwnd, dwm_theme) {
             error!(?err, "DWM styling failed");
+        }
+
+        if let Some(wb) = self.config.window_bounds {
+            restore_window_bounds(hwnd, wb.x, wb.y, wb.width, wb.height, wb.maximized);
         }
 
         let metrics = self.current_metrics();
@@ -2540,7 +2927,9 @@ impl BrowserApp {
             hwnd,
             user_data_dir,
             cfg!(debug_assertions),
-            self.config.renderer_process_limit,
+            self.config
+                .effective_renderer_limit(self.hardware.is_low_spec),
+            eco,
             Arc::clone(&self.adblock),
             on_event,
         ));
@@ -2748,6 +3137,133 @@ fn engine_event_stream() -> impl Stream<Item = TabEngineEvent> {
             std::future::pending::<()>().await;
         }
     })
+}
+
+fn single_instance_stream() -> impl Stream<Item = SingleInstanceCommand> {
+    stream::channel(16, async |mut output| {
+        let maybe_rx = SINGLE_INSTANCE_RX
+            .get()
+            .and_then(|lock| lock.lock().ok())
+            .and_then(|mut guard| guard.take());
+
+        if let Some(mut rx) = maybe_rx {
+            while let Some(cmd) = rx.next().await {
+                if output.send(cmd).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
+fn resolve_cli_url(raw: &str, search_engine: &SearchEngine) -> PageTarget {
+    let trimmed = raw.trim();
+    let path = std::path::Path::new(trimmed);
+    if path.exists() && path.is_file() {
+        let normalized = trimmed.replace('\\', "/");
+        return PageTarget::Web(format!("file:///{normalized}"));
+    }
+    resolve_input(trimmed, search_engine)
+}
+
+fn crashed_tab_view(palette: GeistPalette, url: &str) -> Element<'_, Message> {
+    let card = container(
+        column![
+            text("This tab stopped unexpectedly")
+                .size(18)
+                .font(FONT_SANS)
+                .color(palette.text_primary),
+            text(url)
+                .size(12)
+                .font(FONT_MONO)
+                .color(palette.text_secondary),
+            Space::new().height(Length::Fixed(6.0)),
+            row![
+                button(text("Reload Tab").size(12.5).font(FONT_SANS))
+                    .padding([8, 16])
+                    .on_press(Message::ReloadCrashedTab)
+                    .style(move |_, status| pill_button_style(palette, true, status)),
+                button(text("Open New Tab").size(12.5).font(FONT_SANS))
+                    .padding([8, 14])
+                    .on_press(Message::NavigateCurrent(String::from("velo://newtab")))
+                    .style(move |_, status| pill_button_style(palette, false, status)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center),
+    )
+    .padding([28, 36])
+    .style(move |_| box_style(palette.bg_surface, palette.border, 1.0, RADIUS_LG));
+
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| box_style(palette.bg_base, Color::TRANSPARENT, 0.0, 0.0))
+        .into()
+}
+
+fn download_and_verify_update_async(rel: UpdateReleaseInfo) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let res = perform_verified_update_download(&rel);
+                let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("Update worker cancelled")))
+        },
+        Message::UpdateInstallCompleted,
+    )
+}
+
+fn perform_verified_update_download(rel: &UpdateReleaseInfo) -> Result<PathBuf, String> {
+    let sums_url = rel
+        .sha256sums_url
+        .as_deref()
+        .ok_or_else(|| String::from("Release does not publish SHA256SUMS.txt"))?;
+    let asset_name = rel
+        .asset_name
+        .as_deref()
+        .ok_or_else(|| String::from("Missing installer asset filename"))?;
+    let safe_name = velo_core::sanitize_download_filename(asset_name);
+    let ua = format!("Velo/{}", env!("CARGO_PKG_VERSION"));
+
+    // 1. Fetch SHA256SUMS.txt over HTTPS first.
+    let (status, sums_text) = https_get_url_text(sums_url, &ua, UPDATE_HTTP_TIMEOUT_MS)?;
+    if status != 200 {
+        return Err(format!("SHA256SUMS.txt returned HTTP {status}"));
+    }
+    let expected_hash = parse_sha256_for_asset(&sums_text, asset_name)
+        .ok_or_else(|| format!("Asset `{asset_name}` missing from SHA256SUMS.txt"))?;
+
+    // 2. Download installer binary to isolated temp directory.
+    let update_dir = std::env::temp_dir().join("velo-update");
+    std::fs::create_dir_all(&update_dir).map_err(|e| format!("create temp dir failed: {e}"))?;
+    let dest_path = update_dir.join(safe_name);
+    let _ = https_download_to_file(
+        &rel.download_url,
+        &dest_path,
+        &ua,
+        UPDATE_DOWNLOAD_TIMEOUT_MS,
+    )?;
+
+    // 3. Strictly verify SHA-256 via Windows CNG BCrypt before ever executing.
+    let actual_hash = sha256_file_hex(&dest_path)?;
+    if !verify_sha256_hex(&actual_hash, &expected_hash) {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(String::from(
+            "SHA-256 mismatch! Downloaded installer was deleted for safety.",
+        ));
+    }
+
+    Ok(dest_path)
 }
 
 fn run_chrome_profile_import_async(

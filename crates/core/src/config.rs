@@ -41,25 +41,105 @@ pub enum WebColorScheme {
     Auto,
 }
 
-/// Two-stage hybrid tab suspension thresholds.
+/// Hardware-aware performance profile ("Patates PC" / Eco optimization mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PerformanceProfile {
+    /// Automatically activates Eco mode on low-spec hardware (`<= 8 GB RAM` or `<= 4 logical cores`).
+    #[default]
+    Auto,
+    /// Forces Eco / Low-Hardware mode (disables animations & DWM extras, aggressive tab sleep/discard).
+    Eco,
+    /// Standard full-visuals mode with smooth micro-animations and relaxed tab budgets.
+    Standard,
+}
+
+/// Controls what tabs open when Velo launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StartupBehavior {
+    /// Always start cleanly with a single `velo://newtab` (default for zero-leak clean launches).
+    #[default]
+    NewTab,
+    /// Restore tabs from the previous session lazily (background tabs stay discarded until clicked).
+    RestoreSession,
+}
+
+/// Persisted main window placement for multi-monitor & DPI-safe restoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowBoundsConfig {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+/// Three-stage hybrid tab suspension & memory pressure policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuspensionPolicy {
-    /// Stage 1: Native WebView2 `TrySuspend` threshold in seconds (default: 5 min).
+    /// Stage 1: Native WebView2 `TrySuspend` threshold in seconds (default: 3 min).
     pub soft_suspend_after_secs: u64,
     /// Stage 2: Full WebView2 teardown / discard threshold in seconds (default: 20 min).
     pub discard_after_secs: u64,
+    /// Stage 3: Max concurrent live WebView2 tabs before LRU background tabs are auto-discarded.
+    #[serde(default = "default_max_live_tabs")]
+    pub max_live_tabs: usize,
+    /// Stage 3: Total RAM pressure threshold (MB) above which LRU background tabs are discarded.
+    #[serde(default = "default_ram_pressure_mb")]
+    pub ram_pressure_mb: u64,
+}
+
+const fn default_max_live_tabs() -> usize {
+    10
+}
+
+const fn default_ram_pressure_mb() -> u64 {
+    1400
 }
 
 impl Default for SuspensionPolicy {
     fn default() -> Self {
         Self {
-            soft_suspend_after_secs: 5 * 60,
+            soft_suspend_after_secs: 3 * 60,
             discard_after_secs: 20 * 60,
+            max_live_tabs: default_max_live_tabs(),
+            ram_pressure_mb: default_ram_pressure_mb(),
         }
     }
 }
 
 impl SuspensionPolicy {
+    /// Aggressive low-hardware ("Patates PC" / Eco) suspension budgets:
+    /// 45s soft sleep, 5m discard, max 5 live WebView2 tabs, 700 MB pressure ceiling.
+    #[must_use]
+    pub const fn eco_effective(self) -> Self {
+        let soft = if self.soft_suspend_after_secs < 45 {
+            self.soft_suspend_after_secs
+        } else {
+            45
+        };
+        let discard = if self.discard_after_secs < 5 * 60 {
+            self.discard_after_secs
+        } else {
+            5 * 60
+        };
+        let max_live = if self.max_live_tabs < 5 {
+            self.max_live_tabs
+        } else {
+            5
+        };
+        let ram_cap = if self.ram_pressure_mb < 700 {
+            self.ram_pressure_mb
+        } else {
+            700
+        };
+        Self {
+            soft_suspend_after_secs: soft,
+            discard_after_secs: discard,
+            max_live_tabs: max_live,
+            ram_pressure_mb: ram_cap,
+        }
+    }
+
     #[must_use]
     pub const fn soft_suspend_duration(&self) -> Duration {
         Duration::from_secs(self.soft_suspend_after_secs)
@@ -112,7 +192,7 @@ fn url_encode_query(input: &str) -> String {
     out
 }
 
-/// Top-level browser configuration persisted under `%LOCALAPPDATA%\Velo\`.
+/// Top-level browser configuration persisted under `%LOCALAPPDATA%\Velo\` (or `Velo-Dev` in debug).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme: ThemeMode,
@@ -120,6 +200,10 @@ pub struct AppConfig {
     pub web_theme: WebThemePreference,
     #[serde(default)]
     pub layout: LayoutMode,
+    #[serde(default)]
+    pub startup_behavior: StartupBehavior,
+    #[serde(default)]
+    pub performance_profile: PerformanceProfile,
     pub homepage: String,
     pub adblock_enabled: bool,
     pub show_metrics_badge: bool,
@@ -129,6 +213,8 @@ pub struct AppConfig {
     pub renderer_process_limit: u32,
     pub suspension: SuspensionPolicy,
     pub search_engine: SearchEngine,
+    #[serde(default)]
+    pub window_bounds: Option<WindowBoundsConfig>,
 }
 
 impl AppConfig {
@@ -143,6 +229,42 @@ impl AppConfig {
                 ThemeMode::Dark => WebColorScheme::Dark,
                 ThemeMode::Light => WebColorScheme::Light,
             },
+        }
+    }
+
+    /// Resolves whether Eco ("Patates PC" / Low-Hardware) optimizations are active given
+    /// the detected hardware low-spec flag.
+    #[must_use]
+    pub const fn is_eco_active(&self, hardware_is_low_spec: bool) -> bool {
+        match self.performance_profile {
+            PerformanceProfile::Eco => true,
+            PerformanceProfile::Standard => false,
+            PerformanceProfile::Auto => hardware_is_low_spec,
+        }
+    }
+
+    /// Returns the effective suspension policy tightened automatically in Eco mode.
+    #[must_use]
+    pub const fn effective_suspension_policy(
+        &self,
+        hardware_is_low_spec: bool,
+    ) -> SuspensionPolicy {
+        if self.is_eco_active(hardware_is_low_spec) {
+            self.suspension.eco_effective()
+        } else {
+            self.suspension
+        }
+    }
+
+    /// Effective WebView2 renderer process cap (`1` in Eco mode, user setting otherwise).
+    #[must_use]
+    pub const fn effective_renderer_limit(&self, hardware_is_low_spec: bool) -> u32 {
+        if self.is_eco_active(hardware_is_low_spec) || self.renderer_process_limit < 1 {
+            1
+        } else if self.renderer_process_limit > 8 {
+            8
+        } else {
+            self.renderer_process_limit
         }
     }
 }
@@ -161,13 +283,16 @@ impl Default for AppConfig {
             theme: ThemeMode::Dark,
             web_theme: WebThemePreference::Light,
             layout: LayoutMode::ZenSidebar,
-            homepage: String::from("https://www.google.com"),
+            startup_behavior: StartupBehavior::NewTab,
+            performance_profile: PerformanceProfile::Auto,
+            homepage: String::from("velo://newtab"),
             adblock_enabled: true,
             show_metrics_badge: true,
             auto_check_updates: true,
             renderer_process_limit: default_renderer_process_limit(),
             suspension: SuspensionPolicy::default(),
             search_engine: SearchEngine::default(),
+            window_bounds: None,
         }
     }
 }
@@ -185,7 +310,19 @@ mod tests {
     #[test]
     fn default_suspension_thresholds_match_spec() {
         let policy = SuspensionPolicy::default();
-        assert_eq!(policy.soft_suspend_after_secs, 300);
+        assert_eq!(policy.soft_suspend_after_secs, 180);
         assert_eq!(policy.discard_after_secs, 1200);
+        let eco = policy.eco_effective();
+        assert_eq!(eco.soft_suspend_after_secs, 45);
+        assert_eq!(eco.max_live_tabs, 5);
+    }
+
+    #[test]
+    fn default_config_opens_clean_newtab_with_auto_eco() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.startup_behavior, StartupBehavior::NewTab);
+        assert_eq!(cfg.homepage, "velo://newtab");
+        assert!(cfg.is_eco_active(true));
+        assert!(!cfg.is_eco_active(false));
     }
 }

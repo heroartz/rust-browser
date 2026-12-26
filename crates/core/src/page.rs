@@ -194,6 +194,70 @@ fn short_host_label(url: &str) -> String {
     }
 }
 
+/// Sanitizes a downloaded file name against path traversal (`..`, `/`, `\`),
+/// invalid Windows filename characters (`<>:"|?*`, control chars), trailing dots/spaces,
+/// and reserved Windows DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
+#[must_use]
+pub fn sanitize_download_filename(raw: &str) -> String {
+    // Strip any directory components first.
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    // Prevent `..` traversal segments and Windows trailing dot/space bugs.
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c == ' ');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_') {
+        return String::from("download");
+    }
+
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+
+    if is_reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +307,19 @@ mod tests {
             resolve_input("rust webview2 dwm", &se),
             PageTarget::Web("https://duckduckgo.com/?q=rust+webview2+dwm".to_owned())
         );
+    }
+
+    #[test]
+    fn sanitizes_malicious_and_reserved_download_filenames() {
+        assert_eq!(
+            sanitize_download_filename("../../Windows/evil.exe"),
+            "evil.exe"
+        );
+        assert_eq!(
+            sanitize_download_filename("a<b>c:d\"e|f?g*.zip."),
+            "a_b_c_d_e_f_g_.zip"
+        );
+        assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_download_filename("..."), "download");
     }
 }

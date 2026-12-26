@@ -50,9 +50,7 @@ pub fn protect_secret(plaintext: &[u8]) -> PlatformResult<Vec<u8>> {
         }
 
         // Zero temporary plaintext buffer before dropping.
-        for b in &mut input_buf {
-            *b = 0;
-        }
+        input_buf.fill(0);
 
         Ok(result)
     }
@@ -102,6 +100,7 @@ pub fn unprotect_secret(ciphertext: &[u8]) -> PlatformResult<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

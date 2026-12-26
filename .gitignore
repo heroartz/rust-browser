@@ -3,11 +3,19 @@
 /dist/
 **/*.rs.bk
 
-# Local SQLite databases and runtime files
+# Local SQLite databases, WebView2 profiles, caches, and runtime files
 *.db
 *.db-wal
 *.db-shm
 *.log
+*.dat
+/logs/
+/WebView2/
+/EBWebView/
+/VeloData/
+/Velo-Dev/
+portable.flag
+session*.json
 
 # OS and editor metadata
 .DS_Store

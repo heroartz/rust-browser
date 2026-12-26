@@ -13,13 +13,16 @@ use crate::theme::{
     input_style, tab_button_style, tab_close_button_style,
 };
 use crate::topbar::ADDRESS_BAR_ID;
-use iced::widget::{Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input};
+use iced::widget::{
+    Id, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use velo_core::{InternalPage, PageTarget, TabId, TabMemoryState, TabMeta};
 
 pub const SIDEBAR_WIDTH_EXPANDED: i32 = 236;
 pub const SIDEBAR_WIDTH_COLLAPSED: i32 = 52;
 
+#[derive(Clone, Copy)]
 pub struct SidebarProps<'a> {
     pub palette: GeistPalette,
     pub collapsed: bool,
@@ -46,7 +49,7 @@ pub const fn sidebar_width_logical(collapsed: bool) -> i32 {
     }
 }
 
-pub fn view<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
+pub fn view<'a>(props: &SidebarProps<'a>) -> Element<'a, Message> {
     if props.collapsed {
         collapsed_rail(props)
     } else {
@@ -54,7 +57,7 @@ pub fn view<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     }
 }
 
-fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
+fn expanded_sidebar<'a>(props: &SidebarProps<'a>) -> Element<'a, Message> {
     let palette = props.palette;
 
     // 1. Top action bar: [•••] [Sidebar]      [←] [→] [↻]
@@ -66,15 +69,15 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
             true,
             props.menu_open,
         ),
-        nav_icon_btn(
-            Icon::Sidebar,
-            Message::ToggleSidebar,
-            palette,
-            true,
-            false,
-        ),
+        nav_icon_btn(Icon::Sidebar, Message::ToggleSidebar, palette, true, false,),
         Space::new().width(Length::Fill),
-        nav_icon_btn(Icon::ArrowLeft, Message::GoBack, palette, props.can_navigate_web, false),
+        nav_icon_btn(
+            Icon::ArrowLeft,
+            Message::GoBack,
+            palette,
+            props.can_navigate_web,
+            false
+        ),
         nav_icon_btn(
             Icon::ArrowRight,
             Message::GoForward,
@@ -82,7 +85,13 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
             props.can_navigate_web,
             false,
         ),
-        nav_icon_btn(Icon::Refresh, Message::Reload, palette, props.can_navigate_web, false),
+        nav_icon_btn(
+            Icon::Refresh,
+            Message::Reload,
+            palette,
+            props.can_navigate_web,
+            false
+        ),
     ]
     .spacing(2)
     .height(Length::Fixed(32.0))
@@ -152,13 +161,15 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     } else {
         for tab in pinned_tabs {
             let is_active = Some(tab.id) == props.active_tab_id;
-            let hover_t = props.anim.tab_hover_factor(tab.id).max(
-                if Some(tab.id) == props.hovered_tab_id {
-                    0.05
-                } else {
-                    0.0
-                },
-            );
+            let hover_t =
+                props
+                    .anim
+                    .tab_hover_factor(tab.id)
+                    .max(if Some(tab.id) == props.hovered_tab_id {
+                        0.05
+                    } else {
+                        0.0
+                    });
             let enter_t = props.anim.tab_enter_factor(tab.id);
             let activate_t = if is_active {
                 props.anim.tab_activate_factor(tab.id)
@@ -166,12 +177,7 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
                 0.0
             };
             space_section = space_section.push(vertical_tab_row(
-                tab,
-                is_active,
-                hover_t,
-                enter_t,
-                activate_t,
-                palette,
+                tab, is_active, hover_t, enter_t, activate_t, palette,
             ));
         }
     }
@@ -243,13 +249,15 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
         }
 
         let is_active = Some(tab.id) == props.active_tab_id;
-        let hover_t = props.anim.tab_hover_factor(tab.id).max(
-            if Some(tab.id) == props.hovered_tab_id {
-                0.05
-            } else {
-                0.0
-            },
-        );
+        let hover_t =
+            props
+                .anim
+                .tab_hover_factor(tab.id)
+                .max(if Some(tab.id) == props.hovered_tab_id {
+                    0.05
+                } else {
+                    0.0
+                });
         let enter_t = props.anim.tab_enter_factor(tab.id);
         let activate_t = if is_active {
             props.anim.tab_activate_factor(tab.id)
@@ -257,12 +265,7 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
             0.0
         };
         tab_list = tab_list.push(vertical_tab_row(
-            tab,
-            is_active,
-            hover_t,
-            enter_t,
-            activate_t,
-            palette,
+            tab, is_active, hover_t, enter_t, activate_t, palette,
         ));
     }
 
@@ -322,9 +325,14 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
     .on_press(Message::NewTab)
     .style(move |_, status| icon_button_style(palette, status));
 
-    let footer = row![dl_btn, settings_btn, Space::new().width(Length::Fill), quick_plus]
-        .spacing(2)
-        .align_y(Alignment::Center);
+    let footer = row![
+        dl_btn,
+        settings_btn,
+        Space::new().width(Length::Fill),
+        quick_plus
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
 
     let sidebar_body = column![
         top_row,
@@ -354,7 +362,7 @@ fn expanded_sidebar<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
         .into()
 }
 
-fn collapsed_rail<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
+fn collapsed_rail<'a>(props: &SidebarProps<'a>) -> Element<'a, Message> {
     let palette = props.palette;
 
     let mut rail = column![
@@ -367,8 +375,12 @@ fn collapsed_rail<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
         ),
         nav_icon_btn(Icon::Sidebar, Message::ToggleSidebar, palette, true, false),
         nav_icon_btn(Icon::Search, Message::TogglePalette, palette, true, false),
-        container(Space::new().width(Length::Fixed(24.0)).height(Length::Fixed(1.0)))
-            .style(move |_| hairline_style(palette)),
+        container(
+            Space::new()
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(1.0))
+        )
+        .style(move |_| hairline_style(palette)),
         nav_icon_btn(Icon::Plus, Message::NewTab, palette, true, false),
     ]
     .spacing(6)
@@ -417,14 +429,12 @@ fn collapsed_rail<'a>(props: SidebarProps<'a>) -> Element<'a, Message> {
         false,
     ));
 
-    container(
-        rail.padding(Padding {
-            top: 8.0,
-            right: 6.0,
-            bottom: 8.0,
-            left: 6.0,
-        }),
-    )
+    container(rail.padding(Padding {
+        top: 8.0,
+        right: 6.0,
+        bottom: 8.0,
+        left: 6.0,
+    }))
     .width(Length::Fixed(SIDEBAR_WIDTH_COLLAPSED as f32))
     .height(Length::Fill)
     .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
@@ -444,7 +454,11 @@ fn sidebar_omnibox<'a>(
     blocked_count: u64,
 ) -> Element<'a, Message> {
     if focused {
-        let border_col = lerp_color(palette.border_strong, palette.border_focus, focus_t.max(0.35));
+        let border_col = lerp_color(
+            palette.border_strong,
+            palette.border_focus,
+            focus_t.max(0.35),
+        );
         return text_input("Search or enter URL...", address_value)
             .id(Id::new(ADDRESS_BAR_ID))
             .on_input(Message::AddressChanged)
@@ -580,14 +594,14 @@ fn sidebar_omnibox<'a>(
     .into()
 }
 
-fn vertical_tab_row<'a>(
-    tab: &'a TabMeta,
+fn vertical_tab_row(
+    tab: &TabMeta,
     is_active: bool,
     hover_t: f32,
     enter_t: f32,
     activate_t: f32,
     palette: GeistPalette,
-) -> Element<'a, Message> {
+) -> Element<'_, Message> {
     let tab_id = tab.id;
     let is_sleeping = !is_active
         && tab.target.is_web()
@@ -603,11 +617,18 @@ fn vertical_tab_row<'a>(
     };
     let title_color = if is_active {
         with_alpha(
-            lerp_color(palette.text_secondary, palette.text_primary, activate_t.max(0.45)),
+            lerp_color(
+                palette.text_secondary,
+                palette.text_primary,
+                activate_t.max(0.45),
+            ),
             enter_t,
         )
     } else {
-        with_alpha(lerp_color(rest_title, palette.text_primary, hover_t), enter_t)
+        with_alpha(
+            lerp_color(rest_title, palette.text_primary, hover_t),
+            enter_t,
+        )
     };
 
     let leading = tab_leading_icon(tab);
@@ -617,12 +638,19 @@ fn vertical_tab_row<'a>(
         title_color
     };
 
-    let mut select_items = row![].spacing(8).height(Length::Fill).align_y(Alignment::Center);
+    let mut select_items = row![]
+        .spacing(8)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
     if is_active {
         let bar_col = with_alpha(palette.accent_blue, activate_t * enter_t);
         select_items = select_items.push(
-            container(Space::new().width(Length::Fixed(2.5)).height(Length::Fixed(16.0)))
-                .style(move |_| box_style(bar_col, Color::TRANSPARENT, 0.0, 999.0)),
+            container(
+                Space::new()
+                    .width(Length::Fixed(2.5))
+                    .height(Length::Fixed(16.0)),
+            )
+            .style(move |_| box_style(bar_col, Color::TRANSPARENT, 0.0, 999.0)),
         );
     }
 
@@ -717,7 +745,11 @@ fn vertical_tab_row<'a>(
             box_style(
                 bg,
                 border_col,
-                if is_active || hover_t > 0.05 { 1.0 } else { 0.0 },
+                if is_active || hover_t > 0.05 {
+                    1.0
+                } else {
+                    0.0
+                },
                 RADIUS,
             )
         });
@@ -729,11 +761,7 @@ fn vertical_tab_row<'a>(
         .into()
 }
 
-fn vertical_closing_ghost<'a>(
-    tab: &'a TabMeta,
-    t: f32,
-    palette: GeistPalette,
-) -> Element<'a, Message> {
+fn vertical_closing_ghost(tab: &TabMeta, t: f32, palette: GeistPalette) -> Element<'_, Message> {
     let height = (34.0 * t).max(1.0);
     let fg = with_alpha(palette.text_secondary, t * 0.8);
     let bg = with_alpha(palette.bg_hover, t * 0.85);

@@ -110,6 +110,9 @@ pub struct UpdateReleaseInfo {
     pub release_page_url: String,
     pub asset_name: Option<String>,
     pub is_installer: bool,
+    /// URL to `SHA256SUMS.txt` when published alongside the release assets.
+    #[serde(default)]
+    pub sha256sums_url: Option<String>,
 }
 
 /// Locally persisted update-check cache stored in `velo.db`.
@@ -199,12 +202,13 @@ pub fn parse_github_release_response(
     }
 
     let Some(latest_ver) = SemVer::parse(&payload.tag_name) else {
-        return UpdateCheckOutcome::Failed(format!("Unparseable release tag: {}", payload.tag_name));
+        return UpdateCheckOutcome::Failed(format!(
+            "Unparseable release tag: {}",
+            payload.tag_name
+        ));
     };
     let Some(current_ver) = SemVer::parse(current_version) else {
-        return UpdateCheckOutcome::Failed(format!(
-            "Unparseable local version: {current_version}"
-        ));
+        return UpdateCheckOutcome::Failed(format!("Unparseable local version: {current_version}"));
     };
 
     if latest_ver <= current_ver {
@@ -222,6 +226,12 @@ pub fn parse_github_release_response(
     let (download_url, asset_name, is_installer) =
         select_windows_asset(&payload.assets, &payload.html_url);
 
+    let sha256sums_url = payload
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
+
     UpdateCheckOutcome::UpdateAvailable(UpdateReleaseInfo {
         version: normalized_version,
         tag_name: payload.tag_name,
@@ -229,20 +239,68 @@ pub fn parse_github_release_response(
         release_page_url: payload.html_url,
         asset_name,
         is_installer,
+        sha256sums_url,
     })
+}
+
+/// Extracts the expected lowercase 64-char hex SHA-256 hash for `asset_name` from a
+/// standard `SHA256SUMS.txt` file (`<hex>  <filename>`).
+#[must_use]
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        if file.eq_ignore_ascii_case(target)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Constant-time-style case-insensitive hex equality check for 64-char SHA-256 digests.
+#[must_use]
+pub fn verify_sha256_hex(actual_hex: &str, expected_hex: &str) -> bool {
+    let a = actual_hex.trim();
+    let e = expected_hex.trim();
+    if a.len() != 64 || e.len() != 64 {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (ab, eb) in a.bytes().zip(e.bytes()) {
+        diff |= ab.to_ascii_lowercase() ^ eb.to_ascii_lowercase();
+    }
+    diff == 0
 }
 
 /// Selects the preferred Windows download asset:
 /// 1. Installer (`*-setup.exe` or `*installer*.exe`)
 /// 2. Portable Windows x64 executable (`*-windows-x64.exe` or `*.exe`)
 /// 3. Fallback to the GitHub Release `html_url` page.
+fn has_exe_extension(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
 fn select_windows_asset(
     assets: &[GithubAssetPayload],
     fallback_html_url: &str,
 ) -> (String, Option<String>, bool) {
     if let Some(installer) = assets.iter().find(|a| {
         let lower = a.name.to_ascii_lowercase();
-        lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+        has_exe_extension(&a.name) && (lower.contains("setup") || lower.contains("installer"))
     }) {
         return (
             installer.browser_download_url.clone(),
@@ -253,7 +311,7 @@ fn select_windows_asset(
 
     if let Some(portable) = assets.iter().find(|a| {
         let lower = a.name.to_ascii_lowercase();
-        lower.ends_with(".exe") && lower.contains("windows")
+        has_exe_extension(&a.name) && lower.contains("windows")
     }) {
         return (
             portable.browser_download_url.clone(),
@@ -262,10 +320,7 @@ fn select_windows_asset(
         );
     }
 
-    if let Some(any_exe) = assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-    {
+    if let Some(any_exe) = assets.iter().find(|a| has_exe_extension(&a.name)) {
         return (
             any_exe.browser_download_url.clone(),
             Some(any_exe.name.clone()),
@@ -277,6 +332,7 @@ fn select_windows_asset(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -287,8 +343,11 @@ mod tests {
         let v0_10_0_beta = SemVer::parse("0.10.0-beta.1").expect("beta");
         let v0_10_0_plain = SemVer::parse("0.10.0").expect("plain");
 
-        assert!(v0_10_0 > v0_2_0, "multi-digit minor must compare numerically");
-        assert!(v0_10_0 == v0_10_0_plain);
+        assert!(
+            v0_10_0 > v0_2_0,
+            "multi-digit minor must compare numerically"
+        );
+        assert_eq!(v0_10_0, v0_10_0_plain);
         assert!(v0_10_0 > v0_10_0_beta, "stable release > prerelease");
         assert!(SemVer::parse("not-a-version").is_none());
     }
@@ -377,14 +436,35 @@ mod tests {
                 release_page_url: String::from("https://example.com/release"),
                 asset_name: Some(String::from("velo-v0.2.0-windows-x64-setup.exe")),
                 is_installer: true,
+                sha256sums_url: Some(String::from("https://example.com/SHA256SUMS.txt")),
             }),
         };
         assert!(!cache.is_stale(1000 + 3600, DEFAULT_UPDATE_CHECK_INTERVAL_SECS));
-        assert!(cache.is_stale(1000 + DEFAULT_UPDATE_CHECK_INTERVAL_SECS, DEFAULT_UPDATE_CHECK_INTERVAL_SECS));
+        assert!(cache.is_stale(
+            1000 + DEFAULT_UPDATE_CHECK_INTERVAL_SECS,
+            DEFAULT_UPDATE_CHECK_INTERVAL_SECS
+        ));
         assert!(cache.active_update("0.1.0").is_some());
         assert!(cache.active_update("0.2.0").is_none());
 
         cache.dismissed_version = Some(String::from("0.2.0"));
         assert!(cache.active_update("0.1.0").is_none());
+    }
+
+    #[test]
+    fn parses_and_verifies_sha256sums_manifest() {
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  velo-v1.0.0-windows-x64-setup.exe\n\
+                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  velo-v1.0.0-windows-x64.exe\n";
+        let expected = parse_sha256_for_asset(sums, "velo-v1.0.0-windows-x64-setup.exe")
+            .expect("should locate setup hash");
+        assert!(verify_sha256_hex(
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            &expected
+        ));
+        assert!(!verify_sha256_hex(
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            &expected
+        ));
+        assert!(parse_sha256_for_asset(sums, "missing.exe").is_none());
     }
 }

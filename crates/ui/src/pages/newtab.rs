@@ -16,9 +16,17 @@ pub const NEWTAB_INPUT_ID: &str = "velo_newtab_input";
 const DEFAULT_SHORTCUTS: [(&str, &str, &str); 6] = [
     ("Vercel", "vercel.com", "https://vercel.com"),
     ("GitHub", "github.com", "https://github.com"),
-    ("Rust Docs", "doc.rust-lang.org", "https://doc.rust-lang.org"),
+    (
+        "Rust Docs",
+        "doc.rust-lang.org",
+        "https://doc.rust-lang.org",
+    ),
     ("Crates.io", "crates.io", "https://crates.io"),
-    ("Hacker News", "news.ycombinator.com", "https://news.ycombinator.com"),
+    (
+        "Hacker News",
+        "news.ycombinator.com",
+        "https://news.ycombinator.com",
+    ),
     ("Settings", "velo://settings", "velo://settings"),
 ];
 
@@ -114,13 +122,9 @@ pub fn view<'a>(
 
     let grid = column![row_top, row_bot].spacing(10).width(Length::Fill);
 
-    let center_block = column![
-        search_shell,
-        Space::new().height(Length::Fixed(18.0)),
-        grid,
-    ]
-    .width(Length::Fixed(640.0))
-    .align_x(Alignment::Center);
+    let center_block = column![search_shell, Space::new().height(Length::Fixed(18.0)), grid,]
+        .width(Length::Fixed(640.0))
+        .align_x(Alignment::Center);
 
     let hints = row![
         keycap("Ctrl+K", palette),

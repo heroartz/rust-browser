@@ -10,7 +10,7 @@ use std::mem::size_of;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     DwmExtendFrameIntoClientArea, DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
@@ -29,6 +29,8 @@ pub struct DwmThemeConfig {
     pub border_color: u32,
     /// `COLORREF` (`0x00BBGGRR`) for the caption/frame backdrop (eliminates white flash on startup).
     pub caption_color: u32,
+    /// When `true` (Eco / Low-Hardware mode), disables optional DWM rounded corners & shadow sheet.
+    pub eco_mode: bool,
 }
 
 impl DwmThemeConfig {
@@ -39,6 +41,7 @@ impl DwmThemeConfig {
             dark_mode: true,
             border_color: colorref(0x2E, 0x2E, 0x2E),
             caption_color: colorref(0x1C, 0x1C, 0x1C),
+            eco_mode: false,
         }
     }
 
@@ -49,7 +52,15 @@ impl DwmThemeConfig {
             dark_mode: false,
             border_color: colorref(0xDC, 0xDC, 0xDC),
             caption_color: colorref(0xF2, 0xF2, 0xF2),
+            eco_mode: false,
         }
+    }
+
+    /// Applies Eco / Low-Hardware flag to disable extra DWM compositor effects.
+    #[must_use]
+    pub const fn with_eco_mode(mut self, eco: bool) -> Self {
+        self.eco_mode = eco;
+        self
     }
 }
 
@@ -71,8 +82,12 @@ pub fn apply_dwm_styling(hwnd: HWND, theme: DwmThemeConfig) -> PlatformResult<()
             size_of::<i32>() as u32,
         );
 
-        // Windows 11 rounded corners (gracefully ignored on Windows 10 builds < 22000).
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        // Windows 11 rounded corners (disabled in Eco mode to trim DWM compositor work).
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if theme.eco_mode {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -97,31 +112,33 @@ pub fn apply_dwm_styling(hwnd: HWND, theme: DwmThemeConfig) -> PlatformResult<()
             size_of::<u32>() as u32,
         );
 
-        // Extend DWM frame by 1px at top so a borderless (`WM_NCCALCSIZE = 0`) window
-        // keeps Windows 10/11 native drop shadows and rounded corner clipping.
+        // Extend DWM frame by 1px at top for native shadows in Standard mode; 0 in Eco mode.
         let margins = MARGINS {
             cxLeftWidth: 0,
             cxRightWidth: 0,
-            cyTopHeight: 1,
+            cyTopHeight: i32::from(!theme.eco_mode),
             cyBottomHeight: 0,
         };
-        DwmExtendFrameIntoClientArea(hwnd, &margins).map_err(|source| PlatformError::Win32 {
-            operation: "DwmExtendFrameIntoClientArea",
-            source,
+        DwmExtendFrameIntoClientArea(hwnd, &raw const margins).map_err(|source| {
+            PlatformError::Win32 {
+                operation: "DwmExtendFrameIntoClientArea",
+                source,
+            }
         })?;
     }
 
     Ok(())
 }
 
-/// Updates DWM immersive dark/light mode, border tint, and caption backdrop live
-/// when the user switches themes without recreating the window.
-pub fn set_dwm_theme(hwnd: HWND, dark_mode: bool) -> PlatformResult<()> {
+/// Updates DWM immersive dark/light mode, border tint, and Eco compositor extras live
+/// when the user switches themes or performance profiles without recreating the window.
+pub fn set_dwm_theme(hwnd: HWND, dark_mode: bool, eco_mode: bool) -> PlatformResult<()> {
     let config = if dark_mode {
         DwmThemeConfig::geist_dark()
     } else {
         DwmThemeConfig::geist_light()
-    };
+    }
+    .with_eco_mode(eco_mode);
     apply_dwm_styling(hwnd, config)
 }
 

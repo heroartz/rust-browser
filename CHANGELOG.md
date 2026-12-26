@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-26
+
+### Added
+- Automatic Low-Hardware ("Eco / Patates PC") performance profile (`Auto`, `Eco`, `Standard`) detecting physical RAM and CPU threads at startup (`<= 8 GB RAM` or `<= 4 logical cores`), disabling UI transitions and optional DWM effects and tightening tab memory budgets.
+- Strict Debug (`%LOCALAPPDATA%\Velo-Dev\`) vs. Release (`%LOCALAPPDATA%\Velo\`) profile isolation plus opt-in Portable mode (`--portable` or `portable.flag`), `--fresh`, and `--reset-profile` CLI flags.
+- Configurable Startup Behavior (`Clean New Tab` by default, optional `Restore Session`) plus **Clear Browsing Data** (including WebView2 `ClearBrowsingDataAll`) and **Reset Browser** controls in `velo://settings`.
+- Windows Single-Instance support via Named Mutex + Named Pipe IPC so re-launching Velo or opening links focuses the existing window and opens URLs in a new tab.
+- WebView2 `ProcessFailed` per-tab crash isolation with an in-tab Reload recovery screen, release PII-redacted crash-log panic hook (`logs/`, rotated max 3 files), and startup WebView2 Runtime presence check dialog.
+- Windows Default Browser protocol and file associations (`http`, `https`, `.html`, `.htm`) and optional user-data cleanup prompt during full uninstall in `installer/velo.iss`.
+- 1-click SHA-256 verified in-app installer updates powered by Windows CNG `BCrypt` against `SHA256SUMS.txt`.
+- Multi-monitor & DPI-safe window bounds persistence (`MonitorFromRect` / `rcWork` clamping) and middle-click / `target="_blank"` `NewWindowRequested` tab routing.
+
+### Performance
+- Lock-free `OnceLock` adblock hot path with asynchronous background filter compilation, serialized engine snapshot cache (`adblock-cache.dat`), and instant line-1 bypass for `velo://`, `about:`, `data:`, `blob:`, and `file:` schemes.
+- Debounced, batched background SQLite WAL writer (`AsyncDbWriter`) eliminating synchronous disk writes from the UI thread.
+- Three-stage tab memory management with LRU live-tab cap & RAM pressure eviction and smart exceptions protecting pinned, audible (`IsDocumentPlayingAudio`), and actively downloading tabs.
+- Coalesced `WM_SIZE`, `WM_MOVE`, and `WM_EXITSIZEMOVE` Win32 subclass callbacks preventing repaint storms during window drags, plus unfocused/minimized Eco telemetry throttling.
+
+### Fixed
+- Fixed leftover development tabs leaking into release builds by isolating Debug vs. Release profile directories and defaulting fresh installs to a single clean `velo://newtab`.
+- Hardened download filenames against path traversal and reserved Windows device names, and blocked external web pages from navigating to internal `velo://` schemes.
+- Added `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` gates to GitHub Actions CI and profile-leak hygiene checks to `scripts/release.ps1`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

@@ -264,6 +264,7 @@ fn private_memory_for_handle(handle: HANDLE) -> PlatformResult<u64> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
