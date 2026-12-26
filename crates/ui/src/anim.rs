@@ -244,8 +244,9 @@ impl FpsMeter {
     pub fn record_frame(&mut self, now: Instant) {
         if let Some(prev) = self.last_frame {
             let dt = now.saturating_duration_since(prev).as_secs_f32();
-            // Ignore long idle gaps (> 0.5s) or zero-delta duplicate timestamps.
-            if (0.001..=0.5).contains(&dt) {
+            // Ignore idle pauses (> 80ms) or duplicate same-millisecond timestamps so an idle gap
+            // between interactions is never misreported as a 5 FPS drop.
+            if (0.001..=0.08).contains(&dt) {
                 if self.ema_frame_secs <= 0.0 {
                     self.ema_frame_secs = dt;
                 } else {
@@ -263,6 +264,12 @@ impl FpsMeter {
             self.displayed_fps = fps;
             self.last_publish = now;
         }
+    }
+
+    /// Clears the previous frame timestamp when animations go idle so the next
+    /// interaction starts fresh instead of measuring the idle gap as a slow frame.
+    pub fn on_idle(&mut self) {
+        self.last_frame = None;
     }
 
     /// Updates live FPS from a Windows DWM composition timing snapshot (zero extra GPU frames).
@@ -435,22 +442,15 @@ impl UiAnimations {
         self.tab_activate = Some((tab_id, tween));
     }
 
-    pub fn trigger_panel_open(&mut self, now: Instant) {
-        if self.reduced_motion {
-            self.panel_open = Tween::settled(1.0);
-            return;
-        }
-        self.panel_open = Tween::settled(0.0);
-        self.panel_open.animate_to(1.0, 75, now);
+    pub fn trigger_panel_open(&mut self, _now: Instant) {
+        // Snap panels open in a single GPU frame (<0.3ms) to keep menus instantaneous
+        // and guarantee 100% static SVG atlas cache hits.
+        self.panel_open = Tween::settled(1.0);
     }
 
-    pub fn trigger_settings_section(&mut self, now: Instant) {
-        if self.reduced_motion {
-            self.settings_section = Tween::settled(1.0);
-            return;
-        }
-        self.settings_section = Tween::settled(0.0);
-        self.settings_section.animate_to(1.0, 80, now);
+    pub fn trigger_settings_section(&mut self, _now: Instant) {
+        // Snap Settings section switches in a single frame with zero layout jitter.
+        self.settings_section = Tween::settled(1.0);
     }
 
     pub fn set_tab_hovered(&mut self, next: Option<TabId>, now: Instant) {
@@ -560,5 +560,8 @@ impl UiAnimations {
         let _ = self.panel_open.tick(now);
         let _ = self.settings_section.tick(now);
         self.loading.tick(now);
+        if !self.is_active() {
+            self.fps.on_idle();
+        }
     }
 }

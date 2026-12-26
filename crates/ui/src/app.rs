@@ -98,6 +98,8 @@ const PAGE_SEARCH_DEBOUNCE_MS: u64 = 55;
 const HISTORY_PAGE_CHUNK: usize = 60;
 const DOWNLOADS_PAGE_CHUNK: usize = 50;
 const BOOKMARKS_PAGE_CHUNK: usize = 80;
+const EMAILS_PAGE_CHUNK: usize = 8;
+const ACCOUNTS_PAGE_CHUNK: usize = 12;
 
 #[derive(Debug, Clone)]
 pub enum PageQueryResult {
@@ -108,6 +110,15 @@ pub enum PageQueryResult {
     Downloads {
         seq: u64,
         records: Vec<(DownloadRecord, bool)>,
+    },
+    ImportProfiles {
+        profiles: Vec<DetectedBrowserProfile>,
+        announce: bool,
+    },
+    ImportCaches {
+        seq: u64,
+        emails: Vec<ImportedEmail>,
+        accounts: Vec<SavedAccount>,
     },
 }
 
@@ -203,6 +214,8 @@ pub enum Message {
     LoadMoreHistory,
     LoadMoreDownloads,
     LoadMoreBookmarks,
+    LoadMoreEmails,
+    LoadMoreAccounts,
     PageQueryLoaded(PageQueryResult),
 
     // Navigation & omnibox
@@ -482,6 +495,9 @@ pub struct BrowserApp {
     imported_emails_cache: Vec<ImportedEmail>,
     saved_accounts_cache: Vec<SavedAccount>,
     accounts_search: String,
+    import_query_seq: u64,
+    emails_visible_limit: usize,
+    accounts_visible_limit: usize,
 
     // In-app lightweight GitHub Releases update checker
     update_cache: UpdateCache,
@@ -788,6 +804,9 @@ impl BrowserApp {
             imported_emails_cache: Vec::new(),
             saved_accounts_cache: Vec::new(),
             accounts_search: String::new(),
+            import_query_seq: 0,
+            emails_visible_limit: EMAILS_PAGE_CHUNK,
+            accounts_visible_limit: ACCOUNTS_PAGE_CHUNK,
             update_cache,
             update_checking: false,
             update_installing: false,
@@ -1255,6 +1274,15 @@ impl BrowserApp {
                     .bookmarks_visible_limit
                     .saturating_add(BOOKMARKS_PAGE_CHUNK);
             }
+            Message::LoadMoreEmails => {
+                self.emails_visible_limit =
+                    self.emails_visible_limit.saturating_add(EMAILS_PAGE_CHUNK);
+            }
+            Message::LoadMoreAccounts => {
+                self.accounts_visible_limit = self
+                    .accounts_visible_limit
+                    .saturating_add(ACCOUNTS_PAGE_CHUNK);
+            }
             Message::PageQueryLoaded(result) => match result {
                 PageQueryResult::History { seq, entries } => {
                     if seq == self.history_query_seq
@@ -1268,6 +1296,30 @@ impl BrowserApp {
                         && self.active_tab().target == PageTarget::Internal(InternalPage::Downloads)
                     {
                         self.downloads_history_cache = records;
+                    }
+                }
+                PageQueryResult::ImportProfiles { profiles, announce } => {
+                    self.detected_profiles = profiles;
+                    if self.selected_profile_idx >= self.detected_profiles.len() {
+                        self.selected_profile_idx = 0;
+                    }
+                    if announce {
+                        self.import_status_banner = Some(format!(
+                            "Detected {} local browser profile(s).",
+                            self.detected_profiles.len()
+                        ));
+                    }
+                }
+                PageQueryResult::ImportCaches {
+                    seq,
+                    emails,
+                    accounts,
+                } => {
+                    if seq == self.import_query_seq
+                        && self.active_tab().target == PageTarget::Internal(InternalPage::Settings)
+                    {
+                        self.imported_emails_cache = emails;
+                        self.saved_accounts_cache = accounts;
                     }
                 }
             },
@@ -1380,9 +1432,10 @@ impl BrowserApp {
                     self.anim.trigger_settings_section(Instant::now());
                 }
                 if section == SettingsSection::Import {
+                    self.emails_visible_limit = EMAILS_PAGE_CHUNK;
+                    self.accounts_visible_limit = ACCOUNTS_PAGE_CHUNK;
                     if self.detected_profiles.is_empty() {
-                        self.detected_profiles = discover_browser_profiles();
-                        self.selected_profile_idx = 0;
+                        self.refresh_browser_profiles_async(false);
                     }
                     self.refresh_import_caches();
                 }
@@ -1570,20 +1623,16 @@ impl BrowserApp {
                 self.menu_open = false;
                 self.downloads_open = false;
                 self.settings_section = SettingsSection::Import;
-                self.detected_profiles = discover_browser_profiles();
-                if self.selected_profile_idx >= self.detected_profiles.len() {
-                    self.selected_profile_idx = 0;
-                }
+                self.emails_visible_limit = EMAILS_PAGE_CHUNK;
+                self.accounts_visible_limit = ACCOUNTS_PAGE_CHUNK;
+                self.refresh_browser_profiles_async(false);
                 self.refresh_import_caches();
                 return self.navigate_active_tab(PageTarget::Internal(InternalPage::Settings));
             }
             Message::RescanBrowserProfiles => {
-                self.detected_profiles = discover_browser_profiles();
-                self.selected_profile_idx = 0;
-                self.import_status_banner = Some(format!(
-                    "Detected {} local browser profile(s).",
-                    self.detected_profiles.len()
-                ));
+                self.import_status_banner =
+                    Some(String::from("Scanning local browser profiles..."));
+                self.refresh_browser_profiles_async(true);
             }
             Message::SelectBrowserProfile(idx) => {
                 if idx < self.detected_profiles.len() {
@@ -1679,7 +1728,8 @@ impl BrowserApp {
             }
             Message::AccountsSearchChanged(query) => {
                 self.accounts_search = query;
-                self.refresh_import_caches();
+                self.accounts_visible_limit = ACCOUNTS_PAGE_CHUNK;
+                self.refresh_import_caches_debounced(PAGE_SEARCH_DEBOUNCE_MS);
             }
             Message::CopyToClipboard { label, text } => {
                 self.import_status_banner = Some(format!("Copied {label} to clipboard."));
@@ -2723,7 +2773,8 @@ impl BrowserApp {
                         imported_emails: &self.imported_emails_cache,
                         saved_accounts: &self.saved_accounts_cache,
                         accounts_search: &self.accounts_search,
-                        settings_transition_t: self.anim.settings_section.value(),
+                        emails_visible_limit: self.emails_visible_limit,
+                        accounts_visible_limit: self.accounts_visible_limit,
                         update_checking: self.update_checking,
                         update_installing: self.update_installing,
                         update_status_text: self.update_status_text.as_deref(),
@@ -3642,15 +3693,46 @@ impl BrowserApp {
         }
     }
 
+    fn refresh_browser_profiles_async(&self, announce: bool) {
+        let tx = self.page_query_tx.clone();
+        std::thread::spawn(move || {
+            set_current_thread_below_normal();
+            let profiles = discover_browser_profiles();
+            let _ = tx.unbounded_send(PageQueryResult::ImportProfiles { profiles, announce });
+        });
+    }
+
     fn refresh_import_caches(&mut self) {
-        if let Some(db) = &self.db {
-            if let Ok(emails) = db.list_imported_emails() {
-                self.imported_emails_cache = emails;
+        self.refresh_import_caches_debounced(0);
+    }
+
+    fn refresh_import_caches_debounced(&mut self, debounce_ms: u64) {
+        let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+            return;
+        };
+        self.import_query_seq = self.import_query_seq.wrapping_add(1);
+        let seq = self.import_query_seq;
+        let query = self.accounts_search.clone();
+        let tx = self.page_query_tx.clone();
+
+        std::thread::spawn(move || {
+            set_current_thread_below_normal();
+            if debounce_ms > 0 {
+                std::thread::sleep(Duration::from_millis(debounce_ms));
             }
-            if let Ok(accounts) = db.search_saved_accounts(&self.accounts_search, 60) {
-                self.saved_accounts_cache = accounts;
-            }
-        }
+            let (emails, accounts) = VeloDatabase::open(&db_path)
+                .map(|d| {
+                    let emails = d.list_imported_emails().unwrap_or_default();
+                    let accounts = d.search_saved_accounts(&query, 60).unwrap_or_default();
+                    (emails, accounts)
+                })
+                .unwrap_or_default();
+            let _ = tx.unbounded_send(PageQueryResult::ImportCaches {
+                seq,
+                emails,
+                accounts,
+            });
+        });
     }
 
     fn refresh_history_page_cache(&mut self) {
@@ -4420,8 +4502,7 @@ impl BrowserApp {
                     InternalPage::Settings => {
                         if self.settings_section == SettingsSection::Import {
                             if self.detected_profiles.is_empty() {
-                                self.detected_profiles = discover_browser_profiles();
-                                self.selected_profile_idx = 0;
+                                self.refresh_browser_profiles_async(false);
                             }
                             self.refresh_import_caches();
                         }
@@ -4509,8 +4590,7 @@ impl BrowserApp {
                     InternalPage::Settings => {
                         if self.settings_section == SettingsSection::Import {
                             if self.detected_profiles.is_empty() {
-                                self.detected_profiles = discover_browser_profiles();
-                                self.selected_profile_idx = 0;
+                                self.refresh_browser_profiles_async(false);
                             }
                             self.refresh_import_caches();
                         }
@@ -4693,10 +4773,9 @@ impl BrowserApp {
             PaletteCommand::NewTab => self.open_new_tab(PageTarget::Internal(InternalPage::NewTab)),
             PaletteCommand::ImportFromChrome => {
                 self.settings_section = SettingsSection::Import;
-                self.detected_profiles = discover_browser_profiles();
-                if self.selected_profile_idx >= self.detected_profiles.len() {
-                    self.selected_profile_idx = 0;
-                }
+                self.emails_visible_limit = EMAILS_PAGE_CHUNK;
+                self.accounts_visible_limit = ACCOUNTS_PAGE_CHUNK;
+                self.refresh_browser_profiles_async(false);
                 self.refresh_import_caches();
                 self.navigate_active_tab(PageTarget::Internal(InternalPage::Settings))
             }

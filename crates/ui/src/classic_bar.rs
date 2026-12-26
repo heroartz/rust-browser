@@ -577,10 +577,14 @@ fn classic_tab_pill(
         Icon::Globe
     };
 
+    // Keep SVG icon tint discrete (never interpolated per frame) so iced_wgpu hits
+    // its GPU SVG texture atlas cache 100% of the time with zero CPU resvg re-rasterization.
     let icon_color = if tab.pinned && is_active {
-        with_alpha(palette.accent_blue, enter_t)
+        palette.accent_blue
+    } else if is_active || hover_t > 0.35 {
+        palette.text_primary
     } else {
-        title_color
+        palette.text_secondary
     };
 
     // Sibling SelectTab button + CloseTab button inside the rounded tab container:
@@ -646,15 +650,11 @@ fn classic_tab_pill(
     }
 
     if !tab.pinned {
-        let close_alpha = if is_active {
-            lerp(0.65, 0.95, hover_t)
+        let close_tint = if is_active || hover_t > 0.35 {
+            palette.text_primary
         } else {
-            lerp(0.38, 0.95, hover_t)
+            palette.text_secondary
         };
-        let close_tint = with_alpha(
-            lerp_color(palette.text_secondary, palette.text_primary, hover_t),
-            close_alpha * enter_t,
-        );
         let close_btn = container(
             button(
                 container(icons::view(Icon::Close, 11.0, close_tint))
@@ -740,7 +740,7 @@ fn closing_tab_ghost(
 
     container(
         row![
-            icons::view(Icon::Globe, 14.0, fg),
+            icons::view(Icon::Globe, 14.0, palette.text_secondary),
             container(
                 text(&tab.title)
                     .size(12.5)

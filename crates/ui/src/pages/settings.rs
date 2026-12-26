@@ -3,7 +3,6 @@
 //! - Right content panel with grouped `10px`-rounded cards, internal `1px` hairlines,
 //!   and native blue pill toggle switches (`toggle_switch`).
 
-use crate::anim::lerp;
 use crate::app::Message;
 use crate::icons::{self, Icon};
 use crate::pages::InternalPageContext;
@@ -184,6 +183,8 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
             ctx.imported_emails,
             ctx.saved_accounts,
             ctx.accounts_search,
+            ctx.emails_visible_limit,
+            ctx.accounts_visible_limit,
         ),
         SettingsSection::Shortcuts => shortcuts_panel(palette),
         SettingsSection::Memory => memory_panel(palette, config, memory),
@@ -196,14 +197,13 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
         ),
     };
 
-    let section_top_offset = lerp(7.0, 0.0, ctx.settings_transition_t.clamp(0.0, 1.0));
     let right_pane = container(
         scrollable(
             container(content_panel)
                 .width(Length::Fill)
                 .max_width(720.0)
                 .padding(Padding {
-                    top: 28.0 + section_top_offset,
+                    top: 28.0,
                     right: 28.0,
                     bottom: 48.0,
                     left: 28.0,
@@ -1004,6 +1004,8 @@ fn import_panel<'a>(
     emails: &'a [ImportedEmail],
     accounts: &'a [SavedAccount],
     accounts_search: &'a str,
+    emails_visible_limit: usize,
+    accounts_visible_limit: usize,
 ) -> Element<'a, Message> {
     let mut root_col = column![section_title("Import & Accounts", palette)].spacing(14);
 
@@ -1265,7 +1267,8 @@ fn import_panel<'a>(
                 .into(),
         );
     } else {
-        for item in emails.iter().take(20) {
+        let shown_emails = emails.len().min(emails_visible_limit.max(1));
+        for item in emails.iter().take(shown_emails) {
             let email_for_copy = item.email.clone();
             let gmail_url = format!(
                 "https://accounts.google.com/AccountChooser?Email={}&continue=https://mail.google.com/mail/",
@@ -1326,6 +1329,24 @@ fn import_panel<'a>(
                 .into(),
             );
         }
+        if emails.len() > shown_emails {
+            let remaining = emails.len() - shown_emails;
+            email_rows.push(
+                container(
+                    button(
+                        text(format!("Show more emails ({remaining} remaining)"))
+                            .size(12)
+                            .font(FONT_SANS),
+                    )
+                    .padding([6, 14])
+                    .on_press(Message::LoadMoreEmails)
+                    .style(move |_, status| pill_button_style(palette, false, status)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+            );
+        }
     }
 
     root_col = root_col.push(subsection_label(
@@ -1361,7 +1382,8 @@ fn import_panel<'a>(
                 .into(),
         );
     } else {
-        for acc in accounts.iter().take(40) {
+        let shown_accounts = accounts.len().min(accounts_visible_limit.max(1));
+        for acc in accounts.iter().take(shown_accounts) {
             let host = short_host(&acc.origin_url);
             let open_url = acc.origin_url.clone();
             let user_copy = acc.username.clone();
@@ -1422,6 +1444,24 @@ fn import_panel<'a>(
                 );
 
             account_rows.push(acc_row.into());
+        }
+        if accounts.len() > shown_accounts {
+            let remaining = accounts.len() - shown_accounts;
+            account_rows.push(
+                container(
+                    button(
+                        text(format!("Show more accounts ({remaining} remaining)"))
+                            .size(12)
+                            .font(FONT_SANS),
+                    )
+                    .padding([6, 14])
+                    .on_press(Message::LoadMoreAccounts)
+                    .style(move |_, status| pill_button_style(palette, false, status)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+            );
         }
     }
 

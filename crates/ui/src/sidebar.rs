@@ -924,11 +924,14 @@ fn vertical_tab_row(
         )
     };
 
+    // Keep SVG icon tint discrete (never interpolated per frame) for 100% GPU atlas cache hits.
     let leading = tab_leading_icon(tab);
     let icon_color = if tab.pinned && is_active {
-        with_alpha(palette.accent_blue, enter_t)
+        palette.accent_blue
+    } else if is_active || hover_t > 0.35 {
+        palette.text_primary
     } else {
-        title_color
+        palette.text_secondary
     };
 
     let mut select_items = row![]
@@ -1003,12 +1006,11 @@ fn vertical_tab_row(
     }
 
     if !tab.pinned && (is_active || hover_t > 0.04) {
-        let close_alpha = if is_active {
-            lerp(0.65, 1.0, hover_t)
+        let close_tint = if is_active || hover_t > 0.35 {
+            palette.text_primary
         } else {
-            hover_t
+            palette.text_secondary
         };
-        let close_tint = with_alpha(palette.text_secondary, close_alpha * enter_t);
         let close_btn = container(
             button(
                 container(icons::view(Icon::Close, 10.5, close_tint))
@@ -1081,7 +1083,7 @@ fn vertical_closing_ghost(tab: &TabMeta, t: f32, palette: GeistPalette) -> Eleme
 
     container(
         row![
-            icons::view(tab_leading_icon(tab), 13.5, fg),
+            icons::view(tab_leading_icon(tab), 13.5, palette.text_secondary),
             container(
                 text(&tab.title)
                     .size(12.5)

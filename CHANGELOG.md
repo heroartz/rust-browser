@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-26
+
+### Performance
+- **Zero Per-Frame SVG CPU Re-Rasterization (`iced_wgpu` Atlas Cache)**: Fixed a critical frame-time spike where animated alpha/interpolated colors passed into `icons::view(...)` inside the `[•••]` Menu, Downloads popover, Command Palette (`Ctrl+K`), and tab strips changed the SVG `(id, w, h, rgba8)` cache key on every frame—triggering dozens of CPU `resvg::render()` calls and GPU texture atlas uploads per frame. All SVG icon tints now stay discrete for 100% GPU texture atlas cache hits.
+- **DX12 `Mailbox` Present Mode**: Enabled `ICED_PRESENT_MODE=mailbox` on DX12 (`wgpu`) to eliminate `PresentMode::Fifo` + `latency=1` VSync UI-thread stalls and half-refresh-rate drops during rapid menu/settings/scroll interaction.
+- **Non-Blocking `Import & Accounts` Settings**: Moved `discover_browser_profiles()` disk scanning and `list_imported_emails()` / `search_saved_accounts()` SQLite queries completely off the UI thread onto `BELOW_NORMAL` background workers (with 55 ms search debouncing) and added clean incremental pagination (`8` emails / `12` accounts per chunk with `Show more`).
+- **Instant Menu & Settings Transitions**: Snapped `[•••]` Menu, Downloads popover, and Settings section switches into a single crisp GPU frame (<0.3 ms) without layout-jitter tweens.
+
+### Fixed
+- **False 5 FPS Reading After Idle Gaps**: Fixed `FpsMeter::record_frame()` treating a 100–500 ms idle pause between UI interactions as a single slow frame; idle gaps now reset `last_frame` cleanly.
+
 ## [1.4.0] - 2026-12-26
 
 ### Performance

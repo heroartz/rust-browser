@@ -123,6 +123,10 @@ fn main() -> iced::Result {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             std::env::set_var("WGPU_BACKEND", "dx12");
         }
+        if !use_tiny_skia && std::env::var_os("ICED_PRESENT_MODE").is_none() {
+            // DX12 Mailbox flip-model: tear-free DWM compositing with zero Fifo/latency=1 VSync stalls.
+            std::env::set_var("ICED_PRESENT_MODE", "mailbox");
+        }
         if hw.is_low_spec && std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
             std::env::set_var("WGPU_POWER_PREFERENCE", "low-power");
         }

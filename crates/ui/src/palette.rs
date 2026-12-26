@@ -473,7 +473,7 @@ pub fn view<'a>(
 
     let header = container(
         row![
-            icons::view(Icon::Search, 14.0, faded(palette.text_secondary)),
+            icons::view(Icon::Search, 14.0, palette.text_secondary),
             input,
             esc_badge,
         ]
@@ -638,13 +638,8 @@ fn result_row(
         ),
     };
 
-    let tinted = Color {
-        a: icon_color.a * alpha,
-        ..icon_color
-    };
-
     let row_content = row![
-        container(icons::view(icon_kind, 13.0, tinted))
+        container(icons::view(icon_kind, 13.0, icon_color))
             .width(Length::Fixed(22.0))
             .height(Length::Fixed(22.0))
             .align_x(Alignment::Center)
