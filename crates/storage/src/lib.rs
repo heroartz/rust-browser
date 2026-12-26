@@ -116,6 +116,19 @@ impl StoragePaths {
             .as_deref()
             .is_some_and(|dir| root == dir.join(PORTABLE_DATA_DIR));
 
+        Self::initialize_at_root(root, reset_profile, is_portable)
+    }
+
+    /// Initializes an isolated profile directly at `custom_root` (used by `--user-data-dir=<path>`).
+    pub fn initialize_custom(custom_root: PathBuf, reset_profile: bool) -> StorageResult<Self> {
+        Self::initialize_at_root(custom_root, reset_profile, true)
+    }
+
+    fn initialize_at_root(
+        root: PathBuf,
+        reset_profile: bool,
+        is_portable: bool,
+    ) -> StorageResult<Self> {
         let webview2_data = root.join("WebView2");
         let database_file = root.join("velo.db");
         let custom_filters_file = root.join("filters.txt");

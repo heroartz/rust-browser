@@ -18,6 +18,7 @@ mod topbar;
 use app::{BrowserApp, LaunchOptions, set_launch_options, set_single_instance_rx};
 use iced::futures::channel::mpsc;
 use iced::{Size, window};
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use velo_core::{LayoutMode, PerformanceProfile};
 use velo_storage::{StoragePaths, VeloDatabase};
@@ -36,6 +37,13 @@ fn parse_launch_options() -> LaunchOptions {
             "--fresh" => opts.fresh = true,
             "--reset-profile" => opts.reset_profile = true,
             "--private" | "--incognito" => opts.in_private = true,
+            "--user-data-dir" => {
+                if let Some(dir) = args.next()
+                    && !dir.is_empty()
+                {
+                    opts.user_data_dir = Some(PathBuf::from(dir));
+                }
+            }
             "--layout" => {
                 if let Some(val) = args.next() {
                     opts.layout_override = match val.to_ascii_lowercase().as_str() {
@@ -45,10 +53,15 @@ fn parse_launch_options() -> LaunchOptions {
                     };
                 }
             }
-            other if !other.starts_with('-') && opts.initial_url.is_none() => {
-                opts.initial_url = Some(other.to_owned());
+            other => {
+                if let Some(dir) = other.strip_prefix("--user-data-dir=") {
+                    if !dir.is_empty() {
+                        opts.user_data_dir = Some(PathBuf::from(dir));
+                    }
+                } else if !other.starts_with('-') {
+                    opts.initial_urls.push(other.to_owned());
+                }
             }
-            _ => {}
         }
     }
     opts
@@ -70,8 +83,8 @@ fn main() -> iced::Result {
         return Ok(());
     }
 
-    // 2. Single-instance enforcement (skipped for InPrivate windows so they stay isolated):
-    let _instance_guard = if launch_opts.in_private {
+    // 2. Single-instance enforcement (skipped for InPrivate or isolated `--user-data-dir` launches):
+    let _instance_guard = if launch_opts.in_private || launch_opts.user_data_dir.is_some() {
         None
     } else {
         let instance_channel = if cfg!(debug_assertions) {
@@ -82,7 +95,8 @@ fn main() -> iced::Result {
             "Release"
         };
 
-        match acquire_or_forward(instance_channel, launch_opts.initial_url.as_deref()) {
+        let first_url = launch_opts.initial_urls.first().map(String::as_str);
+        match acquire_or_forward(instance_channel, first_url) {
             SingleInstanceOutcome::ForwardedToExisting => return Ok(()),
             SingleInstanceOutcome::Primary(guard) => {
                 let (tx, rx) = mpsc::unbounded();
@@ -100,17 +114,20 @@ fn main() -> iced::Result {
         install_crash_log_panic_hook(paths.logs_dir);
     }
 
-    // 4. Hardware-accelerated 120Hz+ DX12 (`wgpu`) UI by default for silky-smooth menus,
-    // History, Downloads, and scrolling (<0.4ms/frame, 0% idle CPU/GPU via 0 idle redraws).
-    // Automatically falls back to `tiny-skia` software renderer ONLY on ultra-low-spec
-    // 2-4 GB / 2-core machines or explicit Eco profile (or `ICED_BACKEND=tiny-skia`).
+    // 4. Single-GPU Architecture: default to software `tiny-skia` for Auto & Eco profiles so
+    // 100% of GPU/VRAM stays dedicated to WebView2 web content & video playback (0% idle CPU
+    // via zero idle redraws + 100% static SVG caching). Users selecting `Standard` (or
+    // `ICED_BACKEND=wgpu`) get hardware DX12 Mailbox rendering.
     let hw = SystemHardwareProfile::detect();
-    let saved_profile = StoragePaths::existing_database_file(launch_opts.portable)
-        .and_then(|db_path| VeloDatabase::open_read_only(&db_path).ok())
-        .and_then(|db| db.load_config().ok().flatten())
-        .map_or(PerformanceProfile::Auto, |c| c.performance_profile);
-    let use_tiny_skia = matches!(saved_profile, PerformanceProfile::Eco)
-        || (matches!(saved_profile, PerformanceProfile::Auto) && hw.is_ultra_low_spec);
+    let saved_profile = if launch_opts.user_data_dir.is_some() {
+        PerformanceProfile::Auto
+    } else {
+        StoragePaths::existing_database_file(launch_opts.portable)
+            .and_then(|db_path| VeloDatabase::open_read_only(&db_path).ok())
+            .and_then(|db| db.load_config().ok().flatten())
+            .map_or(PerformanceProfile::Auto, |c| c.performance_profile)
+    };
+    let use_tiny_skia = !matches!(saved_profile, PerformanceProfile::Standard);
     // SAFETY: Called on main thread at startup before iced/wgpu worker threads are spawned.
     unsafe {
         if std::env::var_os("ICED_BACKEND").is_none() {

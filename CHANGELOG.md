@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-27
+
+### Performance
+- **Single-GPU `tiny-skia` Default Architecture**: Restored `tiny-skia` software rendering as the default UI compositor for `Auto` and `Eco` profiles (now paired with `v1.4.1`'s 100% static SVG caching and off-thread queries), reserving 100% of GPU and VRAM for WebView2 web content and video playback while keeping `Standard` available for DX12 Mailbox rendering.
+- **Task Manager-Exact `PrivateWorkingSetSize` Telemetry**: Upgraded `velo-win-platform` memory measurement to `PROCESS_MEMORY_COUNTERS_EX2::PrivateWorkingSetSize` with clean fallback to `PrivateUsage`.
+- **2-Core Background Writer Protection**: Lowered `AsyncDbWriter` (`crates/storage/src/writer.rs`) worker thread priority to `THREAD_PRIORITY_BELOW_NORMAL` to guarantee zero UI input stalls on dual-core CPUs during SQLite WAL commits.
+
+### Added
+- **Cosmetic CSS Ad & Tracker Hiding**: Added lightweight `COSMETIC_HIDING_CSS` injection in `crates/adblock` + `crates/engine` so empty ad banners and containers collapse cleanly alongside lock-free `WebResourceRequested` network blocking.
+- **Chrome-Compatible `--user-data-dir=<path>` & Multi-URL CLI Launch**: Added isolated profile directory support (bypassing single-instance forwarding) and multi-URL CLI tab loading for multi-profile workflows and deterministic benchmarking.
+- **Native Rust Benchmark Suite & Visual Chart Engine (`tools/velo-bench` + `scripts/benchmark.ps1`)**:
+  - Dual-layer Windows Job Object + Toolhelp32 process-tree isolation, embedded deterministic loopback fixture/beacon server (`/coldstart`, `/fixtures/spa-heavy`, `/fixtures/ad-heavy`, `/fixtures/canvas-media`), 250 ms Win32 + PDH GPU/VRAM telemetry, and 8 scenarios (S1–S8 including 2-core affinity simulation).
+  - Pure-Rust Vercel/Geist Dark & Light SVG chart generator + `@2x` PNG rasterizer (`resvg` + `tiny-skia` + `fontdb` + `png`) generating 6 publication-grade benchmark visualizations and automatic `README.md` `--sync-readme` `<picture>` synchronization.
+- **Flagship Global `README.md`**: Rewrote `README.md` with comparative positioning against Chrome, Brave, and Zen, Single-GPU & dynamic memory pressure architecture breakdown, auto-synced Dark/Light benchmark charts, and reproducible benchmark commands.
+
 ## [1.4.2] - 2026-12-26
 
 ### Added

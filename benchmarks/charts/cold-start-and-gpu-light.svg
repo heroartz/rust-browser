@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
+<rect width="800" height="420" rx="10" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+<text x="28" y="34" fill="#09090B" font-family="Segoe UI" font-size="16" font-weight="600">Cold Start Latency &amp; GPU/VRAM Architecture</text>
+<text x="28" y="53" fill="#52525B" font-family="Segoe UI" font-size="11">Left: CreateProcessW -&gt; HWND -&gt; First Paint -&gt; Full Load (ms) · Right: 5-Tab Dedicated + Shared GPU Memory (MB)</text>
+<rect x="28" y="72" width="364" height="304" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+<rect x="408" y="72" width="364" height="304" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
+<text x="44" y="96" fill="#09090B" font-family="Segoe UI" font-size="12.5" font-weight="600">S1 — Cold Start Phases (ms)</text>
+<text x="424" y="96" fill="#09090B" font-family="Segoe UI" font-size="12.5" font-weight="600">S3 — GPU / VRAM Usage (MB)</text>
+<text x="44" y="134.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Velo</text>
+<rect x="44" y="141.0" width="12.9" height="18" rx="3" fill="#2563EB" fill-opacity="0.35"/>
+<rect x="44" y="141.0" width="12.9" height="18" rx="3" fill="#2563EB" fill-opacity="0.72"/>
+<rect x="44" y="141.0" width="2.6" height="18" rx="3" fill="#2563EB"/>
+<text x="64.9" y="154.0" fill="#09090B" font-family="Consolas" font-size="10">539 ms</text>
+<text x="44" y="171.0" fill="#71717A" font-family="Consolas" font-size="8.5">HWND 109ms · Paint 539ms · Load 514ms</text>
+<text x="44" y="194.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Google Chrome</text>
+<rect x="44" y="201.0" width="95.5" height="18" rx="3" fill="#71717A" fill-opacity="0.35"/>
+<rect x="44" y="201.0" width="95.5" height="18" rx="3" fill="#71717A" fill-opacity="0.72"/>
+<rect x="44" y="201.0" width="9.3" height="18" rx="3" fill="#71717A"/>
+<text x="147.5" y="214.0" fill="#09090B" font-family="Consolas" font-size="10">3978 ms</text>
+<text x="44" y="231.0" fill="#71717A" font-family="Consolas" font-size="8.5">HWND 389ms · Paint 3978ms · Load 518ms</text>
+<text x="44" y="254.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Brave</text>
+<rect x="44" y="261.0" width="180" height="18" rx="3" fill="none" stroke="#E4E4E7" stroke-dasharray="3,2"/>
+<text x="52" y="273.5" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed on host)</text>
+<text x="44" y="314.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Zen Browser</text>
+<rect x="44" y="321.0" width="178.7" height="18" rx="3" fill="#3F3F46" fill-opacity="0.35"/>
+<rect x="44" y="321.0" width="178.7" height="18" rx="3" fill="#3F3F46" fill-opacity="0.72"/>
+<rect x="44" y="321.0" width="78.9" height="18" rx="3" fill="#3F3F46"/>
+<text x="230.7" y="334.0" fill="#09090B" font-family="Consolas" font-size="10">7444 ms</text>
+<text x="44" y="351.0" fill="#71717A" font-family="Consolas" font-size="8.5">HWND 3287ms · Paint 7444ms · Load 4594ms</text>
+<text x="424" y="134.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Velo</text>
+<rect x="424" y="141.0" width="41.1" height="18" rx="3" fill="#2563EB" fill-opacity="0.42"/>
+<text x="473.1" y="154.0" fill="#09090B" font-family="Consolas" font-size="10">129 MB</text>
+<text x="424" y="171.0" fill="#71717A" font-family="Consolas" font-size="8.5">Dedicated 0.0 MB · Shared 128.6 MB</text>
+<text x="424" y="194.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Google Chrome</text>
+<rect x="424" y="201.0" width="9.4" height="18" rx="3" fill="#71717A" fill-opacity="0.42"/>
+<text x="441.4" y="214.0" fill="#09090B" font-family="Consolas" font-size="10">30 MB</text>
+<text x="424" y="231.0" fill="#71717A" font-family="Consolas" font-size="8.5">Dedicated 0.0 MB · Shared 29.5 MB</text>
+<text x="424" y="254.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Brave</text>
+<rect x="424" y="261.0" width="180" height="18" rx="3" fill="none" stroke="#E4E4E7" stroke-dasharray="3,2"/>
+<text x="432" y="273.5" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed on host)</text>
+<text x="424" y="314.0" fill="#09090B" font-family="Segoe UI" font-size="11" font-weight="600">Zen Browser</text>
+<rect x="424" y="321.0" width="140.0" height="18" rx="3" fill="#3F3F46" fill-opacity="0.42"/>
+<text x="572.0" y="334.0" fill="#09090B" font-family="Consolas" font-size="10">438 MB</text>
+<text x="424" y="351.0" fill="#71717A" font-family="Consolas" font-size="8.5">Dedicated 0.0 MB · Shared 437.5 MB</text>
+<line x1="28" y1="388" x2="772" y2="388" stroke="#E4E4E7" stroke-width="1"/>
+<text x="28" y="407" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=3 p50 · 2026-12-26 · N/A: Brave</text>
+</svg>

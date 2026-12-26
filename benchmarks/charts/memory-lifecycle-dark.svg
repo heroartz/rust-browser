@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460">
+<rect width="800" height="460" rx="10" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+<text x="28" y="34" fill="#FAFAFA" font-family="Segoe UI" font-size="16" font-weight="600">Memory Lifecycle — Private Working Set (MB, Lower is Better)</text>
+<text x="28" y="53" fill="#A1A1AA" font-family="Segoe UI" font-size="11">Summed across full isolated process tree (Browser + Renderer + GPU + Network + Utility) with IQR bars</text>
+<rect x="28.0" y="68.0" width="9" height="9" rx="2" fill="#3B82F6"/>
+<text x="41.0" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Velo</text>
+<rect x="81.6" y="68.0" width="9" height="9" rx="2" fill="#A1A1AA"/>
+<text x="94.6" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Google Chrome</text>
+<rect x="192.8" y="68.0" width="9" height="9" rx="2" fill="none" stroke="#71717A" stroke-dasharray="2,2"/>
+<text x="205.8" y="76.0" fill="#71717A" font-family="Segoe UI" font-size="10">Brave (N/A)</text>
+<rect x="282.6" y="68.0" width="9" height="9" rx="2" fill="#52525B"/>
+<text x="295.6" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Zen Browser</text>
+<line x1="175.0" y1="92" x2="175.0" y2="404" stroke="#1F1F23" stroke-width="1"/>
+<text x="175.0" y="418" text-anchor="middle" fill="#71717A" font-family="Consolas" font-size="9.5">0 MB</text>
+<line x1="298.8" y1="92" x2="298.8" y2="404" stroke="#1F1F23" stroke-width="1"/>
+<text x="298.8" y="418" text-anchor="middle" fill="#71717A" font-family="Consolas" font-size="9.5">750 MB</text>
+<line x1="422.5" y1="92" x2="422.5" y2="404" stroke="#1F1F23" stroke-width="1"/>
+<text x="422.5" y="418" text-anchor="middle" fill="#71717A" font-family="Consolas" font-size="9.5">1500 MB</text>
+<line x1="546.2" y1="92" x2="546.2" y2="404" stroke="#1F1F23" stroke-width="1"/>
+<text x="546.2" y="418" text-anchor="middle" fill="#71717A" font-family="Consolas" font-size="9.5">2250 MB</text>
+<line x1="670.0" y1="92" x2="670.0" y2="404" stroke="#1F1F23" stroke-width="1"/>
+<text x="670.0" y="418" text-anchor="middle" fill="#71717A" font-family="Consolas" font-size="9.5">3000 MB</text>
+<text x="28" y="130.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11.5" font-weight="600">Idle Baseline (S2)</text>
+<rect x="175.0" y="98.0" width="2.5" height="13.0" rx="3" fill="#3B82F6"/>
+<text x="183.5" y="108.0" fill="#FAFAFA" font-family="Consolas" font-size="9.5">15 MB (commit 17)</text>
+<rect x="175.0" y="114.0" width="48.1" height="13.0" rx="3" fill="#A1A1AA"/>
+<line x1="216.2" y1="120.5" x2="229.9" y2="120.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="229.1" y="124.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">291 MB (commit 433)</text>
+<rect x="175.0" y="130.0" width="176" height="13.0" rx="3" fill="none" stroke="#27272A" stroke-dasharray="3,2"/>
+<text x="182.0" y="139.5" fill="#71717A" font-family="Consolas" font-size="8.8">brave — N/A (not installed)</text>
+<rect x="175.0" y="146.0" width="108.3" height="13.0" rx="3" fill="#52525B"/>
+<line x1="267.9" y1="152.5" x2="298.7" y2="152.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="289.3" y="156.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">656 MB (commit 858)</text>
+<text x="28" y="206.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11.5" font-weight="600">5-Tab Heavy Load (S3)</text>
+<line x1="28" y1="168.0" x2="772" y2="168.0" stroke="#1F1F23" stroke-width="1"/>
+<rect x="175.0" y="174.0" width="34.8" height="13.0" rx="3" fill="#3B82F6"/>
+<line x1="208.7" y1="180.5" x2="210.9" y2="180.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="215.8" y="184.0" fill="#FAFAFA" font-family="Consolas" font-size="9.5">211 MB (commit 307)</text>
+<rect x="175.0" y="190.0" width="52.8" height="13.0" rx="3" fill="#A1A1AA"/>
+<line x1="226.9" y1="196.5" x2="228.6" y2="196.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="233.8" y="200.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">320 MB (commit 461)</text>
+<rect x="175.0" y="206.0" width="176" height="13.0" rx="3" fill="none" stroke="#27272A" stroke-dasharray="3,2"/>
+<text x="182.0" y="215.5" fill="#71717A" font-family="Consolas" font-size="8.8">brave — N/A (not installed)</text>
+<rect x="175.0" y="222.0" width="143.0" height="13.0" rx="3" fill="#52525B"/>
+<line x1="314.4" y1="228.5" x2="321.7" y2="228.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="324.0" y="232.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">867 MB (commit 1156)</text>
+<text x="28" y="282.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11.5" font-weight="600">15-Tab Peak t=20s (S4)</text>
+<line x1="28" y1="244.0" x2="772" y2="244.0" stroke="#1F1F23" stroke-width="1"/>
+<rect x="175.0" y="250.0" width="56.0" height="13.0" rx="3" fill="#3B82F6"/>
+<line x1="230.8" y1="256.5" x2="231.2" y2="256.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="237.0" y="260.0" fill="#FAFAFA" font-family="Consolas" font-size="9.5">339 MB (commit 441)</text>
+<rect x="175.0" y="266.0" width="58.6" height="13.0" rx="3" fill="#A1A1AA"/>
+<line x1="232.7" y1="272.5" x2="234.4" y2="272.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="239.6" y="276.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">355 MB (commit 499)</text>
+<rect x="175.0" y="282.0" width="176" height="13.0" rx="3" fill="none" stroke="#27272A" stroke-dasharray="3,2"/>
+<text x="182.0" y="291.5" fill="#71717A" font-family="Consolas" font-size="8.8">brave — N/A (not installed)</text>
+<rect x="175.0" y="298.0" width="279.2" height="13.0" rx="3" fill="#52525B"/>
+<line x1="437.4" y1="304.5" x2="471.1" y2="304.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="460.2" y="308.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">1692 MB (commit 2159)</text>
+<text x="28" y="358.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11.5" font-weight="600">15-Tab Post-Discard (S4)</text>
+<line x1="28" y1="320.0" x2="772" y2="320.0" stroke="#1F1F23" stroke-width="1"/>
+<rect x="175.0" y="326.0" width="11.5" height="13.0" rx="3" fill="#3B82F6"/>
+<line x1="183.1" y1="332.5" x2="190.0" y2="332.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="192.5" y="336.0" fill="#FAFAFA" font-family="Consolas" font-size="9.5">70 MB (commit 454)</text>
+<rect x="175.0" y="342.0" width="48.8" height="13.0" rx="3" fill="#A1A1AA"/>
+<line x1="221.8" y1="348.5" x2="225.8" y2="348.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="229.8" y="352.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">296 MB (commit 391)</text>
+<rect x="175.0" y="358.0" width="176" height="13.0" rx="3" fill="none" stroke="#27272A" stroke-dasharray="3,2"/>
+<text x="182.0" y="367.5" fill="#71717A" font-family="Consolas" font-size="8.8">brave — N/A (not installed)</text>
+<rect x="175.0" y="374.0" width="281.3" height="13.0" rx="3" fill="#52525B"/>
+<line x1="455.0" y1="380.5" x2="457.6" y2="380.5" stroke="#FAFAFA" stroke-width="1.2"/>
+<text x="462.3" y="384.0" fill="#A1A1AA" font-family="Consolas" font-size="9.5">1705 MB (commit 2083)</text>
+<line x1="28" y1="428" x2="772" y2="428" stroke="#27272A" stroke-width="1"/>
+<text x="28" y="447" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=3 p50 · 2026-12-26 · N/A: Brave</text>
+</svg>

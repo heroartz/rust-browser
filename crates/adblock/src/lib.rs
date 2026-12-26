@@ -179,12 +179,24 @@ const BUILTIN_FILTER_LIST: &str = r"
 /pagead/js/adsbygoogle.js
 /pagead/ads?
 /ads/ad-banner
+/ads/banner.js
+/ads/track.js
+/ads/pixel.gif
+/ads/ad-iframe
 /adserver/
 /advertorial/
 /prebid.js
 /popunder
 /track_event?
+/tracker/beacon
 ";
+
+/// Lightweight cosmetic CSS selector list collapsing standard ad slots and empty containers.
+pub const COSMETIC_HIDING_CSS: &str = "\
+.ad-banner,.ad-slot,.ad-container,.ad-wrapper,.ad-leaderboard,.adsbox,.sponsored-ad,\
+#ad-leaderboard,#ad-sidebar,#ad-banner,[data-ad-slot],[data-ad-unit],ins.adsbygoogle,\
+iframe[src*='/adserver/'],iframe[src*='/ads/']\
+{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;overflow:hidden!important;}";
 
 #[derive(Debug, Error)]
 pub enum AdblockError {
@@ -558,6 +570,8 @@ mod tests {
             BlockDecision::Block
         );
         assert_eq!(shield.blocked_count(), 2);
+        assert!(COSMETIC_HIDING_CSS.contains(".ad-banner"));
+        assert!(COSMETIC_HIDING_CSS.contains("display:none!important"));
 
         // Internal/data/blob URLs must always be allowed without incrementing counter
         assert_eq!(
@@ -573,6 +587,8 @@ mod tests {
             BlockDecision::Allow
         );
         assert_eq!(shield.blocked_count(), 2);
+        assert!(COSMETIC_HIDING_CSS.contains(".ad-banner"));
+        assert!(COSMETIC_HIDING_CSS.contains("display:none!important"));
 
         // First-party content script should pass
         assert_eq!(

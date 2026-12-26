@@ -16,6 +16,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
@@ -301,12 +302,36 @@ fn collect_owned_child_pids(
 }
 
 fn private_memory_for_handle(handle: HANDLE) -> PlatformResult<u64> {
+    // Prefer `PROCESS_MEMORY_COUNTERS_EX2::PrivateWorkingSetSize` (matches Windows Task Manager's
+    // "Memory (active private working set)" byte-for-byte without double-counting shared DLLs).
+    let mut counters2 = PROCESS_MEMORY_COUNTERS_EX2::default();
+    let cb2 = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    counters2.cb = cb2;
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX2` is ABI-compatible with `PROCESS_MEMORY_COUNTERS`
+    // when `cb == size_of::<PROCESS_MEMORY_COUNTERS_EX2>()` on Windows 10/11.
+    if unsafe {
+        GetProcessMemoryInfo(
+            handle,
+            (&raw mut counters2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            cb2,
+        )
+    }
+    .is_ok()
+    {
+        if counters2.PrivateWorkingSetSize > 0 {
+            return Ok(counters2.PrivateWorkingSetSize as u64);
+        }
+        if counters2.PrivateUsage > 0 {
+            return Ok(counters2.PrivateUsage as u64);
+        }
+        return Ok(counters2.WorkingSetSize as u64);
+    }
+
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     counters.cb = cb;
 
-    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` is ABI-compatible with `PROCESS_MEMORY_COUNTERS`
-    // when `cb == size_of::<PROCESS_MEMORY_COUNTERS_EX>()` per Microsoft Learn docs.
+    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` fallback for older Windows builds.
     unsafe {
         GetProcessMemoryInfo(
             handle,
@@ -319,8 +344,6 @@ fn private_memory_for_handle(handle: HANDLE) -> PlatformResult<u64> {
         })?;
     }
 
-    // Prefer `PrivateUsage` (Task Manager-consistent private bytes, avoids double-counting
-    // shared DLL pages across multi-process WebView2 trees); fallback to `WorkingSetSize`.
     let bytes = if counters.PrivateUsage > 0 {
         counters.PrivateUsage as u64
     } else {

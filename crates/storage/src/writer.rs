@@ -213,6 +213,7 @@ impl PendingBatch {
 }
 
 fn writer_loop(db_path: &Path, rx: &Receiver<DbWriteOp>) {
+    velo_win_platform::system::set_current_thread_below_normal();
     let mut db = match VeloDatabase::open(db_path) {
         Ok(db) => db,
         Err(err) => {

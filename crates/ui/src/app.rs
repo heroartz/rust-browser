@@ -130,7 +130,8 @@ pub struct LaunchOptions {
     pub reset_profile: bool,
     pub in_private: bool,
     pub layout_override: Option<LayoutMode>,
-    pub initial_url: Option<String>,
+    pub user_data_dir: Option<PathBuf>,
+    pub initial_urls: Vec<String>,
 }
 
 static LAUNCH_OPTIONS: OnceLock<LaunchOptions> = OnceLock::new();
@@ -520,6 +521,15 @@ impl BrowserApp {
             let dir = std::env::temp_dir().join(format!("velo-private-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
             (None, Some(dir))
+        } else if let Some(custom_dir) = launch_opts.user_data_dir.clone() {
+            let st = match StoragePaths::initialize_custom(custom_dir, launch_opts.reset_profile) {
+                Ok(paths) => Some(paths),
+                Err(err) => {
+                    error!(?err, "Failed to initialize custom --user-data-dir profile");
+                    None
+                }
+            };
+            (st, None)
         } else {
             let st = match StoragePaths::initialize_with_options(
                 launch_opts.portable,
@@ -647,11 +657,18 @@ impl BrowserApp {
         // - Fresh profile, InPrivate, `--fresh`, `--reset-profile`, or default `StartupBehavior::NewTab`
         //   ALWAYS boots with a single clean `velo://newtab` (never leaks dev tabs!).
         // - Only restores prior session when user explicitly enabled `StartupBehavior::RestoreSession`.
-        let (tabs, active_index) = if let Some(raw_cli_url) = launch_opts.initial_url.as_deref() {
-            let target = resolve_cli_url(raw_cli_url, &config.search_engine);
-            let mut t = TabMeta::from_target(target);
-            t.workspace_id = active_workspace;
-            (vec![t], 0)
+        let (tabs, active_index) = if !launch_opts.initial_urls.is_empty() {
+            let cli_tabs: Vec<TabMeta> = launch_opts
+                .initial_urls
+                .iter()
+                .map(|raw| {
+                    let target = resolve_cli_url(raw, &config.search_engine);
+                    let mut t = TabMeta::from_target(target);
+                    t.workspace_id = active_workspace;
+                    t
+                })
+                .collect();
+            (cli_tabs, 0)
         } else if !is_first_run
             && !launch_opts.fresh
             && !launch_opts.reset_profile
@@ -5082,26 +5099,55 @@ impl BrowserApp {
             "Initialized Velo with dual layout, SQLite WAL, AdblockEngine, and lazy WebView2Pool"
         );
 
-        if let PageTarget::Web(url) = self.active_tab().target.clone() {
-            let active_id = self.active_tab().id;
-            if let (Some(bounds), Some(pool)) = (self.current_viewport_bounds(), &mut self.pool) {
-                self.anim.loading.start(Instant::now());
-                match pool.ensure_tab(
-                    active_id,
-                    &url,
-                    bounds,
-                    self.config.effective_web_color_scheme(),
-                    false,
-                ) {
-                    Ok(_) => {
-                        self.active_tab_mut().memory_state = TabMemoryState::Active;
-                    }
-                    Err(err) => {
-                        error!(?err, %url, "Failed to initialize startup WebView2 tab");
+        let cli_multi_launch = LAUNCH_OPTIONS
+            .get()
+            .is_some_and(|o| o.initial_urls.len() > 1);
+        if let Some(bounds) = self.current_viewport_bounds() {
+            let color_scheme = self.config.effective_web_color_scheme();
+            if cli_multi_launch {
+                // When multiple URLs are explicitly passed on the CLI (e.g. multi-tab load or
+                // benchmarks), load each tab into the shared WebView2 pool so peak memory and
+                // real TrySuspend / Hard Discard reclamation are genuinely exercised.
+                let active_idx = self.active_index;
+                let targets: Vec<(usize, TabId, String)> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| match &t.target {
+                        PageTarget::Web(url) => Some((i, t.id, url.clone())),
+                        PageTarget::Internal(_) => None,
+                    })
+                    .collect();
+                if let Some(pool) = &mut self.pool {
+                    for (idx, tid, url) in targets {
+                        let visible = idx == active_idx;
+                        if visible {
+                            self.anim.loading.start(Instant::now());
+                        }
+                        if pool
+                            .ensure_tab(tid, &url, bounds, color_scheme, visible)
+                            .is_ok()
+                        {
+                            self.tabs[idx].memory_state = TabMemoryState::Active;
+                        }
                     }
                 }
+                self.sync_active_webview();
+            } else if let PageTarget::Web(url) = self.active_tab().target.clone() {
+                let active_id = self.active_tab().id;
+                if let Some(pool) = &mut self.pool {
+                    self.anim.loading.start(Instant::now());
+                    match pool.ensure_tab(active_id, &url, bounds, color_scheme, false) {
+                        Ok(_) => {
+                            self.active_tab_mut().memory_state = TabMemoryState::Active;
+                        }
+                        Err(err) => {
+                            error!(?err, %url, "Failed to initialize startup WebView2 tab");
+                        }
+                    }
+                }
+                self.sync_active_webview();
             }
-            self.sync_active_webview();
         }
     }
 }

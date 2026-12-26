@@ -2,7 +2,7 @@
 ; Synchronized with workspace Cargo.toml version via `/DAppVersion=X.Y.Z` (or fallback below).
 
 #ifndef AppVersion
-  #define AppVersion "1.4.2"
+  #define AppVersion "2.0.0"
 #endif
 
 #ifndef BinaryPath

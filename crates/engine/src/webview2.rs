@@ -765,6 +765,7 @@ impl WebView2Engine {
     ) {
         let core = self.core_webview2();
         let env = self.environment();
+        let cosmetic_enabled = adblock.is_enabled();
 
         // SAFETY: Valid COM pointer on UI thread; filter intercepts all resource requests.
         if let Err(err) = unsafe {
@@ -851,6 +852,25 @@ impl WebView2Engine {
         // SAFETY: Valid COM pointer on UI thread.
         if let Err(err) = unsafe { core.add_WebResourceRequested(&handler, &raw mut token) } {
             debug!(?err, "add_WebResourceRequested failed");
+        }
+
+        // Inject lightweight cosmetic CSS hiding for standard ad slots/banners when shield is active.
+        if cosmetic_enabled {
+            let css = velo_adblock::COSMETIC_HIDING_CSS;
+            let script = format!(
+                "(function(){{\
+                    if(!location.protocol||!(location.protocol==='http:'||location.protocol==='https:'))return;\
+                    var s=document.createElement('style');\
+                    s.id='__velo_cosmetic_adblock';\
+                    s.textContent={css:?};\
+                    (document.head||document.documentElement).appendChild(s);\
+                }})();"
+            );
+            let script_w = windows_core::HSTRING::from(script);
+            // SAFETY: Valid COM pointer on UI thread.
+            unsafe {
+                let _ = core.AddScriptToExecuteOnDocumentCreated(&script_w, None);
+            }
         }
     }
 

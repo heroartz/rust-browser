@@ -40,3 +40,7 @@ jobs:
       - name: Build Windows release binary
         shell: pwsh
         run: cargo build --release -p velo-ui
+
+      - name: Build benchmark harness binary
+        shell: pwsh
+        run: cargo build --release -p velo-bench
