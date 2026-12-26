@@ -12,7 +12,7 @@ pub use config::{
 };
 pub use page::{InternalPage, PageTarget, resolve_input};
 pub use session::{
-    Bookmark, BrowserSourceKind, DetectedBrowserProfile, HistoryEntry, ImportOptions, ImportReport,
-    ImportedEmail, SavedAccount, SessionSnapshot,
+    Bookmark, BrowserSourceKind, DetectedBrowserProfile, DownloadRecord, HistoryEntry,
+    ImportOptions, ImportReport, ImportedEmail, SavedAccount, SessionSnapshot,
 };
 pub use tab::{SuspensionAction, TabId, TabLifecycle, TabMemoryState, TabMeta, evaluate_suspension};

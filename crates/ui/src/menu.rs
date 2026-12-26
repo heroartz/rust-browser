@@ -114,9 +114,9 @@ pub fn view_panel(
         menu_row(
             Icon::History,
             "History",
-            None,
-            true,
-            Message::TogglePalette,
+            Some("Ctrl+H"),
+            false,
+            Message::OpenHistory,
             palette,
         ),
         menu_row(
@@ -132,7 +132,7 @@ pub fn view_panel(
             "Downloads",
             Some("Ctrl+J"),
             false,
-            Message::ToggleDownloadsPopover,
+            Message::OpenDownloadsPage,
             palette,
         ),
         menu_row(

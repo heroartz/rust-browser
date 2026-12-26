@@ -122,9 +122,15 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
     }
 
     sidebar = sidebar.push(external_nav_item(
+        "History",
+        Icon::History,
+        Message::OpenHistory,
+        palette,
+    ));
+    sidebar = sidebar.push(external_nav_item(
         "Downloads",
         Icon::Download,
-        Message::ToggleDownloadsPopover,
+        Message::OpenDownloadsPage,
         palette,
     ));
 
@@ -534,24 +540,43 @@ fn search_panel<'a>(palette: GeistPalette, config: &'a AppConfig) -> Element<'a,
 }
 
 fn shortcuts_panel<'a>(palette: GeistPalette) -> Element<'a, Message> {
-    let rows = vec![
-        shortcut_row("Command Palette", "Ctrl + K", palette),
-        shortcut_row("Focus Omnibox", "Ctrl + L", palette),
-        shortcut_row("Toggle Sidebar", "Ctrl + B", palette),
+    let tab_rows = vec![
         shortcut_row("New Tab", "Ctrl + T", palette),
-        shortcut_row("Close Tab", "Ctrl + W", palette),
+        shortcut_row("Close Tab", "Ctrl + W / Ctrl + F4 / Middle Click", palette),
         shortcut_row("Reopen Closed Tab", "Ctrl + Shift + T", palette),
-        shortcut_row("Cycle Tabs", "Ctrl + Tab / Ctrl + Shift + Tab", palette),
+        shortcut_row("Jump to Tab 1 – 8", "Ctrl + 1 .. Ctrl + 8", palette),
+        shortcut_row("Jump to Last Tab", "Ctrl + 9", palette),
+        shortcut_row("Next / Previous Tab", "Ctrl + Tab / Ctrl + PageDown / PageUp", palette),
+    ];
+
+    let nav_rows = vec![
+        shortcut_row("Focus Address Bar", "Ctrl + L / Alt + D / F6", palette),
+        shortcut_row("Command Palette & Search", "Ctrl + K / Ctrl + E", palette),
+        shortcut_row("Back / Forward", "Alt + Left / Alt + Right", palette),
+        shortcut_row("Homepage", "Alt + Home", palette),
+        shortcut_row("Reload / Hard Reload", "F5 / Ctrl + R / Ctrl + Shift + R", palette),
+        shortcut_row("Find in Page / Print", "Ctrl + F / Ctrl + P", palette),
+        shortcut_row("Zoom In / Out / Reset", "Ctrl + + / Ctrl + - / Ctrl + 0", palette),
+    ];
+
+    let tool_rows = vec![
         shortcut_row("Bookmark Page", "Ctrl + D", palette),
-        shortcut_row("Toggle Fullscreen", "F11", palette),
-        shortcut_row("Downloads Popover", "Ctrl + J", palette),
-        shortcut_row("Settings", "Ctrl + ,", palette),
+        shortcut_row("History / Bookmarks", "Ctrl + H / Ctrl + Shift + O", palette),
+        shortcut_row("Downloads", "Ctrl + J", palette),
+        shortcut_row("Toggle Sidebar", "Ctrl + B", palette),
+        shortcut_row("Fullscreen", "F11", palette),
+        shortcut_row("Developer Tools", "F12 / Ctrl + Shift + I", palette),
+        shortcut_row("Settings / Exit", "Ctrl + , / Ctrl + Shift + Q", palette),
     ];
 
     column![
         section_title("Shortcuts", palette),
-        subsection_label("Keyboard Navigation", palette),
-        grouped_card(rows, palette),
+        subsection_label("Tabs", palette),
+        grouped_card(tab_rows, palette),
+        subsection_label("Navigation & Page", palette),
+        grouped_card(nav_rows, palette),
+        subsection_label("Tools & Chrome", palette),
+        grouped_card(tool_rows, palette),
     ]
     .spacing(14)
     .into()
@@ -902,22 +927,32 @@ fn import_panel<'a>(
     .on_press_maybe(can_import.then_some(Message::RunChromeProfileImport))
     .style(move |_, status| pill_button_style(palette, can_import, status));
 
+    let mut action_btns = row![].spacing(8).align_y(Alignment::Center);
+    if profiles.len() > 1 {
+        let all_btn = button(text("Import All Profiles").size(12).font(FONT_SANS))
+            .padding([7, 12])
+            .on_press_maybe(can_import.then_some(Message::RunChromeImportAllProfiles))
+            .style(move |_, status| pill_button_style(palette, false, status));
+        action_btns = action_btns.push(all_btn);
+    }
+    action_btns = action_btns.push(import_btn);
+
     let options_card = grouped_card(
         vec![
             toggle_row(
-                "Browsing History (searchable in Ctrl+K & top sites)",
+                "Browsing History & Chrome Top Sites (searchable in Ctrl+K & New Tab)",
                 options.history,
                 Message::ToggleImportHistory,
                 palette,
             ),
             toggle_row(
-                "Bookmarks (Bookmark Bar, Other & Synced folders)",
+                "Bookmarks & Chrome New Tab Shortcuts",
                 options.bookmarks,
                 Message::ToggleImportBookmarks,
                 palette,
             ),
             toggle_row(
-                "Emails & Saved Site Accounts (Google email, autofill & site logins)",
+                "Emails & Saved Accounts (Login Data, Account Logins, Preferences & Autofill)",
                 options.emails_and_accounts,
                 Message::ToggleImportEmailsAccounts,
                 palette,
@@ -928,7 +963,7 @@ fn import_panel<'a>(
                     .font(FONT_SANS)
                     .color(palette.text_secondary),
                 Space::new().width(Length::Fixed(12.0)),
-                import_btn,
+                action_btns,
             ]
             .align_y(Alignment::Center)
             .into(),

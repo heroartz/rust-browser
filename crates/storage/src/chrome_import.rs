@@ -1,28 +1,38 @@
 //! Chrome / Edge / Brave local profile detector and data importer for Windows.
 //!
-//! Reads standard unencrypted Chromium profile artifacts (`Local State`, `History`,
-//! `Bookmarks`, plaintext site+username directory in `Login Data`, and email autofill
-//! entries in `Web Data`) using temporary file copies so importing succeeds even while
-//! Chrome is open. Also parses official user-exported Chrome Passwords CSV files
-//! (`chrome://password-manager/settings` -> Export passwords).
+//! Reads standard unencrypted Chromium profile artifacts:
+//! - `Local State` + `<Profile>\Preferences` (profile names, Google account emails, custom New Tab shortcuts)
+//! - `History` + `Top Sites` (browsing history & Chrome New Tab shortcuts)
+//! - `Bookmarks` (Bookmark Bar, Other, Synced folders)
+//! - `Login Data` AND `Login Data For Account` (plaintext `origin_url` / `action_url` / `signon_realm` + `username_value`)
+//! - `Web Data` (`autofill`, `autofill_profile_emails`, `contact_info_type_tokens`, `local_addresses_type_tokens`)
 //!
-//! Never reads or attempts to decrypt Chrome's encrypted `password_value` or
-//! App-Bound encrypted `Cookies`.
+//! Uses Win32 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` temporary copies
+//! (including `-wal` and `-shm` companion journals) so importing succeeds reliably even
+//! while Chrome is running. Never reads or attempts to decrypt Chrome's `password_value`
+//! or App-Bound encrypted `Cookies`.
 
 use crate::{StorageError, StorageResult, VeloDatabase};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 use velo_core::{BrowserSourceKind, DetectedBrowserProfile, ImportOptions, ImportReport};
 
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
 /// Seconds between Windows/WebKit epoch (1601-01-01) and Unix epoch (1970-01-01).
 const WEBKIT_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
 const MAX_HISTORY_IMPORT_ROWS: i64 = 15_000;
+
+#[cfg(windows)]
+const WIN32_FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -66,7 +76,7 @@ pub struct ExtractedProfileData {
     pub warnings: Vec<String>,
 }
 
-/// Scans `%LOCALAPPDATA%` for Google Chrome (primary), Microsoft Edge, and Brave profiles.
+/// Scans `%LOCALAPPDATA%` for Google Chrome (Stable/Beta/Canary), Microsoft Edge, and Brave profiles.
 #[must_use]
 pub fn discover_browser_profiles() -> Vec<DetectedBrowserProfile> {
     let Some(local_app_data) = env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
@@ -77,6 +87,20 @@ pub fn discover_browser_profiles() -> Vec<DetectedBrowserProfile> {
         (
             BrowserSourceKind::Chrome,
             local_app_data.join("Google").join("Chrome").join("User Data"),
+        ),
+        (
+            BrowserSourceKind::Chrome,
+            local_app_data
+                .join("Google")
+                .join("Chrome Beta")
+                .join("User Data"),
+        ),
+        (
+            BrowserSourceKind::Chrome,
+            local_app_data
+                .join("Google")
+                .join("Chrome SxS")
+                .join("User Data"),
         ),
         (
             BrowserSourceKind::Edge,
@@ -125,7 +149,7 @@ fn discover_profiles_in_user_data(
     let mut info_map: HashMap<String, (String, Option<String>)> = HashMap::new();
 
     let local_state_path = user_data_dir.join("Local State");
-    if let Ok(raw) = fs::read_to_string(&local_state_path)
+    if let Ok(raw) = read_shared_text(&local_state_path)
         && let Ok(json) = serde_json::from_str::<Value>(&raw)
         && let Some(cache) = json
             .get("profile")
@@ -178,18 +202,35 @@ fn discover_profiles_in_user_data(
         if !profile_path.is_dir() {
             continue;
         }
-        let has_history = profile_path.join("History").is_file();
+        let has_history =
+            profile_path.join("History").is_file() || profile_path.join("Top Sites").is_file();
         let has_bookmarks = profile_path.join("Bookmarks").is_file();
-        let has_logins = profile_path.join("Login Data").is_file();
+        let has_logins = profile_path.join("Login Data").is_file()
+            || profile_path.join("Login Data For Account").is_file();
         let has_web_data = profile_path.join("Web Data").is_file();
 
         if !(has_history || has_bookmarks || has_logins || has_web_data) {
             continue;
         }
 
-        let (display_name, google_email) = info_map
+        let (mut display_name, mut google_email) = info_map
             .remove(&dir_name)
             .unwrap_or_else(|| (dir_name.clone(), None));
+
+        // Enrich missing Google email / profile display name from `<Profile>\Preferences`.
+        let prefs_path = profile_path.join("Preferences");
+        if (google_email.is_none() || display_name == dir_name)
+            && let Ok(prefs) = read_chromium_preferences(&prefs_path)
+        {
+            if google_email.is_none() {
+                google_email = prefs.emails.into_iter().next();
+            }
+            if display_name == dir_name
+                && let Some(name) = prefs.profile_name
+            {
+                display_name = name;
+            }
+        }
 
         out.push(DetectedBrowserProfile {
             browser,
@@ -215,28 +256,66 @@ pub fn extract_profile_data(
 ) -> ExtractedProfileData {
     let mut data = ExtractedProfileData::default();
     let source_tag = profile.browser.display_name().to_owned();
+    let prefs_data = read_chromium_preferences(&profile.path.join("Preferences")).ok();
 
     if options.history {
+        let mut seen_history = HashSet::new();
+
         let history_path = profile.path.join("History");
         if history_path.is_file() {
             match read_chromium_history(&history_path) {
-                Ok(rows) => data.history = rows,
+                Ok(rows) => {
+                    for row in rows {
+                        if seen_history.insert(row.url.clone()) {
+                            data.history.push(row);
+                        }
+                    }
+                }
                 Err(err) => {
                     warn!(?err, path = %history_path.display(), "Failed reading Chrome History");
                     data.warnings.push(format!("History skipped: {err}"));
                 }
             }
         }
+
+        // Also import Chrome's Top Sites shortcuts into history so frequently used Chrome
+        // New Tab shortcuts appear cleanly in Velo's top sites & Ctrl+K.
+        let top_sites_path = profile.path.join("Top Sites");
+        if top_sites_path.is_file()
+            && let Ok(rows) = read_chromium_top_sites(&top_sites_path)
+        {
+            for row in rows {
+                if seen_history.insert(row.url.clone()) {
+                    data.history.push(row);
+                }
+            }
+        }
     }
 
     if options.bookmarks {
+        let mut seen_bm = HashSet::new();
         let bookmarks_path = profile.path.join("Bookmarks");
         if bookmarks_path.is_file() {
             match read_chromium_bookmarks(&bookmarks_path) {
-                Ok(rows) => data.bookmarks = rows,
+                Ok(rows) => {
+                    for row in rows {
+                        if seen_bm.insert(row.url.clone()) {
+                            data.bookmarks.push(row);
+                        }
+                    }
+                }
                 Err(err) => {
                     warn!(?err, path = %bookmarks_path.display(), "Failed reading Chrome Bookmarks");
                     data.warnings.push(format!("Bookmarks skipped: {err}"));
+                }
+            }
+        }
+
+        // Also import Chrome's pinned New Tab custom shortcuts (`Preferences` -> `custom_links.list`).
+        if let Some(prefs) = &prefs_data {
+            for shortcut in &prefs.custom_links {
+                if seen_bm.insert(shortcut.url.clone()) {
+                    data.bookmarks.push(shortcut.clone());
                 }
             }
         }
@@ -244,16 +323,34 @@ pub fn extract_profile_data(
 
     if options.emails_and_accounts {
         let mut seen_emails: HashSet<String> = HashSet::new();
+        let mut seen_accounts: HashSet<(String, String)> = HashSet::new();
+
+        let mut push_email = |raw_email: &str, label: &str| {
+            let norm = raw_email.trim().to_ascii_lowercase();
+            if looks_like_email(&norm) && seen_emails.insert(norm.clone()) {
+                data.emails.push(RawEmailImport {
+                    email: norm,
+                    label: label.to_owned(),
+                    source: source_tag.clone(),
+                });
+            }
+        };
+
+        let mut push_account = |acc: RawAccountImport| {
+            let key = (
+                acc.origin_url.to_ascii_lowercase(),
+                acc.username.to_ascii_lowercase(),
+            );
+            if seen_accounts.insert(key) {
+                data.accounts.push(acc);
+            }
+        };
 
         if let Some(mail) = &profile.google_email {
             let norm = mail.trim().to_ascii_lowercase();
-            if looks_like_email(&norm) && seen_emails.insert(norm.clone()) {
-                data.emails.push(RawEmailImport {
-                    email: norm.clone(),
-                    label: format!("{} Profile", profile.display_name),
-                    source: source_tag.clone(),
-                });
-                data.accounts.push(RawAccountImport {
+            if looks_like_email(&norm) {
+                push_email(&norm, &format!("{} Profile", profile.display_name));
+                push_account(RawAccountImport {
                     origin_url: String::from("https://mail.google.com"),
                     username: norm,
                     encrypted_password: None,
@@ -263,26 +360,40 @@ pub fn extract_profile_data(
             }
         }
 
-        let login_data_path = profile.path.join("Login Data");
-        if login_data_path.is_file() {
-            match read_chromium_login_directory(&login_data_path, &source_tag) {
-                Ok((accounts, emails)) => {
-                    data.accounts.extend(accounts);
-                    for email in emails {
-                        let norm = email.trim().to_ascii_lowercase();
-                        if looks_like_email(&norm) && seen_emails.insert(norm.clone()) {
-                            data.emails.push(RawEmailImport {
-                                email: norm,
-                                label: String::from("Saved Login"),
-                                source: source_tag.clone(),
-                            });
+        if let Some(prefs) = &prefs_data {
+            for mail in &prefs.emails {
+                push_email(mail, "Google Account");
+                push_account(RawAccountImport {
+                    origin_url: String::from("https://mail.google.com"),
+                    username: mail.clone(),
+                    encrypted_password: None,
+                    note: format!("{} Preferences account", profile.browser.display_name()),
+                    source: source_tag.clone(),
+                });
+            }
+        }
+
+        // Modern Google Chrome stores local logins in `Login Data` AND Google-synced
+        // logins in `Login Data For Account`. Read both cleanly (plaintext metadata only).
+        for (filename, label) in [
+            ("Login Data", "Login Data"),
+            ("Login Data For Account", "Account Logins"),
+        ] {
+            let login_path = profile.path.join(filename);
+            if login_path.is_file() {
+                match read_chromium_login_directory(&login_path, &source_tag) {
+                    Ok((accounts, emails)) => {
+                        for acc in accounts {
+                            push_account(acc);
+                        }
+                        for email in emails {
+                            push_email(&email, "Saved Login");
                         }
                     }
-                }
-                Err(err) => {
-                    warn!(?err, path = %login_data_path.display(), "Failed reading Chrome Login Data");
-                    data.warnings
-                        .push(format!("Saved accounts directory skipped: {err}"));
+                    Err(err) => {
+                        warn!(?err, path = %login_path.display(), "Failed reading Chrome {label}");
+                        data.warnings.push(format!("{label} skipped: {err}"));
+                    }
                 }
             }
         }
@@ -292,14 +403,7 @@ pub fn extract_profile_data(
             match read_chromium_web_data_emails(&web_data_path) {
                 Ok(emails) => {
                     for email in emails {
-                        let norm = email.trim().to_ascii_lowercase();
-                        if looks_like_email(&norm) && seen_emails.insert(norm.clone()) {
-                            data.emails.push(RawEmailImport {
-                                email: norm,
-                                label: String::from("Autofill"),
-                                source: source_tag.clone(),
-                            });
-                        }
+                        push_email(&email, "Autofill");
                     }
                 }
                 Err(err) => {
@@ -364,11 +468,7 @@ pub fn import_chrome_csv_into_db<F>(
 where
     F: Fn(&str) -> Option<Vec<u8>>,
 {
-    let content = fs::read_to_string(csv_path).map_err(|source| StorageError::Io {
-        path: csv_path.to_path_buf(),
-        source,
-    })?;
-
+    let content = read_shared_text(csv_path)?;
     let (accounts, emails) = parse_chrome_passwords_csv(&content, encrypt_password);
     let mut db = VeloDatabase::open(db_path)?;
 
@@ -477,9 +577,106 @@ where
     (accounts, emails)
 }
 
+#[derive(Debug, Default)]
+struct ChromePreferencesData {
+    profile_name: Option<String>,
+    emails: Vec<String>,
+    custom_links: Vec<RawBookmarkImport>,
+}
+
+fn read_chromium_preferences(path: &Path) -> StorageResult<ChromePreferencesData> {
+    let raw = read_shared_text(path)?;
+    parse_chromium_preferences_json(&raw)
+}
+
+fn parse_chromium_preferences_json(raw: &str) -> StorageResult<ChromePreferencesData> {
+    let json: Value = serde_json::from_str(raw)?;
+    let mut out = ChromePreferencesData::default();
+    let mut seen_emails = HashSet::new();
+
+    if let Some(name) = json
+        .get("profile")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.profile_name = Some(name.to_owned());
+    }
+
+    if let Some(accounts) = json.get("account_info").and_then(Value::as_array) {
+        for acc in accounts {
+            if let Some(email) = acc
+                .get("email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| looks_like_email(s))
+            {
+                let norm = email.to_ascii_lowercase();
+                if seen_emails.insert(norm.clone()) {
+                    out.emails.push(norm);
+                }
+            }
+            if out.profile_name.is_none()
+                && let Some(full) = acc
+                    .get("full_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                out.profile_name = Some(full.to_owned());
+            }
+        }
+    }
+
+    if let Some(user) = json
+        .get("google")
+        .and_then(|g| g.get("services"))
+        .and_then(|s| s.get("username"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| looks_like_email(s))
+    {
+        let norm = user.to_ascii_lowercase();
+        if seen_emails.insert(norm.clone()) {
+            out.emails.push(norm);
+        }
+    }
+
+    if let Some(links) = json
+        .get("custom_links")
+        .and_then(|c| c.get("list"))
+        .and_then(Value::as_array)
+    {
+        for link in links {
+            if let Some(url) = link.get("url").and_then(Value::as_str)
+                && is_importable_web_url(url)
+            {
+                let title = link
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(url);
+                out.custom_links.push(RawBookmarkImport {
+                    url: url.to_owned(),
+                    title: title.to_owned(),
+                    created_at_unix: 0,
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 fn read_chromium_history(path: &Path) -> StorageResult<Vec<RawHistoryImport>> {
-    let temp = TempFileCopy::copy_from(path, "history")?;
-    let conn = Connection::open_with_flags(temp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let temp = TempFileCopy::copy_sqlite_bundle(path, "history")?;
+    let conn = open_temp_sqlite(temp.path())?;
+    if !sqlite_table_exists(&conn, "urls") {
+        return Ok(Vec::new());
+    }
+
     let mut stmt = conn.prepare(
         "SELECT url, title, visit_count, last_visit_time
          FROM urls
@@ -516,11 +713,50 @@ fn read_chromium_history(path: &Path) -> StorageResult<Vec<RawHistoryImport>> {
     Ok(out)
 }
 
-fn read_chromium_bookmarks(path: &Path) -> StorageResult<Vec<RawBookmarkImport>> {
-    let raw = fs::read_to_string(path).map_err(|source| StorageError::Io {
-        path: path.to_path_buf(),
-        source,
+fn read_chromium_top_sites(path: &Path) -> StorageResult<Vec<RawHistoryImport>> {
+    let temp = TempFileCopy::copy_sqlite_bundle(path, "topsites")?;
+    let conn = open_temp_sqlite(temp.path())?;
+    if !sqlite_table_exists(&conn, "top_sites") {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT url, title, url_rank
+         FROM top_sites
+         ORDER BY url_rank ASC
+         LIMIT 20",
+    )?;
+
+    let mut out = Vec::new();
+    let rows = stmt.query_map([], |row| {
+        let url: String = row.get(0)?;
+        let title: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+        let rank: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(10);
+        Ok((url, title, rank))
     })?;
+
+    for row in rows {
+        let (url, title, rank) = row?;
+        if !is_importable_web_url(&url) {
+            continue;
+        }
+        let weight = (25_i64.saturating_sub(rank)).max(2) as u32;
+        out.push(RawHistoryImport {
+            title: if title.trim().is_empty() {
+                url.clone()
+            } else {
+                title
+            },
+            url,
+            visit_count: weight,
+            last_visited_unix: 0,
+        });
+    }
+    Ok(out)
+}
+
+fn read_chromium_bookmarks(path: &Path) -> StorageResult<Vec<RawBookmarkImport>> {
+    let raw = read_shared_text(path)?;
     parse_chromium_bookmarks_json(&raw)
 }
 
@@ -575,20 +811,20 @@ fn collect_bookmark_nodes(
     }
 }
 
-/// Reads ONLY plaintext `origin_url` and `username_value` from Chromium's `Login Data`.
-/// Never accesses or decrypts `password_value`.
+/// Reads ONLY plaintext URL and `username_value` from Chromium's `Login Data` /
+/// `Login Data For Account`. Never accesses or decrypts `password_value`.
 fn read_chromium_login_directory(
     path: &Path,
     source_tag: &str,
 ) -> StorageResult<(Vec<RawAccountImport>, Vec<String>)> {
-    let temp = TempFileCopy::copy_from(path, "logins")?;
-    let conn = Connection::open_with_flags(temp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let temp = TempFileCopy::copy_sqlite_bundle(path, "logins")?;
+    let conn = open_temp_sqlite(temp.path())?;
     if !sqlite_table_exists(&conn, "logins") {
         return Ok((Vec::new(), Vec::new()));
     }
 
     let mut stmt = conn.prepare(
-        "SELECT origin_url, action_url, username_value
+        "SELECT origin_url, action_url, signon_realm, username_value
          FROM logins
          WHERE blacklisted_by_user = 0",
     )?;
@@ -599,12 +835,13 @@ fn read_chromium_login_directory(
     let rows = stmt.query_map([], |row| {
         let origin_url: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
         let action_url: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-        let username: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-        Ok((origin_url, action_url, username))
+        let signon_realm: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let username: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+        Ok((origin_url, action_url, signon_realm, username))
     })?;
 
     for row in rows {
-        let (origin_url, action_url, username) = row?;
+        let (origin_url, action_url, signon_realm, username) = row?;
         let user_trimmed = username.trim();
         if user_trimmed.is_empty() {
             continue;
@@ -613,6 +850,8 @@ fn read_chromium_login_directory(
             origin_url
         } else if is_importable_web_url(&action_url) {
             action_url
+        } else if is_importable_web_url(&signon_realm) {
+            signon_realm
         } else {
             continue;
         };
@@ -634,8 +873,8 @@ fn read_chromium_login_directory(
 }
 
 fn read_chromium_web_data_emails(path: &Path) -> StorageResult<Vec<String>> {
-    let temp = TempFileCopy::copy_from(path, "webdata")?;
-    let conn = Connection::open_with_flags(temp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let temp = TempFileCopy::copy_sqlite_bundle(path, "webdata")?;
+    let conn = open_temp_sqlite(temp.path())?;
     let mut emails = Vec::new();
 
     if sqlite_table_exists(&conn, "autofill")
@@ -662,21 +901,36 @@ fn read_chromium_web_data_emails(path: &Path) -> StorageResult<Vec<String>> {
         }
     }
 
-    // Chrome 115+ stores contact email addresses under FieldType EMAIL_ADDRESS = 9.
-    if sqlite_table_exists(&conn, "contact_info_type_tokens")
-        && let Ok(mut stmt) =
-            conn.prepare("SELECT value FROM contact_info_type_tokens WHERE type = 9")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-    {
-        for val in rows.flatten() {
-            let trimmed = val.trim();
-            if looks_like_email(trimmed) {
-                emails.push(trimmed.to_owned());
+    // Chrome 115+ stores contact/address email values under FieldType EMAIL_ADDRESS = 9.
+    for table in ["contact_info_type_tokens", "local_addresses_type_tokens"] {
+        if sqlite_table_exists(&conn, table) {
+            let sql = format!("SELECT value FROM {table} WHERE type = 9");
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+            {
+                for val in rows.flatten() {
+                    let trimmed = val.trim();
+                    if looks_like_email(trimmed) {
+                        emails.push(trimmed.to_owned());
+                    }
+                }
             }
         }
     }
 
     Ok(emails)
+}
+
+fn open_temp_sqlite(path: &Path) -> StorageResult<Connection> {
+    // Open the temporary copy read-write first so SQLite can automatically replay
+    // copied `-wal` journals; fall back to read-only if needed.
+    match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        Ok(conn) => Ok(conn),
+        Err(_) => Ok(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?),
+    }
 }
 
 fn sqlite_table_exists(conn: &Connection, table: &str) -> bool {
@@ -718,6 +972,38 @@ pub fn webkit_us_to_unix_secs(webkit_us: i64) -> i64 {
     }
     let secs = (webkit_us / 1_000_000) - WEBKIT_EPOCH_OFFSET_SECS;
     secs.max(0)
+}
+
+/// Reads a UTF-8 file using full Windows sharing (`FILE_SHARE_READ | WRITE | DELETE`)
+/// so live Chrome JSON files (`Local State`, `Preferences`, `Bookmarks`) never fail with sharing errors.
+fn read_shared_text(path: &Path) -> StorageResult<String> {
+    let mut file = open_shared_read(path).map_err(|source| StorageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut buf = String::new();
+    io::Read::read_to_string(&mut file, &mut buf).map_err(|source| StorageError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(buf)
+}
+
+fn open_shared_read(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        opts.share_mode(WIN32_FILE_SHARE_ALL);
+    }
+    opts.open(path)
+}
+
+fn copy_shared_file(src: &Path, dest: &Path) -> io::Result<()> {
+    let mut reader = open_shared_read(src)?;
+    let mut writer = File::create(dest)?;
+    io::copy(&mut reader, &mut writer)?;
+    Ok(())
 }
 
 /// Minimal RFC-4180 CSV record parser handling quoted fields and escaped `""`.
@@ -782,21 +1068,41 @@ fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
     records
 }
 
-/// RAII temporary copy of a Chromium SQLite file so locked files can be read safely.
+/// RAII temporary copy of a Chromium SQLite file + optional `-wal` / `-shm` companion journals.
 struct TempFileCopy {
     path: PathBuf,
+    companions: Vec<PathBuf>,
 }
 
 impl TempFileCopy {
-    fn copy_from(src: &Path, label: &str) -> StorageResult<Self> {
+    fn copy_sqlite_bundle(src: &Path, label: &str) -> StorageResult<Self> {
         let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let dest = env::temp_dir().join(format!("velo_chrome_{label}_{pid}_{id}.sqlite"));
-        fs::copy(src, &dest).map_err(|source| StorageError::Io {
+        copy_shared_file(src, &dest).map_err(|source| StorageError::Io {
             path: src.to_path_buf(),
             source,
         })?;
-        Ok(Self { path: dest })
+
+        let mut companions = Vec::new();
+        for suffix in ["-wal", "-shm"] {
+            let mut src_os = src.as_os_str().to_os_string();
+            src_os.push(suffix);
+            let src_comp = PathBuf::from(src_os);
+            if src_comp.is_file() {
+                let mut dest_os = dest.as_os_str().to_os_string();
+                dest_os.push(suffix);
+                let dest_comp = PathBuf::from(dest_os);
+                if copy_shared_file(&src_comp, &dest_comp).is_ok() {
+                    companions.push(dest_comp);
+                }
+            }
+        }
+
+        Ok(Self {
+            path: dest,
+            companions,
+        })
     }
 
     fn path(&self) -> &Path {
@@ -807,6 +1113,9 @@ impl TempFileCopy {
 impl Drop for TempFileCopy {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        for comp in &self.companions {
+            let _ = fs::remove_file(comp);
+        }
     }
 }
 
@@ -850,6 +1159,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_chrome_preferences_account_info_and_custom_links() {
+        let prefs = r#"{
+            "profile": { "name": "Berat" },
+            "account_info": [{ "email": "berat@gmail.com", "full_name": "Berat Kava" }],
+            "custom_links": {
+                "list": [
+                    { "title": "YouTube", "url": "https://www.youtube.com/" }
+                ]
+            }
+        }"#;
+        let parsed = parse_chromium_preferences_json(prefs).expect("prefs should parse");
+        assert_eq!(parsed.profile_name.as_deref(), Some("Berat"));
+        assert_eq!(parsed.emails, vec![String::from("berat@gmail.com")]);
+        assert_eq!(parsed.custom_links.len(), 1);
+        assert_eq!(parsed.custom_links[0].title, "YouTube");
+    }
+
+    #[test]
     fn parses_chrome_passwords_csv_with_quotes_and_extracts_emails() {
         let csv = "\u{feff}name,url,username,password,note\r\n\
             Google,https://accounts.google.com,berat@gmail.com,\"p@ss,with\"\"quote\",Primary mail\r\n\
@@ -869,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_history_logins_and_web_data_from_mock_chrome_profile() {
+    fn extracts_history_account_logins_top_sites_and_web_data_from_mock_chrome_profile() {
         let dir = env::temp_dir().join(format!("velo_mock_chrome_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create mock profile dir");
@@ -885,14 +1212,25 @@ mod tests {
             .expect("seed History");
         drop(hist_conn);
 
-        // Create mock Login Data SQLite (password_value intentionally dummy, never read)
-        let login_conn = Connection::open(dir.join("Login Data")).expect("create Login Data");
+        // Create mock Top Sites SQLite
+        let top_conn = Connection::open(dir.join("Top Sites")).expect("create Top Sites");
+        top_conn
+            .execute_batch(
+                "CREATE TABLE top_sites (url TEXT, url_rank INTEGER, title TEXT);
+                 INSERT INTO top_sites VALUES ('https://vercel.com', 0, 'Vercel');",
+            )
+            .expect("seed Top Sites");
+        drop(top_conn);
+
+        // Create mock Login Data For Account SQLite (signon_realm fallback)
+        let login_conn = Connection::open(dir.join("Login Data For Account"))
+            .expect("create Login Data For Account");
         login_conn
             .execute_batch(
-                "CREATE TABLE logins (origin_url TEXT, action_url TEXT, username_value TEXT, password_value BLOB, blacklisted_by_user INTEGER);
-                 INSERT INTO logins VALUES ('https://github.com/login', '', 'dev@example.com', X'00', 0);",
+                "CREATE TABLE logins (origin_url TEXT, action_url TEXT, signon_realm TEXT, username_value TEXT, password_value BLOB, blacklisted_by_user INTEGER);
+                 INSERT INTO logins VALUES ('', '', 'https://github.com/', 'dev@example.com', X'00', 0);",
             )
-            .expect("seed Login Data");
+            .expect("seed Login Data For Account");
         drop(login_conn);
 
         // Create mock Web Data SQLite
@@ -918,8 +1256,7 @@ mod tests {
         };
 
         let extracted = extract_profile_data(&profile, ImportOptions::default());
-        assert_eq!(extracted.history.len(), 1);
-        assert_eq!(extracted.history[0].url, "https://mail.google.com");
+        assert_eq!(extracted.history.len(), 2);
         assert_eq!(extracted.accounts.len(), 2);
         assert_eq!(extracted.emails.len(), 3);
 

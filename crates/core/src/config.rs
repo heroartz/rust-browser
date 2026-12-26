@@ -146,7 +146,7 @@ impl AppConfig {
 }
 
 const fn default_renderer_process_limit() -> u32 {
-    3
+    2
 }
 
 impl Default for AppConfig {

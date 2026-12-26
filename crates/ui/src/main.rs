@@ -26,11 +26,18 @@ fn main() -> iced::Result {
         .with_target(false)
         .init();
 
-    // Force DX12 backend on Windows so wgpu never falls back to Vulkan/GL overhead.
+    // Force DX12 backend, low-latency Mailbox presentation (120+ FPS tear-free on high-refresh
+    // monitors), and low-power GPU adapter selection to keep chrome VRAM/RAM minimal.
     // SAFETY: Called at startup before any worker threads are spawned.
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        unsafe {
+    unsafe {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
             std::env::set_var("WGPU_BACKEND", "dx12");
+        }
+        if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
+            std::env::set_var("WGPU_POWER_PREFERENCE", "low_power");
+        }
+        if std::env::var_os("ICED_PRESENT_MODE").is_none() {
+            std::env::set_var("ICED_PRESENT_MODE", "mailbox");
         }
     }
 
@@ -38,6 +45,7 @@ fn main() -> iced::Result {
         .title(BrowserApp::title)
         .theme(BrowserApp::theme)
         .subscription(BrowserApp::subscription)
+        .antialiasing(false)
         .window(window::Settings {
             size: Size::new(1340.0, 840.0),
             min_size: Some(Size::new(760.0, 480.0)),

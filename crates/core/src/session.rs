@@ -28,6 +28,18 @@ pub struct HistoryEntry {
     pub last_visited_unix: i64,
 }
 
+/// Persisted download record stored in `velo.db` for `velo://downloads`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: i64,
+    pub url: String,
+    pub filename: String,
+    pub file_path: PathBuf,
+    pub total_bytes: u64,
+    pub status: String,
+    pub created_at_unix: i64,
+}
+
 /// Imported email address discovered from a Chrome/Chromium profile, autofill, or CSV export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedEmail {

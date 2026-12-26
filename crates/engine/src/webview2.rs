@@ -42,8 +42,10 @@ use webview2_com::{
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_D, VK_F5, VK_F11, VK_K, VK_L, VK_LEFT, VK_MENU, VK_R, VK_RIGHT,
-    VK_SHIFT, VK_T, VK_TAB, VK_W,
+    GetKeyState, VK_0, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_ADD, VK_B,
+    VK_CONTROL, VK_D, VK_E, VK_F4, VK_F5, VK_F6, VK_F11, VK_F12, VK_H, VK_HOME, VK_I, VK_J, VK_K,
+    VK_L, VK_LEFT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_O, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_PRIOR, VK_Q, VK_R, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
@@ -64,11 +66,15 @@ fn build_low_ram_browser_args(renderer_process_limit: u32) -> String {
     format!(
         "--enable-low-end-device-mode \
          --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeTelemetry,InterestFeedContentSuggestions,OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache \
+         --force-gpu-mem-available-mb=64 \
+         --num-raster-threads=1 \
          --disable-gpu-shader-disk-cache \
+         --disable-software-rasterizer \
          --process-per-site \
          --renderer-process-limit={limit} \
-         --disk-cache-size=33554432 \
-         --js-flags=--max-old-space-size=256 \
+         --disk-cache-size=16777216 \
+         --media-cache-size=16777216 \
+         --js-flags=--max-old-space-size=192 \
          --disable-background-networking \
          --disable-component-update \
          --disable-default-apps \
@@ -164,7 +170,7 @@ impl WebView2Engine {
             .with_theme(wry_theme)
             .with_devtools(config.devtools_enabled)
             .with_additional_browser_args(browser_args)
-            .with_browser_accelerator_keys(false)
+            .with_browser_accelerator_keys(true)
             .with_focused(false);
 
         if let Some(env) = shared_env {
@@ -236,6 +242,55 @@ impl WebView2Engine {
     #[must_use]
     pub fn core_webview2(&self) -> ICoreWebView2 {
         self.webview.webview()
+    }
+
+    /// Adjusts WebView2 zoom level (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), clamped to `0.5..=3.0`.
+    pub fn adjust_zoom(&self, delta: Option<f64>) -> EngineResult<()> {
+        let controller = self.controller();
+        let next = match delta {
+            None => 1.0,
+            Some(step) => {
+                let mut current = 1.0_f64;
+                // SAFETY: Valid COM controller pointer on UI thread.
+                let _ = unsafe { controller.ZoomFactor(&raw mut current) };
+                (current + step).clamp(0.5, 3.0)
+            }
+        };
+        // SAFETY: Valid COM controller pointer on UI thread.
+        unsafe {
+            controller
+                .SetZoomFactor(next)
+                .map_err(|source| EngineError::ComError {
+                    operation: "ICoreWebView2Controller::SetZoomFactor",
+                    source,
+                })
+        }
+    }
+
+    /// Opens the built-in Edge WebView2 DevTools window (`F12` / `Ctrl+Shift+I`).
+    pub fn open_devtools(&self) -> EngineResult<()> {
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer on UI thread.
+        unsafe {
+            core.OpenDevToolsWindow()
+                .map_err(|source| EngineError::ComError {
+                    operation: "ICoreWebView2::OpenDevToolsWindow",
+                    source,
+                })
+        }
+    }
+
+    /// Performs a cache-bypassing hard reload (`Ctrl+Shift+R` / `Ctrl+F5`).
+    pub fn hard_reload(&self) -> EngineResult<()> {
+        let core = self.core_webview2();
+        // SAFETY: Valid COM pointer on UI thread.
+        let _ = unsafe {
+            core.ExecuteScript(
+                w!("window.location.reload()"),
+                None,
+            )
+        };
+        self.reload()
     }
 
     /// Brings this tab's `WRY_WEBVIEW` child container to top of Z-order, applies exact
@@ -699,9 +754,20 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
     if vk == u32::from(VK_F11.0) && !ctrl && !alt {
         return Some(BrowserShortcut::ToggleFullscreen);
     }
-    if vk == u32::from(VK_F5.0) && !alt {
-        return Some(BrowserShortcut::Reload);
+    if vk == u32::from(VK_F12.0) && !ctrl && !alt && !shift {
+        return Some(BrowserShortcut::OpenDevTools);
     }
+    if vk == u32::from(VK_F6.0) && !ctrl && !alt && !shift {
+        return Some(BrowserShortcut::FocusAddressBar);
+    }
+    if vk == u32::from(VK_F5.0) && !alt {
+        return if ctrl || shift {
+            Some(BrowserShortcut::HardReload)
+        } else {
+            Some(BrowserShortcut::Reload)
+        };
+    }
+
     if ctrl && !alt && shift {
         if vk == u32::from(VK_T.0) {
             return Some(BrowserShortcut::ReopenClosedTab);
@@ -709,18 +775,31 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
         if vk == u32::from(VK_TAB.0) {
             return Some(BrowserShortcut::PrevTab);
         }
+        if vk == u32::from(VK_R.0) {
+            return Some(BrowserShortcut::HardReload);
+        }
+        if vk == u32::from(VK_I.0) {
+            return Some(BrowserShortcut::OpenDevTools);
+        }
+        if vk == u32::from(VK_O.0) {
+            return Some(BrowserShortcut::OpenBookmarks);
+        }
+        if vk == u32::from(VK_Q.0) {
+            return Some(BrowserShortcut::QuitApp);
+        }
     }
+
     if ctrl && !alt && !shift {
         if vk == u32::from(VK_L.0) {
             return Some(BrowserShortcut::FocusAddressBar);
         }
-        if vk == u32::from(VK_K.0) {
+        if vk == u32::from(VK_K.0) || vk == u32::from(VK_E.0) {
             return Some(BrowserShortcut::TogglePalette);
         }
         if vk == u32::from(VK_T.0) {
             return Some(BrowserShortcut::NewTab);
         }
-        if vk == u32::from(VK_W.0) {
+        if vk == u32::from(VK_W.0) || vk == u32::from(VK_F4.0) {
             return Some(BrowserShortcut::CloseTab);
         }
         if vk == u32::from(VK_R.0) {
@@ -729,16 +808,74 @@ fn match_accelerator_key(vk: u32) -> Option<BrowserShortcut> {
         if vk == u32::from(VK_D.0) {
             return Some(BrowserShortcut::BookmarkPage);
         }
-        if vk == u32::from(VK_TAB.0) {
+        if vk == u32::from(VK_H.0) {
+            return Some(BrowserShortcut::OpenHistory);
+        }
+        if vk == u32::from(VK_J.0) {
+            return Some(BrowserShortcut::OpenDownloads);
+        }
+        if vk == u32::from(VK_B.0) {
+            return Some(BrowserShortcut::ToggleSidebar);
+        }
+        if vk == u32::from(VK_OEM_COMMA.0) {
+            return Some(BrowserShortcut::OpenSettings);
+        }
+        if vk == u32::from(VK_TAB.0) || vk == u32::from(VK_NEXT.0) {
             return Some(BrowserShortcut::NextTab);
         }
+        if vk == u32::from(VK_PRIOR.0) {
+            return Some(BrowserShortcut::PrevTab);
+        }
+        if vk == u32::from(VK_OEM_PLUS.0) || vk == u32::from(VK_ADD.0) {
+            return Some(BrowserShortcut::ZoomIn);
+        }
+        if vk == u32::from(VK_OEM_MINUS.0) || vk == u32::from(VK_SUBTRACT.0) {
+            return Some(BrowserShortcut::ZoomOut);
+        }
+        if vk == u32::from(VK_0.0) || vk == u32::from(VK_NUMPAD0.0) {
+            return Some(BrowserShortcut::ZoomReset);
+        }
+        if vk == u32::from(VK_1.0) {
+            return Some(BrowserShortcut::JumpToTab(0));
+        }
+        if vk == u32::from(VK_2.0) {
+            return Some(BrowserShortcut::JumpToTab(1));
+        }
+        if vk == u32::from(VK_3.0) {
+            return Some(BrowserShortcut::JumpToTab(2));
+        }
+        if vk == u32::from(VK_4.0) {
+            return Some(BrowserShortcut::JumpToTab(3));
+        }
+        if vk == u32::from(VK_5.0) {
+            return Some(BrowserShortcut::JumpToTab(4));
+        }
+        if vk == u32::from(VK_6.0) {
+            return Some(BrowserShortcut::JumpToTab(5));
+        }
+        if vk == u32::from(VK_7.0) {
+            return Some(BrowserShortcut::JumpToTab(6));
+        }
+        if vk == u32::from(VK_8.0) {
+            return Some(BrowserShortcut::JumpToTab(7));
+        }
+        if vk == u32::from(VK_9.0) {
+            return Some(BrowserShortcut::JumpToLastTab);
+        }
     }
+
     if alt && !ctrl && !shift {
         if vk == u32::from(VK_LEFT.0) {
             return Some(BrowserShortcut::GoBack);
         }
         if vk == u32::from(VK_RIGHT.0) {
             return Some(BrowserShortcut::GoForward);
+        }
+        if vk == u32::from(VK_D.0) {
+            return Some(BrowserShortcut::FocusAddressBar);
+        }
+        if vk == u32::from(VK_HOME.0) {
+            return Some(BrowserShortcut::GoHome);
         }
     }
 

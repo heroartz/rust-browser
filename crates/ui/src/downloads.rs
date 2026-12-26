@@ -20,6 +20,7 @@ pub const DOWNLOADS_PANEL_WIDTH: i32 = 340;
 #[derive(Debug, Clone)]
 pub struct DownloadItem {
     pub id: u64,
+    pub url: String,
     pub filename: String,
     pub file_path: PathBuf,
     pub received_bytes: u64,
@@ -41,6 +42,7 @@ impl DownloadItem {
 
         Self {
             id: update.download_id,
+            url: update.url.clone(),
             filename,
             file_path: update.file_path.clone(),
             received_bytes: update.received_bytes,
@@ -52,6 +54,9 @@ impl DownloadItem {
     }
 
     pub fn apply_update(&mut self, update: &DownloadUpdate) {
+        if !update.url.is_empty() {
+            self.url.clone_from(&update.url);
+        }
         if !update.file_path.as_os_str().is_empty() {
             self.file_path.clone_from(&update.file_path);
             if let Some(name) = update.file_path.file_name().and_then(|n| n.to_str())
@@ -162,11 +167,39 @@ pub fn view_panel<'a>(
         }
     }
 
+    let footer = container(
+        button(
+            row![
+                text("Full Downloads History")
+                    .size(12)
+                    .font(FONT_SANS)
+                    .color(palette.text_primary),
+                Space::new().width(Length::Fill),
+                text("Ctrl+J")
+                    .size(11)
+                    .font(FONT_MONO)
+                    .color(palette.text_secondary),
+            ]
+            .align_y(Alignment::Center)
+            .padding([6, 10]),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .on_press(Message::OpenDownloadsPage)
+        .style(move |_, status| pill_button_style(palette, false, status)),
+    )
+    .padding([8, 12]);
+
+    let sep_bot = container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+        .style(move |_| hairline_style(palette));
+
     container(column![
         Space::new().height(Length::Fixed(top_slide)),
         header,
         sep,
         scrollable(list).height(Length::Fill),
+        sep_bot,
+        footer,
     ])
         .width(Length::Fixed(DOWNLOADS_PANEL_WIDTH as f32))
         .height(Length::Fill)
@@ -242,7 +275,7 @@ fn download_row<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Element<'a
     .into()
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;

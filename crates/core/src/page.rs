@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InternalPage {
     NewTab,
+    History,
+    Downloads,
     Settings,
     About,
 }
@@ -18,6 +20,8 @@ impl InternalPage {
     pub const fn as_url(self) -> &'static str {
         match self {
             Self::NewTab => "velo://newtab",
+            Self::History => "velo://history",
+            Self::Downloads => "velo://downloads",
             Self::Settings => "velo://settings",
             Self::About => "velo://about",
         }
@@ -28,6 +32,8 @@ impl InternalPage {
     pub const fn title(self) -> &'static str {
         match self {
             Self::NewTab => "New Tab",
+            Self::History => "History",
+            Self::Downloads => "Downloads",
             Self::Settings => "Settings",
             Self::About => "About Velo",
         }
@@ -39,7 +45,9 @@ impl InternalPage {
         let normalized = input.trim().trim_end_matches('/').to_ascii_lowercase();
         match normalized.as_str() {
             "velo://newtab" | "app://newtab" => Some(Self::NewTab),
-            "velo://settings" | "app://settings" => Some(Self::Settings),
+            "velo://history" | "app://history" | "chrome://history" => Some(Self::History),
+            "velo://downloads" | "app://downloads" | "chrome://downloads" => Some(Self::Downloads),
+            "velo://settings" | "app://settings" | "chrome://settings" => Some(Self::Settings),
             "velo://about" | "app://about" => Some(Self::About),
             _ => None,
         }

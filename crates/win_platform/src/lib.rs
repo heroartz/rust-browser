@@ -38,3 +38,23 @@ pub fn reveal_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
     }
     cmd.spawn().map(|_| ())
 }
+
+/// Opens a file with its default Windows handler via Explorer.
+pub fn open_path_default(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Opens the current Windows user's Downloads folder in File Explorer.
+pub fn open_downloads_folder() -> std::io::Result<()> {
+    let downloads = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir);
+    std::process::Command::new("explorer.exe")
+        .arg(downloads)
+        .spawn()
+        .map(|_| ())
+}

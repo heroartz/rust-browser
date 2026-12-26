@@ -190,6 +190,16 @@ impl WebView2Pool {
         let _ = self.discard(tab_id);
     }
 
+    /// Cleanly hides and drops every live WebView2 instance on application exit so
+    /// no background WebView2 processes linger after Velo closes.
+    pub fn close_all(&mut self) {
+        for engine in self.instances.values() {
+            let _ = engine.set_visible(false);
+        }
+        self.instances.clear();
+        self.shared_env = None;
+    }
+
     /// Returns a reference to a tab's live engine if currently resident in RAM.
     #[must_use]
     pub fn get(&self, tab_id: TabId) -> Option<&WebView2Engine> {

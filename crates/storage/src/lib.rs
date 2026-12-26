@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing::info;
 use velo_core::{
-    AppConfig, Bookmark, HistoryEntry, ImportedEmail, PageTarget, SavedAccount, SearchEngine,
-    TabLifecycle, TabMeta, resolve_input,
+    AppConfig, Bookmark, DownloadRecord, HistoryEntry, ImportedEmail, PageTarget, SavedAccount,
+    SearchEngine, TabLifecycle, TabMeta, resolve_input,
 };
 
 const APP_DIR_NAME: &str = "Velo";
@@ -106,11 +106,13 @@ impl VeloDatabase {
     fn configure_and_migrate(&self) -> StorageResult<()> {
         self.conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
-            PRAGMA busy_timeout = 3000;
+            PRAGMA cache_size = -1024;
+            PRAGMA mmap_size = 0;
 
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,6 +166,19 @@ impl VeloDatabase {
 
             CREATE INDEX IF NOT EXISTS idx_saved_accounts_url
                 ON saved_accounts(origin_url);
+
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                file_path TEXT UNIQUE NOT NULL,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'completed',
+                created_at_unix INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_downloads_created
+                ON downloads(created_at_unix DESC);
             ",
         )?;
         Ok(())
@@ -257,6 +272,137 @@ impl VeloDatabase {
     /// Clears all browsing history entries.
     pub fn clear_history(&self) -> StorageResult<()> {
         self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    /// Removes a single browsing history entry by its SQLite `id`.
+    pub fn delete_history_entry(&self, id: i64) -> StorageResult<()> {
+        self.conn
+            .execute("DELETE FROM history WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Lists browsing history filtered by optional query & optional recency cutoff (`since_unix`)
+    /// or ordered by most visited (`sort_by_visits`).
+    pub fn query_history_filtered(
+        &self,
+        query: &str,
+        since_unix: Option<i64>,
+        sort_by_visits: bool,
+        limit: usize,
+    ) -> StorageResult<Vec<HistoryEntry>> {
+        let trimmed = query.trim();
+        let order = if sort_by_visits {
+            "visit_count DESC, last_visited_unix DESC"
+        } else {
+            "last_visited_unix DESC"
+        };
+        let min_ts = since_unix.unwrap_or(0);
+        let limit_i64 = limit as i64;
+        let mut out = Vec::new();
+
+        if trimmed.is_empty() {
+            let sql = format!(
+                "SELECT id, url, title, visit_count, last_visited_unix
+                 FROM history
+                 WHERE last_visited_unix >= ?1
+                 ORDER BY {order}
+                 LIMIT ?2"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            for row in stmt.query_map(params![min_ts, limit_i64], map_history_row)? {
+                out.push(row?);
+            }
+        } else {
+            let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+            let sql = format!(
+                "SELECT id, url, title, visit_count, last_visited_unix
+                 FROM history
+                 WHERE last_visited_unix >= ?1
+                   AND (lower(url) LIKE ?2 OR lower(title) LIKE ?2)
+                 ORDER BY {order}
+                 LIMIT ?3"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            for row in stmt.query_map(params![min_ts, pattern, limit_i64], map_history_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Downloads History (`velo://downloads`)
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a download record in SQLite so downloads persist across restarts.
+    pub fn upsert_download_record(
+        &self,
+        url: &str,
+        filename: &str,
+        file_path: &Path,
+        total_bytes: u64,
+        status: &str,
+    ) -> StorageResult<()> {
+        let path_str = file_path.to_string_lossy();
+        if path_str.is_empty() {
+            return Ok(());
+        }
+        let now = unix_now();
+        self.conn.execute(
+            "INSERT INTO downloads (url, filename, file_path, total_bytes, status, created_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(file_path) DO UPDATE SET
+                url = CASE WHEN excluded.url != '' THEN excluded.url ELSE downloads.url END,
+                filename = excluded.filename,
+                total_bytes = MAX(downloads.total_bytes, excluded.total_bytes),
+                status = excluded.status,
+                created_at_unix = excluded.created_at_unix",
+            params![url, filename, path_str.as_ref(), total_bytes as i64, status, now],
+        )?;
+        Ok(())
+    }
+
+    /// Searches persisted downloads ordered newest-first.
+    pub fn search_downloads(&self, query: &str, limit: usize) -> StorageResult<Vec<DownloadRecord>> {
+        let trimmed = query.trim();
+        let mut out = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, filename, file_path, total_bytes, status, created_at_unix
+                 FROM downloads
+                 ORDER BY created_at_unix DESC
+                 LIMIT ?1",
+            )?;
+            for row in stmt.query_map(params![limit as i64], map_download_row)? {
+                out.push(row?);
+            }
+        } else {
+            let pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, filename, file_path, total_bytes, status, created_at_unix
+                 FROM downloads
+                 WHERE lower(filename) LIKE ?1 OR lower(url) LIKE ?1
+                 ORDER BY created_at_unix DESC
+                 LIMIT ?2",
+            )?;
+            for row in stmt.query_map(params![pattern, limit as i64], map_download_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a single download record from history (does not delete the file on disk).
+    pub fn delete_download_record(&self, id: i64) -> StorageResult<()> {
+        self.conn
+            .execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Clears all download history records (does not delete files on disk).
+    pub fn clear_downloads(&self) -> StorageResult<()> {
+        self.conn.execute("DELETE FROM downloads", [])?;
         Ok(())
     }
 
@@ -729,6 +875,19 @@ fn map_bookmark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
         url: row.get(1)?,
         title: row.get(2)?,
         created_at_unix: row.get(3)?,
+    })
+}
+
+fn map_download_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let path_str: String = row.get(3)?;
+    Ok(DownloadRecord {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        filename: row.get(2)?,
+        file_path: PathBuf::from(path_str),
+        total_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+        status: row.get(5)?,
+        created_at_unix: row.get(6)?,
     })
 }
 

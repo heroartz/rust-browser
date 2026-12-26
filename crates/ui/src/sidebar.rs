@@ -787,6 +787,8 @@ fn tab_leading_icon(tab: &TabMeta) -> Icon {
     }
     match tab.target {
         PageTarget::Internal(InternalPage::NewTab) => Icon::Search,
+        PageTarget::Internal(InternalPage::History) => Icon::History,
+        PageTarget::Internal(InternalPage::Downloads) => Icon::Download,
         PageTarget::Internal(InternalPage::Settings) => Icon::Settings,
         PageTarget::Internal(InternalPage::About) => Icon::Info,
         PageTarget::Web(_) => match tab.memory_state {

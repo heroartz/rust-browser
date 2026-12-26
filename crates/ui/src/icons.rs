@@ -1,12 +1,17 @@
 //! Pixel-aligned minimalist vector SVG icons (Zen / Lucide style, uniform 1.5px stroke).
+//!
+//! All `svg::Handle` instances are initialized once in a `OnceLock` table and cloned
+//! via Arc ref-count (zero per-frame heap allocation or re-hashing at 120+ FPS).
 
 use crate::app::Message;
 use iced::widget::svg;
 use iced::{Color, Element, Length};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub enum Icon {
-    ArrowLeft,
+    ArrowLeft = 0,
     ArrowRight,
     Refresh,
     Plus,
@@ -41,6 +46,55 @@ pub enum Icon {
     Key,
     Upload,
     Check,
+}
+
+const ICON_COUNT: usize = 35;
+
+const ALL_ICONS: [Icon; ICON_COUNT] = [
+    Icon::ArrowLeft,
+    Icon::ArrowRight,
+    Icon::Refresh,
+    Icon::Plus,
+    Icon::Close,
+    Icon::Minimize,
+    Icon::Maximize,
+    Icon::Settings,
+    Icon::Search,
+    Icon::Globe,
+    Icon::StarFilled,
+    Icon::Shield,
+    Icon::ShieldOff,
+    Icon::Download,
+    Icon::Moon,
+    Icon::Pin,
+    Icon::Cpu,
+    Icon::Sliders,
+    Icon::Trash,
+    Icon::ExternalLink,
+    Icon::MoreHorizontal,
+    Icon::Sidebar,
+    Icon::History,
+    Icon::Bookmark,
+    Icon::ChevronRight,
+    Icon::Info,
+    Icon::Folder,
+    Icon::Link,
+    Icon::Keyboard,
+    Icon::Tabs,
+    Icon::Mail,
+    Icon::Copy,
+    Icon::Key,
+    Icon::Upload,
+    Icon::Check,
+];
+
+static SVG_HANDLES: OnceLock<[svg::Handle; ICON_COUNT]> = OnceLock::new();
+
+fn cached_handle(kind: Icon) -> svg::Handle {
+    let table = SVG_HANDLES.get_or_init(|| {
+        std::array::from_fn(|i| svg::Handle::from_memory(ALL_ICONS[i].svg_bytes()))
+    });
+    table[kind as usize].clone()
 }
 
 impl Icon {
@@ -89,7 +143,7 @@ impl Icon {
 /// Renders a pixel-aligned monochrome vector SVG icon tinted to `color`.
 #[must_use]
 pub fn view(kind: Icon, size: f32, color: Color) -> Element<'static, Message> {
-    svg::Svg::new(svg::Handle::from_memory(kind.svg_bytes()))
+    svg::Svg::new(cached_handle(kind))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .style(move |_, _| svg::Style { color: Some(color) })

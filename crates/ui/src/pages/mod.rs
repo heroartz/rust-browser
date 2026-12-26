@@ -1,16 +1,21 @@
-//! Native `iced` internal page router (`velo://newtab`, `velo://settings`, `velo://about`).
+//! Native `iced` internal page router (`velo://newtab`, `velo://history`,
+//! `velo://downloads`, `velo://settings`, `velo://about`).
 
 pub mod about;
+pub mod downloads;
+pub mod history;
 pub mod newtab;
 pub mod settings;
 
 use crate::app::Message;
+use crate::downloads::DownloadItem;
 use crate::theme::GeistPalette;
+use history::HistoryFilter;
 use iced::Element;
 use settings::SettingsSection;
 use velo_core::{
-    AppConfig, Bookmark, DetectedBrowserProfile, HistoryEntry, ImportOptions, ImportReport,
-    ImportedEmail, InternalPage, SavedAccount,
+    AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, HistoryEntry, ImportOptions,
+    ImportReport, ImportedEmail, InternalPage, SavedAccount,
 };
 use velo_win_platform::memory::MemorySnapshot;
 
@@ -24,6 +29,12 @@ pub struct InternalPageContext<'a> {
     pub homepage_draft: &'a str,
     pub bookmarks: &'a [Bookmark],
     pub top_sites: &'a [HistoryEntry],
+    pub history_entries: &'a [HistoryEntry],
+    pub history_search: &'a str,
+    pub history_filter: HistoryFilter,
+    pub active_downloads: &'a [DownloadItem],
+    pub saved_downloads: &'a [DownloadRecord],
+    pub downloads_search: &'a str,
     pub allowlisted_hosts: &'a [String],
     pub blocked_count: u64,
     pub db_path_display: &'a str,
@@ -50,6 +61,18 @@ pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a
             ctx.newtab_query,
             ctx.bookmarks,
             ctx.top_sites,
+        ),
+        InternalPage::History => history::view(
+            ctx.palette,
+            ctx.history_entries,
+            ctx.history_search,
+            ctx.history_filter,
+        ),
+        InternalPage::Downloads => downloads::view(
+            ctx.palette,
+            ctx.active_downloads,
+            ctx.saved_downloads,
+            ctx.downloads_search,
         ),
         InternalPage::Settings => settings::view(ctx),
         InternalPage::About => about::view(

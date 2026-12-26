@@ -9,6 +9,7 @@ use crate::anim::UiAnimations;
 use crate::classic_bar::{self, ClassicBarProps};
 use crate::downloads::{self, DOWNLOADS_PANEL_WIDTH, DownloadItem};
 use crate::menu::{self, MENU_PANEL_WIDTH};
+use crate::pages::history::HistoryFilter;
 use crate::pages::settings::SettingsSection;
 use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
 use crate::palette::{self, PALETTE_INPUT_ID, PaletteCommand, PaletteItem, PaletteState};
@@ -30,8 +31,8 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use velo_adblock::AdblockEngine;
 use velo_core::{
-    AppConfig, Bookmark, DetectedBrowserProfile, HistoryEntry, ImportOptions, ImportReport,
-    ImportedEmail, InternalPage, LayoutMode, PageTarget, SavedAccount, SearchEngine,
+    AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, HistoryEntry, ImportOptions,
+    ImportReport, ImportedEmail, InternalPage, LayoutMode, PageTarget, SavedAccount, SearchEngine,
     SuspensionAction, TabId, TabMemoryState, TabMeta, ThemeMode, WebThemePreference,
     evaluate_suspension, resolve_input,
 };
@@ -51,7 +52,7 @@ use velo_win_platform::frameless::{
     toggle_maximize_window, update_titlebar_metrics,
 };
 use velo_win_platform::memory::{MemorySnapshot, measure_browser_memory_tree, trim_working_set};
-use velo_win_platform::reveal_in_explorer;
+use velo_win_platform::{open_downloads_folder, open_path_default, reveal_in_explorer};
 use velo_win_platform::vault::{protect_secret, unprotect_secret};
 use windows::Win32::Foundation::HWND;
 
@@ -88,6 +89,8 @@ pub enum Message {
     ReopenClosedTab,
     NextTab,
     PrevTab,
+    JumpToTab(usize),
+    JumpToLastTab,
     TabHovered(Option<TabId>),
 
     // Hybrid suspension, memory trimming & telemetry
@@ -106,14 +109,30 @@ pub enum Message {
     ToggleBookmarkActive,
     ClearHistory,
 
-    // Downloads Popover
+    // Downloads Popover & Full Pages (`velo://downloads`, `velo://history`)
     ToggleDownloadsPopover,
+    OpenDownloadsPage,
+    DownloadsSearchChanged(String),
+    OpenDownloadsFolder,
+    OpenDownloadedFile(PathBuf),
+    DeleteDownloadRecord(i64),
+    ClearDownloadsHistory,
     RevealDownloadInFolder(PathBuf),
+    HistorySearchChanged(String),
+    SelectHistoryFilter(HistoryFilter),
+    DeleteHistoryEntry(i64),
 
     // Navigation & omnibox
     GoBack,
     GoForward,
+    GoHome,
     Reload,
+    HardReload,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    OpenDevTools,
+    OpenHistory,
     AddressChanged(String),
     AddressSubmitted,
     NavigateCurrent(String),
@@ -147,6 +166,7 @@ pub enum Message {
     ToggleImportBookmarks,
     ToggleImportEmailsAccounts,
     RunChromeProfileImport,
+    RunChromeImportAllProfiles,
     StartChromeCsvImport,
     ChromeImportCompleted(Result<ImportReport, String>),
     AccountsSearchChanged(String),
@@ -189,6 +209,12 @@ pub struct BrowserApp {
 
     downloads: Vec<DownloadItem>,
     downloads_open: bool,
+    downloads_history_cache: Vec<DownloadRecord>,
+    downloads_search: String,
+
+    history_page_entries: Vec<HistoryEntry>,
+    history_search: String,
+    history_filter: HistoryFilter,
 
     bookmarks_cache: Vec<Bookmark>,
     top_sites_cache: Vec<HistoryEntry>,
@@ -290,15 +316,6 @@ impl BrowserApp {
             .as_ref()
             .and_then(|d| d.top_sites(6).ok())
             .unwrap_or_default();
-        let imported_emails_cache = db
-            .as_ref()
-            .and_then(|d| d.list_imported_emails().ok())
-            .unwrap_or_default();
-        let saved_accounts_cache = db
-            .as_ref()
-            .and_then(|d| d.search_saved_accounts("", 60).ok())
-            .unwrap_or_default();
-        let detected_profiles = discover_browser_profiles();
 
         let active_url = tabs[active_index].display_url().to_owned();
         let active_url_bookmarked = db
@@ -334,6 +351,11 @@ impl BrowserApp {
             closed_tabs: Vec::new(),
             downloads: Vec::new(),
             downloads_open: false,
+            downloads_history_cache: Vec::new(),
+            downloads_search: String::new(),
+            history_page_entries: Vec::new(),
+            history_search: String::new(),
+            history_filter: HistoryFilter::default(),
             bookmarks_cache,
             top_sites_cache,
             palette_bookmarks: Vec::new(),
@@ -347,14 +369,14 @@ impl BrowserApp {
             homepage_draft,
             palette: PaletteState::default(),
             anim: UiAnimations::default(),
-            detected_profiles,
+            detected_profiles: Vec::new(),
             selected_profile_idx: 0,
             import_options: ImportOptions::default(),
             import_in_progress: false,
             last_import_report: None,
             import_status_banner: None,
-            imported_emails_cache,
-            saved_accounts_cache,
+            imported_emails_cache: Vec::new(),
+            saved_accounts_cache: Vec::new(),
             accounts_search: String::new(),
         };
 
@@ -454,6 +476,10 @@ impl BrowserApp {
             }
             Message::Close => {
                 self.persist_session();
+                if let Some(pool) = &mut self.pool {
+                    pool.close_all();
+                }
+                *self.active_controller.borrow_mut() = None;
                 if let Some(hwnd) = self.hwnd {
                     close_window(hwnd);
                 }
@@ -511,6 +537,17 @@ impl BrowserApp {
                         self.active_index - 1
                     };
                     self.activate_tab_index(prev);
+                }
+            }
+            Message::JumpToTab(idx) => {
+                if idx < self.tabs.len() {
+                    self.activate_tab_index(idx);
+                }
+            }
+            Message::JumpToLastTab => {
+                if !self.tabs.is_empty() {
+                    let last = self.tabs.len() - 1;
+                    self.activate_tab_index(last);
                 }
             }
             Message::TabHovered(tab_id) => {
@@ -595,6 +632,7 @@ impl BrowserApp {
                 }
                 self.top_sites_cache.clear();
                 self.palette_history.clear();
+                self.history_page_entries.clear();
             }
 
             Message::ToggleDownloadsPopover => {
@@ -608,10 +646,56 @@ impl BrowserApp {
                 self.sync_titlebar_hit_test();
                 self.sync_active_webview();
             }
+            Message::OpenDownloadsPage => {
+                return self.open_or_focus_internal_page(InternalPage::Downloads);
+            }
+            Message::DownloadsSearchChanged(query) => {
+                self.downloads_search = query;
+                self.refresh_downloads_history_cache();
+            }
+            Message::OpenDownloadsFolder => {
+                if let Err(err) = open_downloads_folder() {
+                    warn!(?err, "Failed to open Windows Downloads folder");
+                }
+            }
+            Message::OpenDownloadedFile(path) => {
+                if let Err(err) = open_path_default(&path) {
+                    warn!(?err, ?path, "Failed to open downloaded file");
+                }
+            }
+            Message::DeleteDownloadRecord(id) => {
+                if let Some(db) = &self.db {
+                    let _ = db.delete_download_record(id);
+                }
+                self.refresh_downloads_history_cache();
+            }
+            Message::ClearDownloadsHistory => {
+                if let Some(db) = &self.db {
+                    let _ = db.clear_downloads();
+                }
+                self.downloads
+                    .retain(|d| d.status == DownloadStatus::InProgress);
+                self.downloads_history_cache.clear();
+            }
             Message::RevealDownloadInFolder(path) => {
                 if let Err(err) = reveal_in_explorer(&path) {
                     warn!(?err, ?path, "Failed to reveal download in Explorer");
                 }
+            }
+            Message::HistorySearchChanged(query) => {
+                self.history_search = query;
+                self.refresh_history_page_cache();
+            }
+            Message::SelectHistoryFilter(filter) => {
+                self.history_filter = filter;
+                self.refresh_history_page_cache();
+            }
+            Message::DeleteHistoryEntry(id) => {
+                if let Some(db) = &self.db {
+                    let _ = db.delete_history_entry(id);
+                }
+                self.refresh_history_page_cache();
+                self.refresh_newtab_caches();
             }
 
             Message::GoBack => {
@@ -630,7 +714,50 @@ impl BrowserApp {
                     warn!(?err, "WebView2 go_forward failed");
                 }
             }
+            Message::GoHome => {
+                let home = self.config.homepage.clone();
+                let target = resolve_input(&home, &self.config.search_engine);
+                return self.navigate_active_tab(target);
+            }
             Message::Reload => self.reload_active_web_tab(),
+            Message::HardReload => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    self.anim.loading.start(Instant::now());
+                    if let Err(err) = engine.hard_reload() {
+                        warn!(?err, "WebView2 hard_reload failed");
+                    }
+                }
+            }
+            Message::ZoomIn => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    let _ = engine.adjust_zoom(Some(0.1));
+                }
+            }
+            Message::ZoomOut => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    let _ = engine.adjust_zoom(Some(-0.1));
+                }
+            }
+            Message::ZoomReset => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                    let _ = engine.adjust_zoom(None);
+                }
+            }
+            Message::OpenDevTools => {
+                let id = self.active_tab().id;
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+                    && let Err(err) = engine.open_devtools()
+                {
+                    warn!(?err, "WebView2 open_devtools failed");
+                }
+            }
+            Message::OpenHistory => {
+                return self.open_or_focus_internal_page(InternalPage::History);
+            }
 
             Message::AddressChanged(value) => {
                 self.address_input = value;
@@ -688,6 +815,10 @@ impl BrowserApp {
                     self.anim.trigger_settings_section(Instant::now());
                 }
                 if section == SettingsSection::Import {
+                    if self.detected_profiles.is_empty() {
+                        self.detected_profiles = discover_browser_profiles();
+                        self.selected_profile_idx = 0;
+                    }
                     self.refresh_import_caches();
                 }
             }
@@ -773,6 +904,21 @@ impl BrowserApp {
                 self.import_status_banner = None;
                 return run_chrome_profile_import_async(db_path, profile, options);
             }
+            Message::RunChromeImportAllProfiles => {
+                if self.import_in_progress || self.detected_profiles.is_empty() {
+                    return Task::none();
+                }
+                let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+                    self.import_status_banner =
+                        Some(String::from("Local SQLite database path is unavailable."));
+                    return Task::none();
+                };
+                let profiles = self.detected_profiles.clone();
+                let options = self.import_options;
+                self.import_in_progress = true;
+                self.import_status_banner = None;
+                return run_chrome_all_profiles_import_async(db_path, profiles, options);
+            }
             Message::StartChromeCsvImport => {
                 if self.import_in_progress {
                     return Task::none();
@@ -797,6 +943,8 @@ impl BrowserApp {
                         self.import_status_banner = None;
                         self.refresh_newtab_caches();
                         self.refresh_import_caches();
+                        self.refresh_history_page_cache();
+                        self.refresh_palette_db_hits();
                         self.refresh_active_bookmark_flag();
                     }
                     Err(err) => {
@@ -951,6 +1099,12 @@ impl BrowserApp {
                         homepage_draft: &self.homepage_draft,
                         bookmarks: &self.bookmarks_cache,
                         top_sites: &self.top_sites_cache,
+                        history_entries: &self.history_page_entries,
+                        history_search: &self.history_search,
+                        history_filter: self.history_filter,
+                        active_downloads: &self.downloads,
+                        saved_downloads: &self.downloads_history_cache,
+                        downloads_search: &self.downloads_search,
                         allowlisted_hosts: &self.allowlisted_hosts_cache,
                         blocked_count: self.adblock.blocked_count(),
                         db_path_display: &self.db_path_display,
@@ -1266,6 +1420,31 @@ impl BrowserApp {
         }
     }
 
+    fn evict_inactive_page_caches(&mut self, active_target: &PageTarget) {
+        if *active_target != PageTarget::Internal(InternalPage::History)
+            && !self.history_page_entries.is_empty()
+        {
+            self.history_page_entries.clear();
+            self.history_page_entries.shrink_to_fit();
+        }
+        if *active_target != PageTarget::Internal(InternalPage::Downloads)
+            && !self.downloads_history_cache.is_empty()
+        {
+            self.downloads_history_cache.clear();
+            self.downloads_history_cache.shrink_to_fit();
+        }
+        if *active_target != PageTarget::Internal(InternalPage::Settings) {
+            if !self.saved_accounts_cache.is_empty() {
+                self.saved_accounts_cache.clear();
+                self.saved_accounts_cache.shrink_to_fit();
+            }
+            if !self.imported_emails_cache.is_empty() {
+                self.imported_emails_cache.clear();
+                self.imported_emails_cache.shrink_to_fit();
+            }
+        }
+    }
+
     fn refresh_import_caches(&mut self) {
         if let Some(db) = &self.db {
             if let Ok(emails) = db.list_imported_emails() {
@@ -1274,6 +1453,50 @@ impl BrowserApp {
             if let Ok(accounts) = db.search_saved_accounts(&self.accounts_search, 60) {
                 self.saved_accounts_cache = accounts;
             }
+        }
+    }
+
+    fn refresh_history_page_cache(&mut self) {
+        if let Some(db) = &self.db
+            && let Ok(entries) = db.query_history_filtered(
+                &self.history_search,
+                self.history_filter.since_unix(),
+                self.history_filter.sort_by_visits(),
+                250,
+            )
+        {
+            self.history_page_entries = entries;
+        }
+    }
+
+    fn refresh_downloads_history_cache(&mut self) {
+        if let Some(db) = &self.db
+            && let Ok(records) = db.search_downloads(&self.downloads_search, 150)
+        {
+            self.downloads_history_cache = records;
+        }
+    }
+
+    fn open_or_focus_internal_page(&mut self, page: InternalPage) -> Task<Message> {
+        self.menu_open = false;
+        self.downloads_open = false;
+        self.palette.close();
+        match page {
+            InternalPage::History => self.refresh_history_page_cache(),
+            InternalPage::Downloads => self.refresh_downloads_history_cache(),
+            InternalPage::NewTab => self.refresh_newtab_caches(),
+            InternalPage::Settings | InternalPage::About => {}
+        }
+
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.target == PageTarget::Internal(page))
+        {
+            self.activate_tab_index(existing_idx);
+            Task::none()
+        } else {
+            self.open_new_tab(PageTarget::Internal(page))
         }
     }
 
@@ -1365,7 +1588,10 @@ impl BrowserApp {
             }
         }
 
-        if freed_any {
+        let high_memory_pressure = self.memory.engine_working_set_bytes > 130 * 1024 * 1024
+            || self.memory.browser_working_set_bytes > 45 * 1024 * 1024;
+
+        if freed_any || high_memory_pressure {
             self.trim_memory_async()
         } else if self.config.show_metrics_badge {
             sample_memory_async(self.webview_pid())
@@ -1436,15 +1662,37 @@ impl BrowserApp {
     }
 
     fn handle_download_update(&mut self, update: DownloadUpdate) {
-        if let Some(existing) = self
+        let item_snapshot = if let Some(existing) = self
             .downloads
             .iter_mut()
             .find(|d| d.id == update.download_id)
         {
             existing.apply_update(&update);
+            existing.clone()
         } else {
-            self.downloads.push(DownloadItem::from_update(&update));
+            let item = DownloadItem::from_update(&update);
+            self.downloads.push(item.clone());
+            item
+        };
+
+        if let Some(db) = &self.db {
+            let status_str = match item_snapshot.status {
+                DownloadStatus::InProgress => "in_progress",
+                DownloadStatus::Completed => "completed",
+                DownloadStatus::Interrupted => "interrupted",
+            };
+            let bytes = item_snapshot
+                .total_bytes
+                .unwrap_or(item_snapshot.received_bytes);
+            let _ = db.upsert_download_record(
+                &item_snapshot.url,
+                &item_snapshot.filename,
+                &item_snapshot.file_path,
+                bytes,
+                status_str,
+            );
         }
+        self.refresh_downloads_history_cache();
     }
 
     fn handle_engine_event(&mut self, tab_event: TabEngineEvent) -> Task<Message> {
@@ -1521,11 +1769,29 @@ impl BrowserApp {
                     BrowserShortcut::ReopenClosedTab => Message::ReopenClosedTab,
                     BrowserShortcut::NextTab => Message::NextTab,
                     BrowserShortcut::PrevTab => Message::PrevTab,
+                    BrowserShortcut::JumpToTab(idx) => Message::JumpToTab(idx),
+                    BrowserShortcut::JumpToLastTab => Message::JumpToLastTab,
                     BrowserShortcut::BookmarkPage => Message::ToggleBookmarkActive,
+                    BrowserShortcut::OpenHistory => Message::OpenHistory,
+                    BrowserShortcut::OpenBookmarks => {
+                        Message::NavigateCurrent(String::from("velo://newtab"))
+                    }
+                    BrowserShortcut::OpenDownloads => Message::OpenDownloadsPage,
+                    BrowserShortcut::OpenSettings => {
+                        Message::NavigateCurrent(String::from("velo://settings"))
+                    }
+                    BrowserShortcut::ToggleSidebar => Message::ToggleSidebar,
                     BrowserShortcut::ToggleFullscreen => Message::ToggleFullscreen,
                     BrowserShortcut::GoBack => Message::GoBack,
                     BrowserShortcut::GoForward => Message::GoForward,
+                    BrowserShortcut::GoHome => Message::GoHome,
                     BrowserShortcut::Reload => Message::Reload,
+                    BrowserShortcut::HardReload => Message::HardReload,
+                    BrowserShortcut::ZoomIn => Message::ZoomIn,
+                    BrowserShortcut::ZoomOut => Message::ZoomOut,
+                    BrowserShortcut::ZoomReset => Message::ZoomReset,
+                    BrowserShortcut::OpenDevTools => Message::OpenDevTools,
+                    BrowserShortcut::QuitApp => Message::Close,
                 };
                 return self.update(msg);
             }
@@ -1609,6 +1875,7 @@ impl BrowserApp {
 
         let was_active = pos == self.active_index;
         let removed_tab = self.tabs.remove(pos);
+        let closed_was_web = removed_tab.target.is_web();
         self.anim.trigger_tab_close(removed_tab, pos, Instant::now());
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len() - 1;
@@ -1621,7 +1888,11 @@ impl BrowserApp {
         }
         self.sync_titlebar_hit_test();
         self.persist_session();
-        Task::none()
+        if closed_was_web {
+            self.trim_memory_async()
+        } else {
+            Task::none()
+        }
     }
 
     fn reopen_last_closed_tab(&mut self) -> Task<Message> {
@@ -1679,6 +1950,7 @@ impl BrowserApp {
         let tab_id = self.active_tab().id;
         self.anim.trigger_tab_activate(tab_id, Instant::now());
         let target = self.active_tab().target.clone();
+        self.evict_inactive_page_caches(&target);
 
         match target {
             PageTarget::Web(url) => {
@@ -1705,8 +1977,20 @@ impl BrowserApp {
                 }
             }
             PageTarget::Internal(page) => {
-                if page == InternalPage::NewTab {
-                    self.refresh_newtab_caches();
+                match page {
+                    InternalPage::NewTab => self.refresh_newtab_caches(),
+                    InternalPage::History => self.refresh_history_page_cache(),
+                    InternalPage::Downloads => self.refresh_downloads_history_cache(),
+                    InternalPage::Settings => {
+                        if self.settings_section == SettingsSection::Import {
+                            if self.detected_profiles.is_empty() {
+                                self.detected_profiles = discover_browser_profiles();
+                                self.selected_profile_idx = 0;
+                            }
+                            self.refresh_import_caches();
+                        }
+                    }
+                    InternalPage::About => {}
                 }
                 if let Some(hwnd) = self.hwnd {
                     focus_window(hwnd);
@@ -1729,6 +2013,7 @@ impl BrowserApp {
         self.active_tab_mut().touch(now);
         self.address_input = self.active_tab().display_url().to_owned();
         self.refresh_active_bookmark_flag();
+        self.evict_inactive_page_caches(&target);
 
         match target {
             PageTarget::Web(url) => {
@@ -1767,13 +2052,33 @@ impl BrowserApp {
                 if let Some(hwnd) = self.hwnd {
                     focus_window(hwnd);
                 }
-                if page == InternalPage::NewTab {
-                    self.newtab_query.clear();
-                    self.refresh_newtab_caches();
-                    operation::focus(Id::new(NEWTAB_INPUT_ID))
-                } else {
-                    operation::focus(Id::new(BLUR_TARGET_ID))
-                }
+                let focus_task = match page {
+                    InternalPage::NewTab => {
+                        self.newtab_query.clear();
+                        self.refresh_newtab_caches();
+                        operation::focus(Id::new(NEWTAB_INPUT_ID))
+                    }
+                    InternalPage::History => {
+                        self.refresh_history_page_cache();
+                        operation::focus(Id::new(BLUR_TARGET_ID))
+                    }
+                    InternalPage::Downloads => {
+                        self.refresh_downloads_history_cache();
+                        operation::focus(Id::new(BLUR_TARGET_ID))
+                    }
+                    InternalPage::Settings => {
+                        if self.settings_section == SettingsSection::Import {
+                            if self.detected_profiles.is_empty() {
+                                self.detected_profiles = discover_browser_profiles();
+                                self.selected_profile_idx = 0;
+                            }
+                            self.refresh_import_caches();
+                        }
+                        operation::focus(Id::new(BLUR_TARGET_ID))
+                    }
+                    InternalPage::About => operation::focus(Id::new(BLUR_TARGET_ID)),
+                };
+                Task::batch([focus_task, self.trim_memory_async()])
             }
         }
     }
@@ -1864,10 +2169,7 @@ impl BrowserApp {
                 Task::none()
             }
             PaletteCommand::OpenDownloads => {
-                self.downloads_open = true;
-                self.anim.trigger_panel_open(Instant::now());
-                self.sync_active_webview();
-                Task::none()
+                self.open_or_focus_internal_page(InternalPage::Downloads)
             }
             PaletteCommand::TogglePinCurrentTab => {
                 self.toggle_pin_active_tab();
@@ -2085,21 +2387,48 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
             Named::F11 if !modifiers.control() && !modifiers.alt() => {
                 Some(Message::ToggleFullscreen)
             }
-            Named::F5 if !modifiers.alt() => Some(Message::Reload),
+            Named::F12 if !modifiers.control() && !modifiers.alt() && !modifiers.shift() => {
+                Some(Message::OpenDevTools)
+            }
+            Named::F6 if !modifiers.control() && !modifiers.alt() && !modifiers.shift() => {
+                Some(Message::FocusAddressBar)
+            }
+            Named::F4 if modifiers.control() && !modifiers.alt() && !modifiers.shift() => {
+                Some(Message::CloseActiveTab)
+            }
+            Named::F5 if !modifiers.alt() => {
+                if modifiers.control() || modifiers.shift() {
+                    Some(Message::HardReload)
+                } else {
+                    Some(Message::Reload)
+                }
+            }
             Named::ArrowLeft if modifiers.alt() && !modifiers.control() => Some(Message::GoBack),
             Named::ArrowRight if modifiers.alt() && !modifiers.control() => {
                 Some(Message::GoForward)
             }
+            Named::Home if modifiers.alt() && !modifiers.control() => Some(Message::GoHome),
             Named::Tab if modifiers.control() && modifiers.shift() && !modifiers.alt() => {
                 Some(Message::PrevTab)
             }
             Named::Tab if modifiers.control() && !modifiers.shift() && !modifiers.alt() => {
                 Some(Message::NextTab)
             }
+            Named::PageDown if modifiers.control() && !modifiers.alt() => Some(Message::NextTab),
+            Named::PageUp if modifiers.control() && !modifiers.alt() => Some(Message::PrevTab),
             Named::ArrowUp => Some(Message::PaletteMoveUp),
             Named::ArrowDown => Some(Message::PaletteMoveDown),
             _ => None,
         };
+    }
+
+    if modifiers.alt()
+        && !modifiers.control()
+        && !modifiers.shift()
+        && let Key::Character(ch) = key
+        && ch.eq_ignore_ascii_case("d")
+    {
+        return Some(Message::FocusAddressBar);
     }
 
     if modifiers.control()
@@ -2109,6 +2438,9 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
     {
         return match ch.as_str().to_ascii_lowercase().as_str() {
             "t" => Some(Message::ReopenClosedTab),
+            "r" => Some(Message::HardReload),
+            "i" => Some(Message::OpenDevTools),
+            "o" => Some(Message::NavigateCurrent(String::from("velo://newtab"))),
             "q" => Some(Message::Close),
             _ => None,
         };
@@ -2121,14 +2453,27 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
     {
         return match ch.as_str().to_ascii_lowercase().as_str() {
             "l" => Some(Message::FocusAddressBar),
-            "k" => Some(Message::TogglePalette),
+            "k" | "e" => Some(Message::TogglePalette),
             "b" => Some(Message::ToggleSidebar),
             "t" => Some(Message::NewTab),
             "w" => Some(Message::CloseActiveTab),
             "r" => Some(Message::Reload),
             "d" => Some(Message::ToggleBookmarkActive),
-            "j" => Some(Message::ToggleDownloadsPopover),
+            "h" => Some(Message::OpenHistory),
+            "j" => Some(Message::OpenDownloadsPage),
             "," => Some(Message::NavigateCurrent(String::from("velo://settings"))),
+            "+" | "=" => Some(Message::ZoomIn),
+            "-" | "_" => Some(Message::ZoomOut),
+            "0" => Some(Message::ZoomReset),
+            "1" => Some(Message::JumpToTab(0)),
+            "2" => Some(Message::JumpToTab(1)),
+            "3" => Some(Message::JumpToTab(2)),
+            "4" => Some(Message::JumpToTab(3)),
+            "5" => Some(Message::JumpToTab(4)),
+            "6" => Some(Message::JumpToTab(5)),
+            "7" => Some(Message::JumpToTab(6)),
+            "8" => Some(Message::JumpToTab(7)),
+            "9" => Some(Message::JumpToLastTab),
             _ => None,
         };
     }
@@ -2167,6 +2512,45 @@ fn run_chrome_profile_import_async(
                 let res = import_chrome_profile_into_db(&db_path, &profile, options)
                     .map_err(|err| err.to_string());
                 let _ = tx.send(res);
+            });
+            rx.await
+                .unwrap_or_else(|_| Err(String::from("Import worker thread cancelled")))
+        },
+        Message::ChromeImportCompleted,
+    )
+}
+
+fn run_chrome_all_profiles_import_async(
+    db_path: PathBuf,
+    profiles: Vec<DetectedBrowserProfile>,
+    options: ImportOptions,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let mut combined = ImportReport {
+                    source_label: format!("All {} Browser Profiles", profiles.len()),
+                    ..ImportReport::default()
+                };
+                for profile in &profiles {
+                    match import_chrome_profile_into_db(&db_path, profile, options) {
+                        Ok(rep) => {
+                            combined.history_imported += rep.history_imported;
+                            combined.bookmarks_imported += rep.bookmarks_imported;
+                            combined.emails_imported += rep.emails_imported;
+                            combined.accounts_imported += rep.accounts_imported;
+                            combined.passwords_imported += rep.passwords_imported;
+                            combined.warnings.extend(rep.warnings);
+                        }
+                        Err(err) => {
+                            combined
+                                .warnings
+                                .push(format!("{}: {err}", profile.label()));
+                        }
+                    }
+                }
+                let _ = tx.send(Ok(combined));
             });
             rx.await
                 .unwrap_or_else(|_| Err(String::from("Import worker thread cancelled")))
