@@ -242,9 +242,9 @@ pub fn view<'a>(
 
     container(
         scrollable(
-            container(content)
+            container(container(content).width(Length::Fill).max_width(820.0))
                 .width(Length::Fill)
-                .max_width(820.0)
+                .align_x(Alignment::Center)
                 .padding(Padding {
                     top: 28.0,
                     right: 28.0,

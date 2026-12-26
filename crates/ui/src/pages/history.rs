@@ -58,6 +58,7 @@ pub fn view<'a>(
     entries: &'a [HistoryEntry],
     search_query: &'a str,
     filter: HistoryFilter,
+    visible_limit: usize,
 ) -> Element<'a, Message> {
     // -------------------------------------------------------------------------
     // Top Chrome-style 56px Header Bar with centered pill search
@@ -105,7 +106,8 @@ pub fn view<'a>(
     }
 
     let search_pill = container(search_row)
-        .width(Length::Fixed(540.0))
+        .width(Length::Fill)
+        .max_width(540.0)
         .height(Length::Fixed(36.0))
         .style(move |_| {
             let border = if search_query.is_empty() {
@@ -192,7 +194,10 @@ pub fn view<'a>(
     // Right Scrollable Date-Grouped History Cards
     // -------------------------------------------------------------------------
     let now = unix_now();
-    let mut feed = column![].spacing(18).width(Length::Fixed(760.0));
+    let total_entries = entries.len();
+    let shown_count = total_entries.min(visible_limit.max(1));
+    let visible_entries = &entries[..shown_count];
+    let mut feed = column![].spacing(18).width(Length::Fill).max_width(760.0);
 
     if entries.is_empty() {
         let empty_title = if search_query.trim().is_empty() {
@@ -236,7 +241,7 @@ pub fn view<'a>(
 
         feed = feed.push(empty_card);
     } else if filter == HistoryFilter::MostVisited {
-        let rows: Vec<Element<'a, Message>> = entries
+        let rows: Vec<Element<'a, Message>> = visible_entries
             .iter()
             .map(|entry| history_item_row(entry, now, true, palette))
             .collect();
@@ -247,7 +252,7 @@ pub fn view<'a>(
         let mut this_week = Vec::new();
         let mut older = Vec::new();
 
-        for entry in entries {
+        for entry in visible_entries {
             let age = now.saturating_sub(entry.last_visited_unix).max(0);
             if age < 86_400 {
                 today.push(entry);
@@ -275,6 +280,25 @@ pub fn view<'a>(
                 .collect();
             feed = feed.push(history_group_card(heading, rows, palette));
         }
+    }
+
+    if total_entries > shown_count {
+        let remaining = total_entries - shown_count;
+        feed = feed.push(
+            container(
+                button(
+                    text(format!("Show more ({remaining} remaining)"))
+                        .size(12.5)
+                        .font(FONT_SANS),
+                )
+                .padding([7, 16])
+                .on_press(Message::LoadMoreHistory)
+                .style(move |_, status| pill_button_style(palette, false, status)),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .padding([4, 0]),
+        );
     }
 
     let main_pane = scrollable(

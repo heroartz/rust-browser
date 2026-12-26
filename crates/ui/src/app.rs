@@ -94,6 +94,22 @@ const UPDATE_HTTP_TIMEOUT_MS: i32 = 6_500;
 const UPDATE_DOWNLOAD_TIMEOUT_MS: i32 = 30_000;
 const DOWNLOAD_UI_THROTTLE_MS: u128 = 220;
 const PALETTE_HISTORY_DEBOUNCE_MS: u64 = 95;
+const PAGE_SEARCH_DEBOUNCE_MS: u64 = 55;
+const HISTORY_PAGE_CHUNK: usize = 60;
+const DOWNLOADS_PAGE_CHUNK: usize = 50;
+const BOOKMARKS_PAGE_CHUNK: usize = 80;
+
+#[derive(Debug, Clone)]
+pub enum PageQueryResult {
+    History {
+        seq: u64,
+        entries: Vec<HistoryEntry>,
+    },
+    Downloads {
+        seq: u64,
+        records: Vec<(DownloadRecord, bool)>,
+    },
+}
 
 /// CLI flags passed from `main()` into `BrowserApp::boot()`.
 #[derive(Debug, Clone, Default)]
@@ -113,6 +129,7 @@ static SINGLE_INSTANCE_RX: OnceLock<Mutex<Option<UnboundedReceiver<SingleInstanc
     OnceLock::new();
 static EDGE_HOVER_RX: OnceLock<Mutex<Option<UnboundedReceiver<bool>>>> = OnceLock::new();
 static UPDATE_PROGRESS_RX: OnceLock<Mutex<Option<UnboundedReceiver<u8>>>> = OnceLock::new();
+static PAGE_QUERY_RX: OnceLock<Mutex<Option<UnboundedReceiver<PageQueryResult>>>> = OnceLock::new();
 
 pub fn set_launch_options(opts: LaunchOptions) {
     let _ = LAUNCH_OPTIONS.set(opts);
@@ -183,6 +200,10 @@ pub enum Message {
     HistorySearchChanged(String),
     SelectHistoryFilter(HistoryFilter),
     DeleteHistoryEntry(i64),
+    LoadMoreHistory,
+    LoadMoreDownloads,
+    LoadMoreBookmarks,
+    PageQueryLoaded(PageQueryResult),
 
     // Navigation & omnibox
     GoBack,
@@ -382,6 +403,7 @@ pub struct BrowserApp {
     event_tx: UnboundedSender<TabEngineEvent>,
     edge_hover_tx: UnboundedSender<bool>,
     update_progress_tx: UnboundedSender<u8>,
+    page_query_tx: UnboundedSender<PageQueryResult>,
 
     sidebar_collapsed: bool,
     compact_revealed: bool,
@@ -419,18 +441,23 @@ pub struct BrowserApp {
 
     downloads: Vec<DownloadItem>,
     downloads_open: bool,
-    downloads_history_cache: Vec<DownloadRecord>,
+    downloads_history_cache: Vec<(DownloadRecord, bool)>,
     downloads_search: String,
+    downloads_query_seq: u64,
+    downloads_visible_limit: usize,
     last_download_ui_emit: Instant,
 
     history_page_entries: Vec<HistoryEntry>,
     history_search: String,
     history_filter: HistoryFilter,
+    history_query_seq: u64,
+    history_visible_limit: usize,
 
     bookmarks_cache: Vec<Bookmark>,
     bookmark_folders_cache: Vec<String>,
     selected_bookmark_folder: String,
     bookmarks_search: String,
+    bookmarks_visible_limit: usize,
     top_sites_cache: Vec<HistoryEntry>,
     palette_history: Vec<HistoryEntry>,
     palette_search_seq: u64,
@@ -660,6 +687,8 @@ impl BrowserApp {
         let _ = EDGE_HOVER_RX.set(Mutex::new(Some(edge_hover_rx)));
         let (update_progress_tx, update_progress_rx) = mpsc::unbounded();
         let _ = UPDATE_PROGRESS_RX.set(Mutex::new(Some(update_progress_rx)));
+        let (page_query_tx, page_query_rx) = mpsc::unbounded();
+        let _ = PAGE_QUERY_RX.set(Mutex::new(Some(page_query_rx)));
 
         let homepage_draft = config.homepage.clone();
         let eco_active = config.is_eco_active(hardware.is_low_spec);
@@ -692,6 +721,7 @@ impl BrowserApp {
             event_tx,
             edge_hover_tx,
             update_progress_tx,
+            page_query_tx,
             sidebar_collapsed: false,
             compact_revealed: false,
             menu_open: false,
@@ -724,14 +754,19 @@ impl BrowserApp {
             downloads_open: false,
             downloads_history_cache: Vec::new(),
             downloads_search: String::new(),
+            downloads_query_seq: 0,
+            downloads_visible_limit: DOWNLOADS_PAGE_CHUNK,
             last_download_ui_emit: Instant::now(),
             history_page_entries: Vec::new(),
             history_search: String::new(),
             history_filter: HistoryFilter::default(),
+            history_query_seq: 0,
+            history_visible_limit: HISTORY_PAGE_CHUNK,
             bookmarks_cache,
             bookmark_folders_cache,
             selected_bookmark_folder: String::from("__ALL__"),
             bookmarks_search: String::new(),
+            bookmarks_visible_limit: BOOKMARKS_PAGE_CHUNK,
             top_sites_cache,
             palette_history: Vec::new(),
             palette_search_seq: 0,
@@ -805,6 +840,7 @@ impl BrowserApp {
         subs.push(Subscription::run(single_instance_stream).map(Message::SingleInstance));
         subs.push(Subscription::run(edge_hover_stream).map(Message::CompactEdgeHovered));
         subs.push(Subscription::run(update_progress_stream).map(Message::UpdateDownloadProgress));
+        subs.push(Subscription::run(page_query_stream).map(Message::PageQueryLoaded));
 
         if !self.in_private && self.config.auto_check_updates {
             subs.push(
@@ -1136,7 +1172,8 @@ impl BrowserApp {
             }
             Message::DownloadsSearchChanged(query) => {
                 self.downloads_search = query;
-                self.refresh_downloads_history_cache();
+                self.downloads_visible_limit = DOWNLOADS_PAGE_CHUNK;
+                self.refresh_downloads_history_cache_debounced(PAGE_SEARCH_DEBOUNCE_MS);
             }
             Message::OpenDownloadsFolder => {
                 if let Err(err) = open_downloads_folder() {
@@ -1188,10 +1225,12 @@ impl BrowserApp {
             }
             Message::HistorySearchChanged(query) => {
                 self.history_search = query;
-                self.refresh_history_page_cache();
+                self.history_visible_limit = HISTORY_PAGE_CHUNK;
+                self.refresh_history_page_cache_debounced(PAGE_SEARCH_DEBOUNCE_MS);
             }
             Message::SelectHistoryFilter(filter) => {
                 self.history_filter = filter;
+                self.history_visible_limit = HISTORY_PAGE_CHUNK;
                 self.refresh_history_page_cache();
             }
             Message::DeleteHistoryEntry(id) => {
@@ -1201,6 +1240,37 @@ impl BrowserApp {
                 self.refresh_history_page_cache();
                 self.refresh_newtab_caches();
             }
+            Message::LoadMoreHistory => {
+                self.history_visible_limit = self
+                    .history_visible_limit
+                    .saturating_add(HISTORY_PAGE_CHUNK);
+            }
+            Message::LoadMoreDownloads => {
+                self.downloads_visible_limit = self
+                    .downloads_visible_limit
+                    .saturating_add(DOWNLOADS_PAGE_CHUNK);
+            }
+            Message::LoadMoreBookmarks => {
+                self.bookmarks_visible_limit = self
+                    .bookmarks_visible_limit
+                    .saturating_add(BOOKMARKS_PAGE_CHUNK);
+            }
+            Message::PageQueryLoaded(result) => match result {
+                PageQueryResult::History { seq, entries } => {
+                    if seq == self.history_query_seq
+                        && self.active_tab().target == PageTarget::Internal(InternalPage::History)
+                    {
+                        self.history_page_entries = entries;
+                    }
+                }
+                PageQueryResult::Downloads { seq, records } => {
+                    if seq == self.downloads_query_seq
+                        && self.active_tab().target == PageTarget::Internal(InternalPage::Downloads)
+                    {
+                        self.downloads_history_cache = records;
+                    }
+                }
+            },
 
             Message::GoBack => {
                 let id = self.active_tab().id;
@@ -1945,9 +2015,11 @@ impl BrowserApp {
             }
             Message::SelectBookmarkFolder(folder) => {
                 self.selected_bookmark_folder = folder;
+                self.bookmarks_visible_limit = BOOKMARKS_PAGE_CHUNK;
             }
             Message::BookmarksSearchChanged(query) => {
                 self.bookmarks_search = query;
+                self.bookmarks_visible_limit = BOOKMARKS_PAGE_CHUNK;
             }
             Message::RemoveBookmarkUrl(url) => {
                 if let Some(db) = &self.db {
@@ -2630,9 +2702,12 @@ impl BrowserApp {
                         history_entries: &self.history_page_entries,
                         history_search: &self.history_search,
                         history_filter: self.history_filter,
+                        history_visible_limit: self.history_visible_limit,
                         active_downloads: &self.downloads,
                         saved_downloads: &self.downloads_history_cache,
                         downloads_search: &self.downloads_search,
+                        downloads_visible_limit: self.downloads_visible_limit,
+                        bookmarks_visible_limit: self.bookmarks_visible_limit,
                         allowlisted_hosts: &self.allowlisted_hosts_cache,
                         blocked_count: self.adblock.blocked_count(),
                         db_path_display: &self.db_path_display,
@@ -3579,24 +3654,61 @@ impl BrowserApp {
     }
 
     fn refresh_history_page_cache(&mut self) {
-        if let Some(db) = &self.db
-            && let Ok(entries) = db.query_history_filtered(
-                &self.history_search,
-                self.history_filter.since_unix(),
-                self.history_filter.sort_by_visits(),
-                250,
-            )
-        {
-            self.history_page_entries = entries;
-        }
+        self.refresh_history_page_cache_debounced(0);
+    }
+
+    fn refresh_history_page_cache_debounced(&mut self, debounce_ms: u64) {
+        let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+            return;
+        };
+        self.history_query_seq = self.history_query_seq.wrapping_add(1);
+        let seq = self.history_query_seq;
+        let query = self.history_search.clone();
+        let since_unix = self.history_filter.since_unix();
+        let sort_by_visits = self.history_filter.sort_by_visits();
+        let tx = self.page_query_tx.clone();
+
+        std::thread::spawn(move || {
+            set_current_thread_below_normal();
+            if debounce_ms > 0 {
+                std::thread::sleep(Duration::from_millis(debounce_ms));
+            }
+            let entries = VeloDatabase::open(&db_path)
+                .and_then(|d| d.query_history_filtered(&query, since_unix, sort_by_visits, 250))
+                .unwrap_or_default();
+            let _ = tx.unbounded_send(PageQueryResult::History { seq, entries });
+        });
     }
 
     fn refresh_downloads_history_cache(&mut self) {
-        if let Some(db) = &self.db
-            && let Ok(records) = db.search_downloads(&self.downloads_search, 150)
-        {
-            self.downloads_history_cache = records;
-        }
+        self.refresh_downloads_history_cache_debounced(0);
+    }
+
+    fn refresh_downloads_history_cache_debounced(&mut self, debounce_ms: u64) {
+        let Some(db_path) = self.storage.as_ref().map(|s| s.database_file.clone()) else {
+            return;
+        };
+        self.downloads_query_seq = self.downloads_query_seq.wrapping_add(1);
+        let seq = self.downloads_query_seq;
+        let query = self.downloads_search.clone();
+        let tx = self.page_query_tx.clone();
+
+        std::thread::spawn(move || {
+            set_current_thread_below_normal();
+            if debounce_ms > 0 {
+                std::thread::sleep(Duration::from_millis(debounce_ms));
+            }
+            let records = VeloDatabase::open(&db_path)
+                .and_then(|d| d.search_downloads(&query, 150))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|rec| {
+                    let exists = rec.file_path.exists();
+                    (rec, exists)
+                })
+                .collect();
+            let _ = tx.unbounded_send(PageQueryResult::Downloads { seq, records });
+        });
     }
 
     fn open_or_focus_internal_page(&mut self, page: InternalPage) -> Task<Message> {
@@ -5161,6 +5273,25 @@ fn edge_hover_stream() -> impl Stream<Item = bool> {
         if let Some(mut rx) = maybe_rx {
             while let Some(hovered) = rx.next().await {
                 if output.send(hovered).await.is_err() {
+                    break;
+                }
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
+fn page_query_stream() -> impl Stream<Item = PageQueryResult> {
+    stream::channel(16, async |mut output| {
+        let maybe_rx = PAGE_QUERY_RX
+            .get()
+            .and_then(|lock| lock.lock().ok())
+            .and_then(|mut guard| guard.take());
+
+        if let Some(mut rx) = maybe_rx {
+            while let Some(res) = rx.next().await {
+                if output.send(res).await.is_err() {
                     break;
                 }
             }

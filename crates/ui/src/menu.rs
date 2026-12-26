@@ -26,11 +26,15 @@ pub fn view_panel(
     open_t: f32,
 ) -> Element<'static, Message> {
     let t = open_t.clamp(0.0, 1.0);
-    let top_slide = lerp(7.0, 0.0, t);
-    let mut anim_palette = palette;
-    anim_palette.text_primary = with_alpha(palette.text_primary, lerp(0.35, 1.0, t));
-    anim_palette.text_secondary = with_alpha(palette.text_secondary, lerp(0.35, 1.0, t));
-    let palette = anim_palette;
+    let top_slide = if t >= 0.999 { 0.0 } else { lerp(5.0, 0.0, t) };
+    let palette = if t >= 0.999 {
+        palette
+    } else {
+        let mut anim_palette = palette;
+        anim_palette.text_primary = with_alpha(palette.text_primary, lerp(0.55, 1.0, t));
+        anim_palette.text_secondary = with_alpha(palette.text_secondary, lerp(0.55, 1.0, t));
+        anim_palette
+    };
     let header = container(
         row![
             text("Menu")

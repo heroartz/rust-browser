@@ -395,7 +395,7 @@ impl UiAnimations {
             return;
         }
         self.palette = Tween::settled(0.0);
-        self.palette.animate_to(1.0, 140, now);
+        self.palette.animate_to(1.0, 95, now);
     }
 
     pub fn close_palette(&mut self, now: Instant) {
@@ -403,7 +403,7 @@ impl UiAnimations {
             self.palette = Tween::settled(0.0);
             return;
         }
-        self.palette.animate_to(0.0, 110, now);
+        self.palette.animate_to(0.0, 80, now);
     }
 
     pub fn set_address_focused(&mut self, focused: bool, now: Instant) {
@@ -441,7 +441,7 @@ impl UiAnimations {
             return;
         }
         self.panel_open = Tween::settled(0.0);
-        self.panel_open.animate_to(1.0, 125, now);
+        self.panel_open.animate_to(1.0, 75, now);
     }
 
     pub fn trigger_settings_section(&mut self, now: Instant) {
@@ -450,7 +450,7 @@ impl UiAnimations {
             return;
         }
         self.settings_section = Tween::settled(0.0);
-        self.settings_section.animate_to(1.0, 115, now);
+        self.settings_section.animate_to(1.0, 80, now);
     }
 
     pub fn set_tab_hovered(&mut self, next: Option<TabId>, now: Instant) {

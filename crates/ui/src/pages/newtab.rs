@@ -311,6 +311,7 @@ pub fn view_incognito(
         )
         .size(12.5)
         .font(FONT_SANS)
+        .align_x(Alignment::Center)
         .color(palette.text_secondary),
         Space::new().height(Length::Fixed(6.0)),
         search_shell,
@@ -319,13 +320,15 @@ pub fn view_incognito(
     ]
     .spacing(10)
     .width(Length::Fill)
-    .max_width(640.0)
     .align_x(Alignment::Center);
 
     container(
         column![
             Space::new().height(Length::FillPortion(1)),
-            container(center_block).padding([0, 24]),
+            container(container(center_block).width(Length::Fill).max_width(640.0))
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding([0, 24]),
             Space::new().height(Length::FillPortion(2)),
         ]
         .width(Length::Fill)
@@ -333,6 +336,7 @@ pub fn view_incognito(
     )
     .width(Length::Fill)
     .height(Length::Fill)
+    .align_x(Alignment::Center)
     .style(move |_| box_style(palette.bg_base, palette.border, 0.0, 0.0))
     .into()
 }

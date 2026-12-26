@@ -17,6 +17,7 @@ pub fn view<'a>(
     folders: &'a [String],
     selected_folder: &'a str,
     search_query: &'a str,
+    visible_limit: usize,
 ) -> Element<'a, Message> {
     let mut folder_col = column![
         text("Folders")
@@ -100,6 +101,8 @@ pub fn view<'a>(
     .align_y(Alignment::Center);
 
     let mut list = column![].spacing(4);
+    let total_filtered = filtered.len();
+    let shown_count = total_filtered.min(visible_limit.max(1));
     if filtered.is_empty() {
         list = list.push(
             container(
@@ -111,7 +114,7 @@ pub fn view<'a>(
             .padding([24, 12]),
         );
     } else {
-        for bm in filtered {
+        for bm in filtered.into_iter().take(shown_count) {
             let open_url = bm.url.clone();
             let newtab_url = bm.url.clone();
             let del_url = bm.url.clone();
@@ -171,16 +174,38 @@ pub fn view<'a>(
 
             list = list.push(item_row);
         }
+        if total_filtered > shown_count {
+            let remaining = total_filtered - shown_count;
+            list = list.push(
+                container(
+                    button(
+                        text(format!("Show more ({remaining} remaining)"))
+                            .size(12.5)
+                            .font(FONT_SANS),
+                    )
+                    .padding([7, 16])
+                    .on_press(Message::LoadMoreBookmarks)
+                    .style(move |_, status| pill_button_style(palette, false, status)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding([8, 0]),
+            );
+        }
     }
 
     let content = scrollable(
         container(
-            column![header, search, list]
-                .spacing(14)
-                .max_width(760.0)
-                .width(Length::Fill),
+            container(
+                column![header, search, list]
+                    .spacing(14)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .max_width(760.0),
         )
         .width(Length::Fill)
+        .align_x(Alignment::Center)
         .padding(Padding::from([24, 28])),
     )
     .width(Length::Fill)

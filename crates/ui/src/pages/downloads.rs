@@ -24,8 +24,9 @@ pub const DOWNLOADS_SEARCH_ID: &str = "velo_downloads_search_input";
 pub fn view<'a>(
     palette: GeistPalette,
     active_items: &'a [DownloadItem],
-    saved_records: &'a [DownloadRecord],
+    saved_records: &'a [(DownloadRecord, bool)],
     search_query: &'a str,
+    visible_limit: usize,
 ) -> Element<'a, Message> {
     let query_lower = search_query.trim().to_ascii_lowercase();
 
@@ -75,7 +76,8 @@ pub fn view<'a>(
     }
 
     let search_pill = container(search_row)
-        .width(Length::Fixed(520.0))
+        .width(Length::Fill)
+        .max_width(520.0)
         .height(Length::Fixed(36.0))
         .style(move |_| {
             let border = if search_query.is_empty() {
@@ -146,7 +148,7 @@ pub fn view<'a>(
         })
         .collect();
 
-    let mut feed = column![].spacing(14).width(Length::Fixed(720.0));
+    let mut feed = column![].spacing(14).width(Length::Fill).max_width(720.0);
 
     if !in_progress.is_empty() {
         feed = feed.push(section_heading("In progress", palette));
@@ -156,14 +158,16 @@ pub fn view<'a>(
     }
 
     // Filter out persisted records whose path is currently actively downloading above.
-    let history_records: Vec<&DownloadRecord> = saved_records
+    let history_records: Vec<&(DownloadRecord, bool)> = saved_records
         .iter()
-        .filter(|rec| {
+        .filter(|(rec, _)| {
             !in_progress
                 .iter()
                 .any(|live| live.file_path == rec.file_path)
         })
         .collect();
+    let total_history = history_records.len();
+    let shown_count = total_history.min(visible_limit.max(1));
 
     if in_progress.is_empty() && history_records.is_empty() {
         let empty_title = if search_query.trim().is_empty() {
@@ -217,14 +221,14 @@ pub fn view<'a>(
         let mut yesterday = Vec::new();
         let mut earlier = Vec::new();
 
-        for rec in history_records {
+        for (rec, exists_on_disk) in history_records.into_iter().take(shown_count) {
             let age = now.saturating_sub(rec.created_at_unix).max(0);
             if age < 86_400 {
-                today.push(rec);
+                today.push((rec, *exists_on_disk));
             } else if age < 2 * 86_400 {
-                yesterday.push(rec);
+                yesterday.push((rec, *exists_on_disk));
             } else {
-                earlier.push(rec);
+                earlier.push((rec, *exists_on_disk));
             }
         }
 
@@ -237,9 +241,28 @@ pub fn view<'a>(
                 continue;
             }
             feed = feed.push(section_heading(label, palette));
-            for rec in bucket {
-                feed = feed.push(persisted_download_card(rec, palette));
+            for (rec, exists_on_disk) in bucket {
+                feed = feed.push(persisted_download_card(rec, exists_on_disk, palette));
             }
+        }
+
+        if total_history > shown_count {
+            let remaining = total_history - shown_count;
+            feed = feed.push(
+                container(
+                    button(
+                        text(format!("Show more ({remaining} remaining)"))
+                            .size(12.5)
+                            .font(FONT_SANS),
+                    )
+                    .padding([7, 16])
+                    .on_press(Message::LoadMoreDownloads)
+                    .style(move |_, status| pill_button_style(palette, false, status)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding([6, 0]),
+            );
         }
     }
 
@@ -355,9 +378,12 @@ fn live_download_card<'a>(item: &'a DownloadItem, palette: GeistPalette) -> Elem
     .into()
 }
 
-fn persisted_download_card(rec: &DownloadRecord, palette: GeistPalette) -> Element<'_, Message> {
+fn persisted_download_card(
+    rec: &DownloadRecord,
+    exists_on_disk: bool,
+    palette: GeistPalette,
+) -> Element<'_, Message> {
     let is_interrupted = rec.status == "interrupted";
-    let exists_on_disk = rec.file_path.exists();
     let badge = file_type_badge(&rec.filename, !is_interrupted && exists_on_disk, palette);
 
     let host = if rec.url.is_empty() {

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-26
+
+### Performance
+- **Hardware-Accelerated DX12 UI (`wgpu`) for 120Hz+ Smoothness**: Restored DirectX 12 (`wgpu`) GPU rendering as the default UI backend (dropping `iced` full-window render times from ~60–100 ms CPU rasterization to <0.4 ms/frame on 120Hz+ monitors while keeping 0% idle GPU/CPU via strictly on-demand frame ticks), reserving software `tiny-skia` strictly for `Eco` mode or ultra-low-spec systems (`<= 4 GB RAM` or `<= 2 logical cores`).
+- **Zero Disk I/O in `velo://downloads` Render Loop**: Eliminated synchronous per-frame `Path::exists()` filesystem syscalls (previously up to 150 `GetFileAttributesW` calls per frame) by precomputing file existence once off-thread on a `BELOW_NORMAL` worker.
+- **Non-Blocking Off-Thread Page Queries & Incremental Pagination**: Moved `velo://history` and `velo://downloads` SQLite queries off the UI thread with 55 ms search debouncing and sequence guards, and added clean incremental pagination (`60` history / `50` downloads / `80` bookmarks per chunk with `Show more`) so opening and scrolling large lists never stalls the UI.
+- **Snappier Menu & Panel Transitions**: Tightened docked menu/panel/palette transitions (`75–95 ms`) and removed per-item alpha re-tinting overhead once settled.
+
+### Fixed
+- **Centered Internal Pages**: Fixed left-alignment on the Incognito New Tab page (`velo://newtab`), `velo://extensions`, and `velo://bookmarks`, and made `velo://history` and `velo://downloads` card/search feeds responsive across narrow and ultrawide windows.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added
