@@ -1,6 +1,6 @@
 <div align="center">
 
-# Velo Browser v2.5.0
+# Velo Browser v2.5.1
 
 **A Windows browser with a Rust rendering engine and an optional WebView2 backend.**
 
@@ -18,22 +18,24 @@
 
 ## Getting started
 
-Download the [Windows x64 release](https://github.com/heroartz/rust-browser/releases/tag/v2.5.0). Extract the entire portable ZIP before opening **velo.exe**. The empty **portable.flag** selects a local profile. Verify SHA-256 against **SHA256SUMS.txt** before running the browser.
+Download the [Windows x64 release](https://github.com/heroartz/rust-browser/releases/tag/v2.5.1). Extract the entire portable ZIP before opening **velo.exe**. The empty **portable.flag** selects a local profile. Verify SHA-256 against **SHA256SUMS.txt** before running the browser.
 
 ## Engines and tab lifecycle
 
-The default Win32 shell runs **velo-web**. Rust crates implement networking, DOM construction, CSS cascade, layout, rasterization, JavaScript, WebAssembly, media and web APIs. Direct2D presents the rendered frames. The native browser uses the single-process runtime. Its compatibility and isolation are still experimental. Use a separate test profile for unfamiliar sites.
+The desktop UI draws web pages with **velo-web**. Rust crates implement networking, DOM construction, CSS cascade, layout, rasterization, JavaScript, WebAssembly, media and web APIs. Direct2D presents the rendered frames. The native browser uses the single-process runtime. Its compatibility and isolation are still experimental. Use a separate test profile for unfamiliar sites.
 
-- Launch with `--engine=velo-native` or `--engine=webview2`. The native **Menu** and WebView2 **Settings > General** save the default for the next launch. Command-line selection takes precedence.
+- Launch with `--engine=velo-native` or `--engine=webview2`. **Settings > General > Web Engine** saves the default for the next launch. Command-line selection takes precedence. No WebView2 process starts until a tab needs one.
 - On HTTPS, the client learns same-host HTTP/3 alternatives from Alt-Svc. Eligible GET and HEAD requests try QUIC with quinn and h3. TLS ALPN negotiates HTTP/2 or HTTP/1.1 on fallback. Compressed responses support gzip, deflate, Brotli and zstd.
 - A Widevine or PlayReady request routes that tab to a lazy WebView2 pool and displays a **DRM** badge. The last fallback tab leaving the pool releases the environment. WebView2 Runtime is required for this mode. The transition test checks process exit and memory on Windows. It does not validate commercial licenses.
 - Idle windows block in GetMessageW. Active frames target 120 Hz. Moderate pressure collects background JS garbage and trims texture and media buffers. Under critical pressure, inactive tabs idle for at least 60 seconds can drop their renderer. Selecting the tab reloads it and restores history, scroll, eligible form fields and media time. Playing media and the selected tab are protected.
 
-The WebView2 shell retains the existing sidebar, extensions, downloads, and workspace UI. The native shell currently provides a smaller set of controls. See [engine state and limitations](ENGINE_STATE.json).
+Both engines share one UI: sidebar and classic layouts, command palette, workspaces, split view, private windows and settings. velo-web does not support every site yet. Pages that build their content with scripts, such as Google results, GitHub and MDN, can be blank or misplaced, so searches open DuckDuckGo's HTML page while velo-web is active. Developer tools, extensions, page context menus, text selection, tab muting and IME input currently need the WebView2 engine. See [engine state and limitations](ENGINE_STATE.json).
+
+`--minimal-shell` opens the plain Win32 window that the benchmark harness measures. The **Velo native** results below come from that window, not from the full UI.
 
 ## Türkçe kurulum
 
-Windows x64 için ZIP dosyasının tamamını çıkarın ve **velo.exe** dosyasını açın. Varsayılan deneysel **velo-web** motoru Win32 ve Direct2D kullanır. Klasik arayüz için **--engine=webview2** seçeneğini kullanın. DRM isteyen sekmeler WebView2 gerektirir. Son DRM sekmesi kapandığında ortam serbest bırakılır. Aşağıdaki sonuçlar derleme sürerken tek makinede bir kez ölçüldü.
+Windows x64 için ZIP dosyasının tamamını çıkarın ve **velo.exe** dosyasını açın. Sayfaları varsayılan olarak deneysel **velo-web** motoru çizer. Her siteyi henüz desteklemez. Düzgün açılmayan siteler için **Settings > General > Web Engine** ayarından WebView2'yi seçin ya da **--engine=webview2** ile başlatın. DRM isteyen sekmeler WebView2 gerektirir. Son DRM sekmesi kapandığında ortam serbest bırakılır. Aşağıdaki sonuçlar derleme sürerken tek makinede bir kez ölçüldü.
 
 ## Conformance
 

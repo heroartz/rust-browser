@@ -5,37 +5,45 @@
 //! and `EngineStateSnapshot` traits.
 
 pub mod browsing_context;
+mod interaction;
+mod loading;
 pub mod multiprocess;
 
 pub use browsing_context::{BrowsingContextGroup, BrowsingContextId, IframeSandboxFlags};
+pub use interaction::CursorKind;
+pub use loading::{NavigationGate, is_internal_url};
 pub use multiprocess::{
     BfCacheEntry, MultiProcessOrchestrator, ProcessHealth, ProcessRole, TabNavigationOutcome,
     TabProcessStatus,
 };
 
-use std::cell::RefCell;
+use interaction::{InputState, max_scroll};
+use loading::{ImageLoader, LoadAbort, document_source};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use velo_core::WebColorScheme;
 use velo_dom::{Document, NodeId, parse_html};
 use velo_engine::{
-    EngineError, EngineEvent, EngineEventCallback, EngineInputSink, EngineResult,
-    EngineStateSnapshot, MouseButton, RenderEngine, TabRestoreSnapshot, ViewportBounds,
+    EngineError, EngineEvent, EngineEventCallback, EngineResult, EngineStateSnapshot, RenderEngine,
+    TabRestoreSnapshot, ViewportBounds,
 };
 use velo_js::{JsRuntime, ModuleResolver};
 use velo_layout::{
     DeterministicTextShaper, DirectWriteShaper, LayoutTree, Rect, TextShaper,
-    compute_layout_with_shaper, hit_test,
+    compute_layout_with_images, hit_test,
 };
 use velo_net::{HttpClient, HttpRequest, ParsedUrl};
 use velo_paint::{
     DamageTracker, DisplayList, Framebuffer, ImageCache, VideoFrameSurface, VideoPixelFormat,
-    VideoSurfaceHandle, VideoSurfaceRegistry, build_display_list_with_video, decode_image,
+    VideoSurfaceHandle, VideoSurfaceRegistry, build_display_list_with_video,
     rasterize_dirty_rects_with_video, rasterize_software_with_video,
 };
 use velo_style::{
     ElementState, MediaContext, OriginStylesheet, Rgba, StyleOrigin, StyleTree, compute_styles,
-    parse_stylesheet,
+    parse_stylesheet, user_agent_stylesheet,
 };
 use velo_webapi::{
     DirtyCanvasSurface, DirtyVideoFrame, DrmFallbackRequest, WebApiConfig, WebApiHandle,
@@ -47,14 +55,20 @@ const LOW_MEMORY_IMAGE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 struct LoadedPage {
     url: ParsedUrl,
+    /// What the address bar shows; differs from `url` for `view-source:`.
+    address: String,
+    title: String,
     js: JsRuntime,
     webapi: WebApiHandle,
     stylesheets: Vec<OriginStylesheet>,
+    has_hover_rules: bool,
     styles: StyleTree,
     layout: LayoutTree,
+    /// Decoded size of every image by `src`, kept when the pixels leave the cache.
+    natural_sizes: HashMap<String, (f32, f32)>,
     video_bindings: HashMap<NodeId, (VideoSurfaceHandle, u64)>,
     display_list: DisplayList,
-    framebuffer: Framebuffer,
+    framebuffer: Arc<Framebuffer>,
     script_errors: Vec<String>,
 }
 
@@ -90,6 +104,12 @@ impl ModuleResolver for HttpModuleResolver<'_> {
 
 struct EngineState {
     bounds: ViewportBounds,
+    /// Physical pixels per CSS pixel (monitor DPI times page zoom).
+    scale: f32,
+    /// Counts painted frames, so hosts only present new ones.
+    frame_serial: u64,
+    shaper: DirectWriteShaper,
+    input: InputState,
     visible: bool,
     suspended: bool,
     color_scheme: WebColorScheme,
@@ -113,6 +133,49 @@ pub struct VeloNativeEngine {
     net: Arc<HttpClient>,
     on_event: Option<EngineEventCallback>,
     state: RefCell<EngineState>,
+    images: RefCell<ImageLoader>,
+    gate: NavigationGate,
+    generation: Cell<u64>,
+    requests: AtomicU64,
+    defer_images: bool,
+    download_dir: Option<PathBuf>,
+}
+
+/// HTTP client and I/O threads shared by every tab: one cookie jar, one cache and one
+/// connection pool for the whole browser.
+#[derive(Clone)]
+pub struct SharedNetwork {
+    rt: Arc<tokio::runtime::Runtime>,
+    client: Arc<HttpClient>,
+}
+
+impl SharedNetwork {
+    #[must_use]
+    pub fn new(client: HttpClient) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap_or_else(|_| {
+                #[allow(clippy::expect_used)]
+                tokio::runtime::Runtime::new().expect("tokio runtime")
+            });
+        Self {
+            rt: Arc::new(rt),
+            client: Arc::new(client),
+        }
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &HttpClient {
+        &self.client
+    }
+}
+
+impl Drop for VeloNativeEngine {
+    fn drop(&mut self) {
+        velo_paint::release_text_resources();
+    }
 }
 
 impl Default for VeloNativeEngine {
@@ -124,6 +187,9 @@ impl Default for VeloNativeEngine {
 impl VeloNativeEngine {
     #[must_use]
     pub fn needs_tick(&self) -> bool {
+        if self.images.borrow().pending > 0 {
+            return true;
+        }
         self.state.borrow().page.as_ref().is_some_and(|p| {
             p.webapi.has_active_io()
                 || p.webapi.playing()
@@ -143,22 +209,32 @@ impl VeloNativeEngine {
     /// Creates a new `VeloNativeEngine` bound to `bounds` with an optional event callback.
     #[must_use]
     pub fn new(bounds: ViewportBounds, on_event: Option<EngineEventCallback>) -> Self {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap_or_else(|_| {
-                    #[allow(clippy::expect_used)]
-                    tokio::runtime::Runtime::new().expect("tokio runtime")
-                }),
-        );
+        Self::with_network(bounds, on_event, &SharedNetwork::new(HttpClient::new()))
+    }
+
+    /// Creates an engine on a network stack shared with other tabs.
+    #[must_use]
+    pub fn with_network(
+        bounds: ViewportBounds,
+        on_event: Option<EngineEventCallback>,
+        network: &SharedNetwork,
+    ) -> Self {
         Self {
-            rt,
-            net: Arc::new(HttpClient::new()),
+            rt: Arc::clone(&network.rt),
+            net: Arc::clone(&network.client),
             on_event,
+            images: RefCell::default(),
+            gate: NavigationGate::default(),
+            generation: Cell::new(0),
+            requests: AtomicU64::new(0),
+            defer_images: false,
+            download_dir: None,
             state: RefCell::new(EngineState {
                 bounds,
+                scale: 1.0,
+                frame_serial: 0,
+                shaper: DirectWriteShaper::default(),
+                input: InputState::default(),
                 visible: true,
                 suspended: false,
                 color_scheme: WebColorScheme::Light,
@@ -184,6 +260,89 @@ impl VeloNativeEngine {
         self
     }
 
+    /// Paints the page before its images arrive; they appear from `tick_event_loop`.
+    #[must_use]
+    pub fn with_deferred_images(mut self) -> Self {
+        self.defer_images = true;
+        self
+    }
+
+    /// Saves responses that are files instead of pages into `dir`.
+    #[must_use]
+    pub fn with_download_dir(mut self, dir: PathBuf) -> Self {
+        self.download_dir = Some(dir);
+        self
+    }
+
+    /// Lets the owner cancel running loads from another thread.
+    #[must_use]
+    pub fn with_navigation_gate(mut self, gate: NavigationGate) -> Self {
+        self.generation.set(gate.current());
+        self.gate = gate;
+        self
+    }
+
+    /// Marks the following navigation as belonging to `generation` of the gate.
+    pub fn begin_generation(&self, generation: u64) {
+        self.generation.set(generation);
+    }
+
+    /// Sets the physical-pixel viewport together with its device scale (DPI times zoom).
+    pub fn set_viewport(&self, bounds: ViewportBounds, scale: f32) -> EngineResult<()> {
+        let scale = scale.clamp(0.25, 8.0);
+        {
+            let mut st = self.state.borrow_mut();
+            if st.bounds == bounds && (st.scale - scale).abs() < f32::EPSILON {
+                return Ok(());
+            }
+            st.bounds = bounds;
+            st.scale = scale;
+        }
+        self.restyle_and_repaint(true);
+        Ok(())
+    }
+
+    /// The latest painted frame and its serial number, without copying the pixels.
+    #[must_use]
+    pub fn shared_frame(&self) -> Option<(u64, Arc<Framebuffer>)> {
+        let st = self.state.borrow();
+        let page = st.page.as_ref().filter(|_| !st.suspended)?;
+        Some((st.frame_serial, Arc::clone(&page.framebuffer)))
+    }
+
+    /// Reloads the current page from the network, ignoring the HTTP cache.
+    pub fn hard_reload(&self) -> EngineResult<()> {
+        let url = self
+            .current_url()
+            .ok_or_else(|| EngineError::Render(String::from("no active URL to reload")))?;
+        self.load_address(&url, false, true)
+    }
+
+    /// Tells the host again which page is loaded, for example when it returns from an error
+    /// screen to the page underneath. Returns `false` when no page has loaded yet.
+    pub fn announce_page(&self) -> bool {
+        let page = {
+            let st = self.state.borrow();
+            st.page
+                .as_ref()
+                .map(|p| (p.title.clone(), p.address.clone()))
+        };
+        let Some((title, address)) = page else {
+            return false;
+        };
+        self.emit(EngineEvent::TitleChanged(title));
+        self.emit(EngineEvent::UrlChanged(address));
+        self.emit(EngineEvent::LoadFinished);
+        true
+    }
+
+    /// Current physical viewport and device scale.
+    #[must_use]
+    pub fn viewport(&self) -> (ViewportBounds, f32) {
+        let st = self.state.borrow();
+        (st.bounds, st.scale)
+    }
+
     /// Attaches a custom `HttpClient` (e.g. with adblock shield or test TLS roots).
     #[must_use]
     pub fn with_http_client(mut self, client: HttpClient) -> Self {
@@ -198,7 +357,7 @@ impl VeloNativeEngine {
             .borrow()
             .page
             .as_ref()
-            .map(|p| p.framebuffer.clone())
+            .map(|p| Framebuffer::clone(&p.framebuffer))
     }
 
     /// Returns a clone of the most recent `DisplayList`.
@@ -223,7 +382,7 @@ impl VeloNativeEngine {
     pub fn hit_test_at(&self, x: f32, y: f32) -> Option<NodeId> {
         let st = self.state.borrow();
         let page = st.page.as_ref()?;
-        hit_test(&page.layout, x, y)
+        hit_test(&page.layout, x / st.scale, y / st.scale)
     }
 
     /// Evaluates JavaScript in the active page realm, re-laying out and repainting if DOM changed,
@@ -271,6 +430,7 @@ impl VeloNativeEngine {
     /// Advances pending Web API I/O, JS timers, microtasks, and rAF frames and repaints if DOM
     /// or `<video>`/`<canvas>` surfaces changed.
     pub fn tick_event_loop(&self, max_turns: usize) -> EngineResult<usize> {
+        let images_arrived = self.store_arrived_images();
         let (turns, dirty, video_frames, canvas_surfaces, drm_reqs, fs_changes) = {
             let mut st = self.state.borrow_mut();
             let Some(page) = st.page.as_mut() else {
@@ -305,10 +465,13 @@ impl VeloNativeEngine {
         if dirty {
             self.apply_media_and_canvas_surfaces(video_frames, canvas_surfaces);
             self.restyle_and_repaint(true);
+        } else if images_arrived {
+            self.apply_media_and_canvas_surfaces(video_frames, canvas_surfaces);
+            self.restyle_and_repaint(false);
         } else if !video_frames.is_empty() || !canvas_surfaces.is_empty() {
             let _ = self.repaint_dirty_surfaces(video_frames, canvas_surfaces);
         }
-        Ok(turns)
+        Ok(turns + usize::from(images_arrived))
     }
 
     /// Advances active `<video>`/`<audio>` playback by `delta_secs`, uploads newly decoded
@@ -412,32 +575,23 @@ impl VeloNativeEngine {
         if st.suspended {
             return Vec::new();
         }
-        let clear = page_clear_color(st.color_scheme);
         let Some(mut page) = st.page.take() else {
             return Vec::new();
         };
-        let dirty = if let Some(doc_ref) = page.js.dom_document() {
-            page.display_list = build_display_list_with_video(
-                doc_ref,
-                &page.styles,
-                &page.layout,
-                &page.video_bindings,
+        let clear = EngineState::canvas_color(&page);
+        st.build_display_list(&mut page);
+        let dirty = st.damage.diff_and_update(&page.display_list);
+        if !dirty.is_empty() {
+            rasterize_dirty_rects_with_video(
+                Arc::make_mut(&mut page.framebuffer),
+                &page.display_list,
+                &st.image_cache,
+                &st.video_surfaces,
+                clear,
+                &dirty,
             );
-            let dirty = st.damage.diff_and_update(&page.display_list);
-            if !dirty.is_empty() {
-                rasterize_dirty_rects_with_video(
-                    &mut page.framebuffer,
-                    &page.display_list,
-                    &st.image_cache,
-                    &st.video_surfaces,
-                    clear,
-                    &dirty,
-                );
-            }
-            dirty
-        } else {
-            Vec::new()
-        };
+            st.frame_serial += 1;
+        }
         st.last_dirty_rects.clone_from(&dirty);
         st.page = Some(page);
         dirty
@@ -461,66 +615,128 @@ impl VeloNativeEngine {
     }
 
     fn load_url(&self, url: &str, push_history: bool) -> EngineResult<()> {
-        self.emit(EngineEvent::LoadStarted);
+        self.load_address(url, push_history, false)
+    }
 
-        let req = HttpRequest::get(url).map_err(|e| EngineError::NavigationFailed {
-            url: url.to_owned(),
-            reason: e.to_string(),
-        })?;
-        let resp = self
-            .rt
-            .block_on(self.net.fetch(req))
-            .map_err(|e| EngineError::Transport(e.to_string()))?;
+    fn load_address(&self, url: &str, push_history: bool, bypass_cache: bool) -> EngineResult<()> {
+        if is_internal_url(url) {
+            // The shell renders these itself. Refuse before anything touches the network.
+            return Err(EngineError::NavigationFailed {
+                url: url.to_owned(),
+                reason: String::from("internal page"),
+            });
+        }
+        let (address, view_source) = match url.strip_prefix(VIEW_SOURCE) {
+            Some(address) => (address, true),
+            None => (url, false),
+        };
+        match HttpRequest::get(address) {
+            Ok(mut request) => {
+                request.bypass_cache = bypass_cache;
+                self.load_request(request, push_history, view_source)
+            }
+            Err(e) => self.fail_load(url, LoadAbort::from_net(&e)),
+        }
+    }
+
+    /// Reports a failed load to the shell. A cancelled load is silent: its replacement
+    /// is already running.
+    fn fail_load(&self, url: &str, abort: LoadAbort) -> EngineResult<()> {
+        if let LoadAbort::Failed { kind, detail } = &abort {
+            self.emit(EngineEvent::LoadFailed {
+                url: url.to_owned(),
+                kind: *kind,
+                detail: detail.clone(),
+            });
+        }
+        Err(abort.into_engine_error(url))
+    }
+
+    fn load_request(
+        &self,
+        request: HttpRequest,
+        push_history: bool,
+        view_source: bool,
+    ) -> EngineResult<()> {
+        let prefix = if view_source { VIEW_SOURCE } else { "" };
+        let url = format!("{prefix}{}", request.url);
+        self.emit(EngineEvent::LoadStarted);
+        self.load_document(request, push_history, view_source)
+            .or_else(|abort| self.fail_load(&url, abort))
+    }
+
+    fn load_document(
+        &self,
+        request: HttpRequest,
+        push_history: bool,
+        view_source: bool,
+    ) -> Result<(), LoadAbort> {
+        let resp = self.fetch_document(request)?;
+        if !view_source && self.save_download(&resp)? {
+            self.emit(EngineEvent::LoadFinished);
+            return Ok(());
+        }
 
         let final_url = resp.final_url.clone();
-        let html = String::from_utf8_lossy(&resp.body).into_owned();
-        let parsed = parse_html(&html);
+        let prefix = if view_source { VIEW_SOURCE } else { "" };
+        let address = format!("{prefix}{final_url}");
+        let parsed = parse_html(&document_source(&resp, view_source));
         let doc = parsed.document;
 
-        let mut sheets = Vec::new();
-        for style_node in doc.find_all_tags(doc.root, "style") {
-            let css_text = doc.text_content(style_node);
+        // Collect render-blocking resources in document order, then fetch them together.
+        let mut blocking: Vec<(ParsedUrl, &'static str)> = Vec::new();
+        let mut sheet_slots: Vec<Result<String, usize>> = Vec::new();
+        for node in doc.nodes.iter().map(|n| n.id) {
+            match doc.tag_name(node) {
+                Some("style") => sheet_slots.push(Ok(doc.text_content(node))),
+                Some("link") => {
+                    let is_sheet = doc.get_attribute(node, "rel").is_some_and(|r| {
+                        r.split_ascii_whitespace()
+                            .any(|w| w.eq_ignore_ascii_case("stylesheet"))
+                    });
+                    if is_sheet
+                        && let Some(href) = doc.get_attribute(node, "href")
+                        && let Ok(resolved) = final_url.resolve(href)
+                    {
+                        sheet_slots.push(Err(blocking.len()));
+                        blocking.push((resolved, "stylesheet"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut script_errors = Vec::new();
+        let mut script_slots = Vec::with_capacity(parsed.scripts.len());
+        for script in &parsed.scripts {
+            script_slots.push(script.src.as_ref().map(|src| {
+                final_url.resolve(src).map(|resolved| {
+                    blocking.push((resolved, "script"));
+                    blocking.len() - 1
+                })
+            }));
+        }
+        let fetched = self.fetch_blocking_resources(&final_url, &blocking)?;
+
+        let mut sheets = vec![user_agent_stylesheet()];
+        for slot in sheet_slots {
+            let css_text = match slot {
+                Ok(inline) => inline,
+                Err(index) => match &fetched[index] {
+                    Ok(css) => String::from_utf8_lossy(&css.body).into_owned(),
+                    Err(_) => continue,
+                },
+            };
             sheets.push(OriginStylesheet {
                 origin: StyleOrigin::Author,
                 sheet: parse_stylesheet(&css_text),
             });
         }
-        for link_node in doc.find_all_tags(doc.root, "link") {
-            let is_sheet = doc.get_attribute(link_node, "rel").is_some_and(|r| {
-                r.split_ascii_whitespace()
-                    .any(|w| w.eq_ignore_ascii_case("stylesheet"))
-            });
-            if !is_sheet {
-                continue;
-            }
-            if let Some(href) = doc.get_attribute(link_node, "href")
-                && let Ok(resolved) = final_url.resolve(href)
-                && let Ok(css_req) = HttpRequest::get(&resolved.to_string())
-                && let Ok(css_resp) = self.rt.block_on(self.net.fetch(css_req))
-            {
-                let css_text = String::from_utf8_lossy(&css_resp.body);
-                sheets.push(OriginStylesheet {
-                    origin: StyleOrigin::Author,
-                    sheet: parse_stylesheet(&css_text),
-                });
-            }
-        }
 
-        let mut fetched_images = Vec::new();
-        for img_node in doc.find_all_tags(doc.root, "img") {
-            if let Some(src) = doc.get_attribute(img_node, "src")
-                && !src.is_empty()
-                && let Ok(resolved) = final_url.resolve(src)
-                && let Ok(mut img_req) = HttpRequest::get(&resolved.to_string())
-            {
-                img_req.resource_type = String::from("image");
-                img_req.initiator_origin = Some(final_url.origin());
-                if let Ok(img_resp) = self.rt.block_on(self.net.fetch(img_req))
-                    && let Ok(decoded) = decode_image(&img_resp.body)
-                {
-                    fetched_images.push((src.to_owned(), decoded));
-                }
-            }
+        // The old page's images are irrelevant now; dropping the loader aborts them.
+        *self.images.borrow_mut() = ImageLoader::default();
+        self.request_images(&final_url, image_sources(&doc));
+        if !self.defer_images {
+            self.wait_for_images()?;
         }
 
         // Attach DOM and Web Platform APIs to `velo-js`, then execute page `<script>` elements
@@ -537,42 +753,34 @@ impl VeloNativeEngine {
                 runtime: Arc::clone(&self.rt),
             },
         )
-        .map_err(|e| EngineError::Render(format!("failed to init web APIs: {e}")))?;
-        let mut script_errors = Vec::new();
+        .map_err(|e| LoadAbort::render(format!("failed to init web APIs: {e}")))?;
         let mut mod_resolver = HttpModuleResolver {
             rt: &self.rt,
             net: &self.net,
             base_url: final_url.clone(),
         };
 
-        for (idx, script) in parsed.scripts.iter().enumerate() {
-            let (spec_url, source) = if let Some(src_attr) = &script.src {
-                match final_url.resolve(src_attr) {
-                    Ok(resolved) => {
-                        let url_s = resolved.to_string();
-                        match HttpRequest::get(&url_s)
-                            .and_then(|r| self.rt.block_on(self.net.fetch(r)))
-                        {
-                            Ok(resp) => (
-                                resp.final_url.to_string(),
-                                String::from_utf8_lossy(&resp.body).into_owned(),
-                            ),
-                            Err(e) => {
-                                script_errors.push(format!("script fetch `{url_s}` failed: {e}"));
-                                continue;
-                            }
-                        }
-                    }
+        for (idx, (script, slot)) in parsed.scripts.iter().zip(script_slots).enumerate() {
+            let (spec_url, source) = match slot {
+                Some(Ok(index)) => match &fetched[index] {
+                    Ok(resp) => (
+                        resp.final_url.to_string(),
+                        String::from_utf8_lossy(&resp.body).into_owned(),
+                    ),
                     Err(e) => {
-                        script_errors.push(format!("script URL `{src_attr}` failed: {e}"));
+                        script_errors
+                            .push(format!("script fetch `{}` failed: {e}", blocking[index].0));
                         continue;
                     }
+                },
+                Some(Err(e)) => {
+                    script_errors.push(format!("script URL failed: {e}"));
+                    continue;
                 }
-            } else {
-                (
+                None => (
                     format!("{final_url}#inline-script-{idx}"),
                     script.inline_source.clone(),
-                )
+                ),
             };
 
             if source.trim().is_empty() {
@@ -609,26 +817,32 @@ impl VeloNativeEngine {
             script_errors.push(err.to_string());
         }
         js.clear_dom_dirty();
+        // Scripts can run for a while; a newer navigation wins over their result.
+        if self.gate.current() != self.generation.get() {
+            return Err(LoadAbort::Cancelled);
+        }
 
         let title = js.dom_document().and_then(|d| {
             d.find_first_tag(d.root, "title")
                 .map(|tid| d.text_content(tid).trim().to_owned())
                 .filter(|t| !t.is_empty())
         });
+        let video_frames = webapi.take_dirty_video_frames();
+        let canvas_surfaces = webapi.take_dirty_canvas_surfaces();
+        let init_drm_reqs = webapi.take_drm_fallback_requests();
+        let init_fs_changes = webapi.take_fullscreen_changes();
+        let has_hover_rules = sheets.iter().skip(1).any(|s| uses_hover(&s.sheet.rules));
 
-        let pending_init_events = {
+        {
             let mut st = self.state.borrow_mut();
             st.suspended = false;
             st.scroll_x = 0.0;
             st.scroll_y = 0.0;
             st.element_states.clear();
-
-            for (key, img) in fetched_images {
-                st.image_cache.insert(key, img);
-            }
+            st.input = InputState::default();
 
             if push_history {
-                let url_str = final_url.to_string();
+                let url_str = address.clone();
                 let keep_len = st.history_index + 1;
                 if !st.history.is_empty() && keep_len < st.history.len() {
                     st.history.truncate(keep_len);
@@ -639,178 +853,249 @@ impl VeloNativeEngine {
                 st.history_index = st.history.len().saturating_sub(1);
             }
 
-            let mut video_bindings = HashMap::new();
-            for f in webapi.take_dirty_video_frames() {
-                let handle = VideoSurfaceHandle(f.surface_id);
-                let format = match f.frame.format {
-                    velo_media::PixelFormat::Rgba8 => VideoPixelFormat::Rgba8,
-                    velo_media::PixelFormat::Nv12 => VideoPixelFormat::Nv12,
-                };
-                st.video_surfaces.upsert(
-                    handle,
-                    VideoFrameSurface {
-                        width: f.frame.width,
-                        height: f.frame.height,
-                        format,
-                        data: f.frame.data,
-                        dxgi_handle: f.frame.dxgi_handle,
-                        frame_seq: f.frame_seq,
-                    },
-                );
-                video_bindings.insert(f.node_id, (handle, f.frame_seq));
-            }
-            for c in webapi.take_dirty_canvas_surfaces() {
-                let handle = VideoSurfaceHandle(c.surface_id);
-                st.video_surfaces.upsert(
-                    handle,
-                    VideoFrameSurface {
-                        width: c.width,
-                        height: c.height,
-                        format: VideoPixelFormat::Rgba8,
-                        data: c.rgba,
-                        dxgi_handle: None,
-                        frame_seq: c.frame_seq,
-                    },
-                );
-                video_bindings.insert(c.node_id, (handle, c.frame_seq));
-            }
-            let init_drm_reqs = webapi.take_drm_fallback_requests();
-            let init_fs_changes = webapi.take_fullscreen_changes();
-
-            let media = media_context_from_state(&st);
-            let clear = page_clear_color(st.color_scheme);
-            let doc_ref = js
-                .dom_document()
-                .ok_or_else(|| EngineError::Render(String::from("missing attached DOM")))?;
-            let styles = compute_styles(doc_ref, &sheets, media, &st.element_states);
-            let layout = run_layout_with_state(doc_ref, &styles, &st);
-            let display_list =
-                build_display_list_with_video(doc_ref, &styles, &layout, &video_bindings);
-            st.last_dirty_rects = st.damage.diff_and_update(&display_list);
-            let framebuffer = rasterize_software_with_video(
-                &display_list,
-                &st.image_cache,
-                &st.video_surfaces,
-                clear,
-            );
-
+            let viewport = st.css_viewport();
             st.page = Some(LoadedPage {
                 url: final_url.clone(),
+                address: address.clone(),
+                title: if view_source {
+                    address.clone()
+                } else {
+                    title.unwrap_or_else(|| final_url.host.clone())
+                },
                 js,
                 webapi,
                 stylesheets: sheets,
-                styles,
-                layout,
-                video_bindings,
-                display_list,
-                framebuffer,
+                has_hover_rules,
+                styles: StyleTree::default(),
+                layout: LayoutTree::new(viewport, 0.0, 0.0),
+                natural_sizes: HashMap::new(),
+                video_bindings: HashMap::new(),
+                display_list: DisplayList::default(),
+                framebuffer: Arc::new(Framebuffer::new(1, 1, Rgba::WHITE)),
                 script_errors,
             });
-            (init_drm_reqs, init_fs_changes)
-        };
-
-        self.emit_drm_and_fullscreen(pending_init_events.0, pending_init_events.1);
-        self.emit(EngineEvent::UrlChanged(final_url.to_string()));
-        if let Some(t) = title {
-            self.emit(EngineEvent::TitleChanged(t));
         }
-        self.emit(EngineEvent::LoadFinished);
+        self.store_arrived_images();
+        self.apply_media_and_canvas_surfaces(video_frames, canvas_surfaces);
+        self.restyle_and_repaint(true);
+        if let Some(fragment) = &final_url.fragment {
+            self.scroll_to_fragment(fragment);
+        }
+
+        self.emit_drm_and_fullscreen(init_drm_reqs, init_fs_changes);
+        self.announce_page();
         Ok(())
     }
 
-    fn restyle_and_repaint(&self, recompute_style: bool) {
-        let mut st = self.state.borrow_mut();
-        if st.suspended {
-            return;
+    /// Moves decoded images from the loader into the cache. Returns whether any arrived.
+    fn store_arrived_images(&self) -> bool {
+        let arrived = self.images.borrow_mut().drain();
+        let mut stored = false;
+        let mut blocked = 0;
+        {
+            let mut st = self.state.borrow_mut();
+            for result in arrived {
+                blocked += usize::from(result.blocked);
+                let Some(image) = result.image else {
+                    continue;
+                };
+                stored = true;
+                if let Some(page) = st.page.as_mut() {
+                    page.natural_sizes.insert(
+                        result.key.clone(),
+                        (image.width as f32, image.height as f32),
+                    );
+                }
+                st.image_cache.insert(result.key, image);
+            }
         }
-        let media = media_context_from_state(&st);
-        let clear = page_clear_color(st.color_scheme);
-        let use_det = st.use_deterministic_text;
-        let vw = st.bounds.width.max(1) as f32;
-        let vh = st.bounds.height.max(1) as f32;
-        let sx = st.scroll_x;
-        let sy = st.scroll_y;
-        let states_clone = st.element_states.clone();
+        for _ in 0..blocked {
+            self.emit(EngineEvent::AdBlocked);
+        }
+        stored
+    }
 
-        let Some(mut page) = st.page.take() else {
+    fn restyle_and_repaint(&self, recompute_style: bool) {
+        self.repaint(if recompute_style {
+            Repaint::Style
+        } else {
+            Repaint::Layout
+        });
+    }
+
+    fn repaint(&self, level: Repaint) {
+        let mut new_images = Vec::new();
+        {
+            let mut st = self.state.borrow_mut();
+            if st.suspended {
+                return;
+            }
+            let Some(mut page) = st.page.take() else {
+                return;
+            };
+            st.refresh(&mut page, level);
+            if level == Repaint::Style
+                && let Some(doc) = page.js.dom_document()
+            {
+                new_images = image_sources(doc);
+            }
+            st.page = Some(page);
+        }
+        if !new_images.is_empty()
+            && let Some(url) = self.state.borrow().page.as_ref().map(|p| p.url.clone())
+        {
+            self.request_images(&url, new_images);
+        }
+    }
+}
+
+const VIEW_SOURCE: &str = "view-source:";
+
+/// How much of the pipeline has to run again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Repaint {
+    Paint,
+    Layout,
+    Style,
+}
+
+impl EngineState {
+    /// CSS-pixel viewport: the physical content area divided by the device scale.
+    fn css_viewport(&self) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            self.bounds.width.max(1) as f32 / self.scale,
+            self.bounds.height.max(1) as f32 / self.scale,
+        )
+    }
+
+    fn refresh(&mut self, page: &mut LoadedPage, level: Repaint) {
+        let media = media_context_from_state(self);
+        page.webapi.set_media_context(media);
+        let viewport = self.css_viewport();
+        {
+            let Some(doc) = page.js.dom_document() else {
+                return;
+            };
+            if level >= Repaint::Style {
+                page.styles = compute_styles(doc, &page.stylesheets, media, &self.element_states);
+            }
+            if level >= Repaint::Layout {
+                let mut images = HashMap::new();
+                for node in doc.find_all_tags(doc.root, "img") {
+                    if let Some(size) = doc
+                        .get_attribute(node, "src")
+                        .and_then(|src| page.natural_sizes.get(src))
+                    {
+                        images.insert(node, *size);
+                    }
+                }
+                let shaper: &dyn TextShaper = if self.use_deterministic_text {
+                    &DeterministicTextShaper
+                } else {
+                    &self.shaper
+                };
+                let scroll = (self.scroll_x, self.scroll_y);
+                page.layout = compute_layout_with_images(
+                    doc,
+                    &page.styles,
+                    viewport,
+                    scroll,
+                    shaper,
+                    &images,
+                );
+                // A shorter page or taller window must not leave the view past the end.
+                let limit = max_scroll(&page.layout);
+                let clamped = (scroll.0.min(limit.0), scroll.1.min(limit.1));
+                if clamped != scroll {
+                    (self.scroll_x, self.scroll_y) = clamped;
+                    page.layout = compute_layout_with_images(
+                        doc,
+                        &page.styles,
+                        viewport,
+                        clamped,
+                        shaper,
+                        &images,
+                    );
+                }
+                self.input.reveal_caret(doc, &mut page.layout, shaper);
+            }
+        }
+        page.layout.scroll_x = self.scroll_x;
+        page.layout.scroll_y = self.scroll_y;
+        self.build_display_list(page);
+        self.last_dirty_rects = self.damage.diff_and_update(&page.display_list);
+        page.framebuffer = Arc::new(rasterize_software_with_video(
+            &page.display_list,
+            &self.image_cache,
+            &self.video_surfaces,
+            Self::canvas_color(page),
+        ));
+        self.frame_serial += 1;
+    }
+
+    /// Rebuilds the display list in physical pixels.
+    fn build_display_list(&self, page: &mut LoadedPage) {
+        let Some(doc) = page.js.dom_document() else {
             return;
         };
-        page.webapi.set_media_context(media);
-        if let Some(doc_ref) = page.js.dom_document() {
-            if recompute_style {
-                page.styles = compute_styles(doc_ref, &page.stylesheets, media, &states_clone);
-            }
-            page.layout = if use_det {
-                compute_layout_with_shaper(
-                    doc_ref,
-                    &page.styles,
-                    vw,
-                    vh,
-                    sx,
-                    sy,
-                    &DeterministicTextShaper,
-                )
-            } else {
-                let dw = DirectWriteShaper::default();
-                compute_layout_with_shaper(doc_ref, &page.styles, vw, vh, sx, sy, &dw)
-            };
-            page.display_list = build_display_list_with_video(
-                doc_ref,
-                &page.styles,
-                &page.layout,
-                &page.video_bindings,
-            );
-            st.last_dirty_rects = st.damage.diff_and_update(&page.display_list);
-            page.framebuffer = rasterize_software_with_video(
-                &page.display_list,
-                &st.image_cache,
-                &st.video_surfaces,
-                clear,
-            );
-        }
-        st.page = Some(page);
+        let mut list =
+            build_display_list_with_video(doc, &page.styles, &page.layout, &page.video_bindings);
+        let shaper: &dyn TextShaper = if self.use_deterministic_text {
+            &DeterministicTextShaper
+        } else {
+            &self.shaper
+        };
+        self.input
+            .paint_overlay(doc, &page.layout, shaper, &mut list.commands);
+        page.display_list = list.scaled(self.scale);
+        // Cover the whole surface even when the scaled size is not a whole number.
+        page.display_list.viewport = Rect::new(
+            0.0,
+            0.0,
+            self.bounds.width.max(1) as f32,
+            self.bounds.height.max(1) as f32,
+        );
     }
+
+    /// The root background covers the whole canvas, as CSS requires; white otherwise.
+    fn canvas_color(page: &LoadedPage) -> Rgba {
+        let Some(doc) = page.js.dom_document() else {
+            return Rgba::WHITE;
+        };
+        ["html", "body"]
+            .iter()
+            .filter_map(|tag| doc.find_first_tag(doc.root, tag))
+            .filter_map(|node| page.styles.get(node))
+            .map(|style| style.box_props.background_color)
+            .find(|color| color.a == 255)
+            .unwrap_or(Rgba::WHITE)
+    }
+}
+
+/// Distinct `<img src>` values in document order.
+fn image_sources(doc: &Document) -> Vec<String> {
+    doc.find_all_tags(doc.root, "img")
+        .into_iter()
+        .filter_map(|node| doc.get_attribute(node, "src"))
+        .filter(|src| !src.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Without `:hover` rules, moving the mouse never has to restyle the page.
+fn uses_hover(rules: &[velo_style::Rule]) -> bool {
+    format!("{rules:?}").contains("Hover")
 }
 
 fn media_context_from_state(st: &EngineState) -> MediaContext {
+    let viewport = st.css_viewport();
     MediaContext {
-        viewport_width: st.bounds.width.max(1) as f32,
-        viewport_height: st.bounds.height.max(1) as f32,
+        viewport_width: viewport.width,
+        viewport_height: viewport.height,
         prefers_dark: matches!(st.color_scheme, WebColorScheme::Dark),
     }
-}
-
-fn page_clear_color(scheme: WebColorScheme) -> Rgba {
-    match scheme {
-        WebColorScheme::Dark => Rgba::new(18, 18, 18, 255),
-        WebColorScheme::Light | WebColorScheme::Auto => Rgba::WHITE,
-    }
-}
-
-fn run_layout_with_state(doc: &Document, styles: &StyleTree, st: &EngineState) -> LayoutTree {
-    let vw = st.bounds.width.max(1) as f32;
-    let vh = st.bounds.height.max(1) as f32;
-    if st.use_deterministic_text {
-        let shaper: &dyn TextShaper = &DeterministicTextShaper;
-        compute_layout_with_shaper(doc, styles, vw, vh, st.scroll_x, st.scroll_y, shaper)
-    } else {
-        let dw = DirectWriteShaper::default();
-        compute_layout_with_shaper(doc, styles, vw, vh, st.scroll_x, st.scroll_y, &dw)
-    }
-}
-
-fn find_anchor_href(doc: &Document, start: NodeId) -> Option<String> {
-    let mut cur = Some(start);
-    while let Some(id) = cur {
-        if doc.tag_name(id) == Some("a")
-            && let Some(href) = doc.get_attribute(id, "href")
-            && !href.trim().is_empty()
-        {
-            return Some(href.trim().to_owned());
-        }
-        cur = doc.node(id).parent;
-    }
-    None
 }
 
 impl RenderEngine for VeloNativeEngine {
@@ -850,9 +1135,8 @@ impl RenderEngine for VeloNativeEngine {
     }
 
     fn set_bounds(&self, bounds: ViewportBounds) -> EngineResult<()> {
-        self.state.borrow_mut().bounds = bounds;
-        self.restyle_and_repaint(true);
-        Ok(())
+        let scale = self.state.borrow().scale;
+        self.set_viewport(bounds, scale)
     }
 
     fn set_visible(&self, visible: bool) -> EngineResult<()> {
@@ -892,14 +1176,25 @@ impl RenderEngine for VeloNativeEngine {
         st.suspended = true;
         st.image_cache.clear();
         if let Some(page) = &mut st.page {
-            page.framebuffer.pixels.clear();
-            page.framebuffer.pixels.shrink_to_fit();
+            page.framebuffer = Arc::new(Framebuffer::new(1, 1, Rgba::WHITE));
         }
         Ok(())
     }
 
     fn resume(&self) -> EngineResult<()> {
-        self.state.borrow_mut().suspended = false;
+        let page = {
+            let mut st = self.state.borrow_mut();
+            st.suspended = false;
+            st.page.as_ref().and_then(|p| {
+                let doc = p.js.dom_document()?;
+                Some((p.url.clone(), image_sources(doc)))
+            })
+        };
+        // Suspending dropped the decoded pixels; the HTTP cache usually still has them.
+        if let Some((url, sources)) = page {
+            *self.images.borrow_mut() = ImageLoader::default();
+            self.request_images(&url, sources);
+        }
         self.restyle_and_repaint(false);
         Ok(())
     }
@@ -909,102 +1204,7 @@ impl RenderEngine for VeloNativeEngine {
     }
 
     fn current_url(&self) -> Option<String> {
-        self.state.borrow().page.as_ref().map(|p| p.url.to_string())
-    }
-}
-
-impl EngineInputSink for VeloNativeEngine {
-    fn on_pointer_move(&self, x: f32, y: f32) -> EngineResult<()> {
-        let changed = {
-            let mut st = self.state.borrow_mut();
-            let hovered = st.page.as_ref().and_then(|p| hit_test(&p.layout, x, y));
-            let prev_hover = st
-                .element_states
-                .iter()
-                .find_map(|(&id, s)| s.hover.then_some(id));
-            if prev_hover == hovered {
-                false
-            } else {
-                for state in st.element_states.values_mut() {
-                    state.hover = false;
-                }
-                if let Some(id) = hovered {
-                    st.element_states.entry(id).or_default().hover = true;
-                }
-                true
-            }
-        };
-        if changed {
-            self.restyle_and_repaint(true);
-        }
-        Ok(())
-    }
-
-    fn on_pointer_down(&self, x: f32, y: f32, button: MouseButton) -> EngineResult<()> {
-        if button != MouseButton::Primary {
-            return Ok(());
-        }
-        let (dom_dirty, nav_target) = {
-            let mut st = self.state.borrow_mut();
-            let Some(page) = st.page.as_mut() else {
-                return Ok(());
-            };
-            let Some(nid) = hit_test(&page.layout, x, y) else {
-                return Ok(());
-            };
-
-            let default_prevented = match page.js.dispatch_dom_event(nid, "click") {
-                Ok(prevented) => prevented,
-                Err(err) => {
-                    page.script_errors.push(err.to_string());
-                    false
-                }
-            };
-            if let Err(err) = page.js.run_microtasks() {
-                page.script_errors.push(err.to_string());
-            }
-
-            let dirty = page.js.is_dom_dirty();
-            if dirty {
-                page.js.clear_dom_dirty();
-            }
-
-            let nav = if default_prevented {
-                None
-            } else {
-                page.js
-                    .dom_document()
-                    .and_then(|d| find_anchor_href(d, nid))
-                    .and_then(|href| page.url.resolve(&href).ok())
-                    .map(|u| u.to_string())
-            };
-            (dirty, nav)
-        };
-
-        if let Some(target_url) = nav_target {
-            self.navigate(&target_url)?;
-        } else if dom_dirty {
-            self.restyle_and_repaint(true);
-        }
-        Ok(())
-    }
-
-    fn on_pointer_up(&self, _x: f32, _y: f32, _button: MouseButton) -> EngineResult<()> {
-        Ok(())
-    }
-
-    fn on_wheel(&self, delta_x: f32, delta_y: f32) -> EngineResult<()> {
-        {
-            let mut st = self.state.borrow_mut();
-            st.scroll_x = (st.scroll_x + delta_x).max(0.0);
-            st.scroll_y = (st.scroll_y + delta_y).max(0.0);
-        }
-        self.restyle_and_repaint(false);
-        Ok(())
-    }
-
-    fn on_key(&self, _key: &str, _pressed: bool) -> EngineResult<()> {
-        Ok(())
+        self.state.borrow().page.as_ref().map(|p| p.address.clone())
     }
 }
 
@@ -1115,6 +1315,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use velo_engine::{EngineInputSink, MouseButton};
 
     fn encode_solid_png(color: [u8; 4]) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -1220,7 +1421,7 @@ mod tests {
         let events_cb = Arc::clone(&events);
 
         let engine = VeloNativeEngine::new(
-            ViewportBounds::new(0, 0, 320, 140),
+            ViewportBounds::new(0, 0, 320, 100),
             Some(Arc::new(move |ev| {
                 if let Ok(mut list) = events_cb.lock() {
                     list.push(ev);

@@ -68,6 +68,21 @@ pub struct DownloadUpdate {
     pub status: DownloadStatus,
 }
 
+/// Why a main document could not be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadErrorKind {
+    HostNotFound,
+    Offline,
+    ConnectionFailed,
+    Timeout,
+    Tls,
+    Blocked,
+    InvalidUrl,
+    RedirectLoop,
+    UnsupportedContent,
+    Other,
+}
+
 /// Asynchronous notifications pushed from a render engine viewport back to the UI shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
@@ -96,6 +111,12 @@ pub enum EngineEvent {
     WebViewFocused,
     Shortcut(BrowserShortcut),
     Download(DownloadUpdate),
+    /// A main-document load failed. The shell shows its error page instead of the viewport.
+    LoadFailed {
+        url: String,
+        kind: LoadErrorKind,
+        detail: String,
+    },
     /// Emitted when a page requests an external proprietary DRM key system
     /// (e.g. `com.widevine.alpha` or `com.microsoft.playready`) that is not handled locally.
     DrmFallbackRequested {

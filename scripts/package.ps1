@@ -1,5 +1,5 @@
 ﻿# Never package a profile or the build directory.
-param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version='2.5.0',[switch]$RequireInstaller)
+param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version='2.5.1',[switch]$RequireInstaller)
 $ErrorActionPreference='Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {

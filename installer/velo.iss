@@ -2,7 +2,7 @@
 ; Synchronized with workspace Cargo.toml version via `/DAppVersion=X.Y.Z` (or fallback below).
 
 #ifndef AppVersion
-  #define AppVersion "2.5.0"
+  #define AppVersion "2.5.1"
 #endif
 
 #ifndef BinaryPath
@@ -123,8 +123,8 @@ begin
     else
     begin
       if MsgBox(
-        'Velo requires Microsoft Edge WebView2 Runtime, which was not detected on this PC.' + #13#10 + #13#10 +
-        'Click Yes to open the official Microsoft Evergreen WebView2 Bootstrapper download page, or No to continue installing Velo anyway.',
+        'Velo draws pages with its own engine. It needs Microsoft Edge WebView2 Runtime only for DRM video and for the optional WebView2 engine, and the runtime was not detected on this PC.' + #13#10 + #13#10 +
+        'Click Yes to open the official Microsoft Evergreen WebView2 Bootstrapper download page, or No to install Velo without it.',
         mbConfirmation, MB_YESNO
       ) = IDYES then
       begin

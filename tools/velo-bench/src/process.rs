@@ -600,14 +600,13 @@ fn build_command_line(
         BrowserKind::Velo | BrowserKind::WebView2 => {
             parts.push(format!("--user-data-dir={}", quote_arg(&prof_str)));
             parts.push(String::from("--fresh"));
-            parts.push(
-                if kind == BrowserKind::Velo {
-                    "--engine=velo-native"
-                } else {
-                    "--engine=webview2"
-                }
-                .into(),
-            );
+            if kind == BrowserKind::Velo {
+                // Measures the engine alone, without the browser interface.
+                parts.push(String::from("--minimal-shell"));
+                parts.push(String::from("--engine=velo-native"));
+            } else {
+                parts.push(String::from("--engine=webview2"));
+            }
         }
         BrowserKind::Edge | BrowserKind::Chrome | BrowserKind::Brave => {
             parts.push(format!("--user-data-dir={}", quote_arg(&prof_str)));

@@ -14,6 +14,7 @@ use crate::overlays::{
     FIND_BAR_HEIGHT, FIND_INPUT_ID, GLANCE_BAR_HEIGHT, INCOGNITO_PANEL_WIDTH,
     SITE_INFO_PANEL_WIDTH, SPLIT_BAR_HEIGHT, UPDATE_BANNER_HEIGHT,
 };
+use crate::pages::error::{LoadError, Reason};
 use crate::pages::history::HistoryFilter;
 use crate::pages::settings::SettingsSection;
 use crate::pages::{self, InternalPageContext, newtab::NEWTAB_INPUT_ID};
@@ -21,16 +22,18 @@ use crate::palette::{self, PALETTE_INPUT_ID, PaletteCommand, PaletteItem, Palett
 use crate::sidebar::{self, SidebarProps};
 use crate::theme::{FONT_MONO, FONT_SANS, GeistPalette, RADIUS_LG, box_style, pill_button_style};
 use crate::topbar::{self, ADDRESS_BAR_ID, FRAME_PADDING, STATUS_BAR_HEIGHT};
+use crate::web::{self, EdgePolicy, PageSurface, WebHost, WebHostConfig, bounds_of, rect_of};
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use iced::futures::channel::oneshot;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{Id, Space, button, column, container, operation, row, text};
+use iced::widget::{Id, Space, button, column, container, mouse_area, operation, row, stack, text};
 use iced::{
     Alignment, Color, Element, Length, Padding, Subscription, Task, Theme, clipboard, stream, time,
     window,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -52,13 +55,15 @@ use velo_core::{
     parse_sha256_for_asset, resolve_input, tabs_to_demote_on_workspace_switch, verify_sha256_hex,
 };
 use velo_engine::{
-    BrowserShortcut, DownloadStatus, DownloadUpdate, EngineEvent, RenderEngine, TabEngineEvent,
-    ViewportBounds, WebView2Controller, WebView2Engine, WebView2Pool,
+    BrowserShortcut, DownloadStatus, DownloadUpdate, EngineBackendKind, EngineEvent,
+    TabEngineEvent, ViewportBounds, WebView2Engine, WebView2Pool,
 };
+use velo_net::CookieJar;
+use velo_runtime::is_internal_url;
 use velo_storage::chrome_import::{
     discover_browser_profiles, import_chrome_csv_into_db, import_chrome_profile_into_db,
 };
-use velo_storage::{AsyncDbWriter, DbWriteOp, StoragePaths, VeloDatabase};
+use velo_storage::{AsyncDbWriter, COOKIES_FILE, DbWriteOp, StoragePaths, VeloDatabase};
 use velo_win_platform::dialog::{
     pick_csv_file, pick_extension_folder, pick_extension_package_file,
 };
@@ -132,6 +137,10 @@ pub struct LaunchOptions {
     pub layout_override: Option<LayoutMode>,
     pub user_data_dir: Option<PathBuf>,
     pub initial_urls: Vec<String>,
+    /// Engine name from `--engine`, before the saved setting is considered.
+    pub engine: Option<String>,
+    /// `--minimal-shell`: the bare Win32 window `velo-bench` measures.
+    pub minimal_shell: bool,
 }
 
 static LAUNCH_OPTIONS: OnceLock<LaunchOptions> = OnceLock::new();
@@ -142,6 +151,20 @@ static SINGLE_INSTANCE_RX: OnceLock<Mutex<Option<UnboundedReceiver<SingleInstanc
 static EDGE_HOVER_RX: OnceLock<Mutex<Option<UnboundedReceiver<bool>>>> = OnceLock::new();
 static UPDATE_PROGRESS_RX: OnceLock<Mutex<Option<UnboundedReceiver<u8>>>> = OnceLock::new();
 static PAGE_QUERY_RX: OnceLock<Mutex<Option<UnboundedReceiver<PageQueryResult>>>> = OnceLock::new();
+
+/// The search engine whose result pages `engine` can draw.
+fn effective_search_engine(config: &AppConfig, engine: EngineBackendKind) -> SearchEngine {
+    match engine {
+        EngineBackendKind::VeloNative => config.search_engine.for_velo_web(),
+        EngineBackendKind::WebView2DrmFallback => config.search_engine.clone(),
+    }
+}
+
+fn launch_engine() -> EngineBackendKind {
+    LAUNCH_OPTIONS
+        .get()
+        .map_or(EngineBackendKind::VeloNative, web::selected_engine)
+}
 
 pub fn set_launch_options(opts: LaunchOptions) {
     let _ = LAUNCH_OPTIONS.set(opts);
@@ -252,7 +275,11 @@ pub enum Message {
     // Settings (`velo://settings`)
     SelectSettingsSection(SettingsSection),
     SettingsSearchChanged(String),
-    SelectNativeEngine,
+    SelectEngine(EngineBackendKind),
+    RetryLoad(TabId),
+    PageKey(&'static str),
+    PageText(String),
+    ReadClipboardForPage,
     SetPerformanceProfile(PerformanceProfile),
     SetStartupBehavior(StartupBehavior),
     SetTheme(ThemeMode),
@@ -412,11 +439,17 @@ pub struct BrowserApp {
     hwnd: Option<HWND>,
     window_width_logical: f32,
     is_fullscreen: bool,
-    pool: Option<WebView2Pool>,
-    active_controller: Rc<RefCell<Option<WebView2Controller>>>,
-    secondary_controller: Rc<RefCell<Option<WebView2Controller>>>,
-    glance_controller: Rc<RefCell<Option<WebView2Controller>>>,
-    ext_popup_controller: Rc<RefCell<Option<WebView2Controller>>>,
+    /// Web pages, whichever engine renders them. Created with the window, but no engine
+    /// starts before the first web address.
+    pool: Option<WebHost>,
+    /// Tabs whose last navigation failed; they show an error page instead of web content.
+    load_errors: HashMap<TabId, LoadError>,
+    /// Web engine chosen for the next start.
+    engine_choice: EngineBackendKind,
+    active_surface: Rc<RefCell<Option<PageSurface>>>,
+    secondary_surface: Rc<RefCell<Option<PageSurface>>>,
+    glance_surface: Rc<RefCell<Option<PageSurface>>>,
+    ext_popup_surface: Rc<RefCell<Option<PageSurface>>>,
     split_layout_shared: Rc<RefCell<Option<(SplitOrientation, f32)>>>,
     event_tx: UnboundedSender<TabEngineEvent>,
     edge_hover_tx: UnboundedSender<bool>,
@@ -658,12 +691,14 @@ impl BrowserApp {
         // - Fresh profile, InPrivate, `--fresh`, `--reset-profile`, or default `StartupBehavior::NewTab`
         //   ALWAYS boots with a single clean `velo://newtab` (never leaks dev tabs!).
         // - Only restores prior session when user explicitly enabled `StartupBehavior::RestoreSession`.
+        let engine_choice = launch_engine();
+        let search_engine = effective_search_engine(&config, engine_choice);
         let (tabs, active_index) = if !launch_opts.initial_urls.is_empty() {
             let cli_tabs: Vec<TabMeta> = launch_opts
                 .initial_urls
                 .iter()
                 .map(|raw| {
-                    let target = resolve_cli_url(raw, &config.search_engine);
+                    let target = resolve_cli_url(raw, &search_engine);
                     let mut t = TabMeta::from_target(target);
                     t.workspace_id = active_workspace;
                     t
@@ -677,7 +712,7 @@ impl BrowserApp {
         {
             if let Some((restored, idx)) = db
                 .as_ref()
-                .and_then(|d| d.load_session(&config.search_engine).ok().flatten())
+                .and_then(|d| d.load_session(&search_engine).ok().flatten())
             {
                 (restored, idx)
             } else {
@@ -750,10 +785,12 @@ impl BrowserApp {
             window_width_logical: 1340.0,
             is_fullscreen: false,
             pool: None,
-            active_controller: Rc::new(RefCell::new(None)),
-            secondary_controller: Rc::new(RefCell::new(None)),
-            glance_controller: Rc::new(RefCell::new(None)),
-            ext_popup_controller: Rc::new(RefCell::new(None)),
+            load_errors: HashMap::new(),
+            engine_choice,
+            active_surface: Rc::new(RefCell::new(None)),
+            secondary_surface: Rc::new(RefCell::new(None)),
+            glance_surface: Rc::new(RefCell::new(None)),
+            ext_popup_surface: Rc::new(RefCell::new(None)),
             split_layout_shared: Rc::new(RefCell::new(None)),
             event_tx,
             edge_hover_tx,
@@ -868,11 +905,29 @@ impl BrowserApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::with_capacity(7);
 
-        subs.push(keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                map_iced_key_event(&key, modifiers)
+        subs.push(keyboard::listen().filter_map(|event| {
+            match event {
+                keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    text,
+                    ..
+                } => map_iced_key_event(&key, modifiers)
+                    .or_else(|| page_key_event(&key, modifiers, text.as_deref())),
+                _ => None,
             }
-            _ => None,
+        }));
+
+        // A focused text field keeps Escape for itself; the palette has to close anyway.
+        subs.push(iced::event::listen_with(|event, status, _window| {
+            let escape = matches!(
+                event,
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                })
+            );
+            (escape && status == iced::event::Status::Captured).then_some(Message::EscapePressed)
         }));
 
         subs.push(window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)));
@@ -932,8 +987,12 @@ impl BrowserApp {
                 self.sync_titlebar_hit_test();
                 // Restore NORMAL memory target on the active tab after un-minimizing and
                 // keep WebView2 bounds synced with exact physical client rect.
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(self.active_tab().id)) {
-                    let _ = engine.set_low_memory_mode(false);
+                if let Some(engine) = self
+                    .pool
+                    .as_ref()
+                    .and_then(|p| p.page(self.active_tab().id))
+                {
+                    engine.set_low_memory_mode(false);
                 }
                 self.sync_active_webview_bounds_only();
             }
@@ -970,7 +1029,7 @@ impl BrowserApp {
                     bring_window_to_foreground(hwnd);
                 }
                 if let SingleInstanceCommand::OpenUrl(raw_url) = cmd {
-                    let target = resolve_cli_url(&raw_url, &self.config.search_engine);
+                    let target = resolve_cli_url(&raw_url, &self.search_engine());
                     return self.open_new_tab(target);
                 }
             }
@@ -1029,10 +1088,10 @@ impl BrowserApp {
                 if let Some(pool) = &mut self.pool {
                     pool.close_all();
                 }
-                *self.active_controller.borrow_mut() = None;
-                *self.secondary_controller.borrow_mut() = None;
-                *self.glance_controller.borrow_mut() = None;
-                *self.ext_popup_controller.borrow_mut() = None;
+                *self.active_surface.borrow_mut() = None;
+                *self.secondary_surface.borrow_mut() = None;
+                *self.glance_surface.borrow_mut() = None;
+                *self.ext_popup_surface.borrow_mut() = None;
                 if let Some(tmp) = self.private_temp_dir.take() {
                     let _ = std::fs::remove_dir_all(tmp);
                 }
@@ -1347,32 +1406,47 @@ impl BrowserApp {
 
             Message::GoBack => {
                 let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id))
                     && let Err(err) = engine.go_back()
                 {
-                    warn!(?err, "WebView2 go_back failed");
+                    warn!(?err, "go_back failed");
                 }
             }
             Message::GoForward => {
                 let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id))
                     && let Err(err) = engine.go_forward()
                 {
-                    warn!(?err, "WebView2 go_forward failed");
+                    warn!(?err, "go_forward failed");
                 }
             }
             Message::GoHome => {
                 let home = self.config.homepage.clone();
-                let target = resolve_input(&home, &self.config.search_engine);
+                let target = resolve_input(&home, &self.search_engine());
                 return self.navigate_active_tab(target);
             }
             Message::Reload => self.reload_active_web_tab(),
+            Message::RetryLoad(tab_id) => self.retry_failed_load(tab_id),
+            Message::PageKey(key) => self.send_page_key(key),
+            Message::PageText(input) => {
+                if let Some(page) = self.focused_page() {
+                    page.insert_text(input);
+                }
+            }
+            Message::ReadClipboardForPage => {
+                if self.focused_page().is_some() {
+                    return clipboard::read()
+                        .map(|input| Message::PageText(input.unwrap_or_default()));
+                }
+            }
             Message::HardReload => {
                 let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                if self.load_errors.contains_key(&id) {
+                    self.retry_failed_load(id);
+                } else if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id)) {
                     self.anim.loading.start(Instant::now());
                     if let Err(err) = engine.hard_reload() {
-                        warn!(?err, "WebView2 hard_reload failed");
+                        warn!(?err, "hard_reload failed");
                     }
                 }
             }
@@ -1395,11 +1469,7 @@ impl BrowserApp {
                 let id = self
                     .split_view
                     .map_or_else(|| self.active_tab().id, |s| s.active_tab_id());
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
-                    && let Err(err) = engine.open_devtools()
-                {
-                    warn!(?err, "WebView2 open_devtools failed");
-                }
+                return self.inspect_page(id);
             }
             Message::ViewPageSource => {
                 self.menu_open = false;
@@ -1425,11 +1495,7 @@ impl BrowserApp {
                 if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
                     self.activate_tab_index(idx);
                 }
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id))
-                    && let Err(err) = engine.open_devtools()
-                {
-                    warn!(?err, "WebView2 inspect tab failed");
-                }
+                return self.inspect_page(tab_id);
             }
             Message::ViewTabSource(tab_id) => {
                 self.context_menu_tab = None;
@@ -1454,13 +1520,13 @@ impl BrowserApp {
             Message::AddressSubmitted => {
                 self.unfocus_address_bar();
                 let raw = self.address_input.clone();
-                let target = resolve_input(&raw, &self.config.search_engine);
+                let target = resolve_input(&raw, &self.search_engine());
                 return self.navigate_active_tab(target);
             }
             Message::NavigateCurrent(raw) => {
                 self.menu_open = false;
                 self.unfocus_address_bar();
-                let target = resolve_input(&raw, &self.config.search_engine);
+                let target = resolve_input(&raw, &self.search_engine());
                 return self.navigate_active_tab(target);
             }
 
@@ -1469,7 +1535,7 @@ impl BrowserApp {
             }
             Message::NewTabQuerySubmitted => {
                 let raw = std::mem::take(&mut self.newtab_query);
-                let target = resolve_input(&raw, &self.config.search_engine);
+                let target = resolve_input(&raw, &self.search_engine());
                 return self.navigate_active_tab(target);
             }
 
@@ -1482,12 +1548,16 @@ impl BrowserApp {
                 if self.palette.is_open {
                     let count = self.current_palette_items().len();
                     self.palette.move_up(count);
+                } else {
+                    self.send_page_key("ArrowUp");
                 }
             }
             Message::PaletteMoveDown => {
                 if self.palette.is_open {
                     let count = self.current_palette_items().len();
                     self.palette.move_down(count);
+                } else {
+                    self.send_page_key("ArrowDown");
                 }
             }
             Message::PaletteSubmit => {
@@ -1512,9 +1582,10 @@ impl BrowserApp {
                     self.refresh_import_caches();
                 }
             }
-            Message::SelectNativeEngine => {
+            Message::SelectEngine(engine) => {
+                self.engine_choice = engine;
                 if let Some(opts) = LAUNCH_OPTIONS.get() {
-                    crate::native::save_engine(opts, "velo-native");
+                    web::save_engine(opts, engine);
                 }
             }
             Message::SettingsSearchChanged(query) => {
@@ -1571,7 +1642,7 @@ impl BrowserApp {
                     self.db_writer = Some(AsyncDbWriter::spawn(paths.database_file.clone()));
                 }
                 if let Some(pool) = &self.pool {
-                    pool.clear_browsing_data_all();
+                    pool.clear_browsing_data();
                 }
                 self.top_sites_cache.clear();
                 self.palette_history.clear();
@@ -1586,13 +1657,15 @@ impl BrowserApp {
                     writer.flush_and_stop();
                 }
                 WebView2Engine::clear_download_handles();
-                if let Some(pool) = &mut self.pool {
+                if let Some(mut pool) = self.pool.take() {
                     pool.close_all();
+                    pool.clear_browsing_data();
                 }
-                *self.active_controller.borrow_mut() = None;
-                *self.secondary_controller.borrow_mut() = None;
-                *self.glance_controller.borrow_mut() = None;
-                *self.ext_popup_controller.borrow_mut() = None;
+                self.load_errors.clear();
+                *self.active_surface.borrow_mut() = None;
+                *self.secondary_surface.borrow_mut() = None;
+                *self.glance_surface.borrow_mut() = None;
+                *self.ext_popup_surface.borrow_mut() = None;
                 *self.split_layout_shared.borrow_mut() = None;
 
                 if let Some(db) = &mut self.db {
@@ -1606,6 +1679,7 @@ impl BrowserApp {
                 }
 
                 self.config = AppConfig::default();
+                self.engine_choice = EngineBackendKind::VeloNative;
                 let eco = self.eco_active();
                 self.anim.set_reduced_motion(eco);
                 self.homepage_draft = self.config.homepage.clone();
@@ -1642,27 +1716,7 @@ impl BrowserApp {
 
                 if let Some(hwnd) = self.hwnd {
                     let _ = set_dwm_theme(hwnd, self.config.theme == ThemeMode::Dark, eco);
-                    let user_data_dir = self
-                        .storage
-                        .as_ref()
-                        .map_or_else(std::env::temp_dir, |p| p.webview2_data.clone());
-                    let tx = self.event_tx.clone();
-                    let on_event = Arc::new(move |evt: TabEngineEvent| {
-                        let _ = tx.unbounded_send(evt);
-                    });
-                    self.pool = Some(WebView2Pool::new(
-                        hwnd,
-                        user_data_dir,
-                        cfg!(debug_assertions),
-                        self.config.effective_renderer_limit_for_hardware(
-                            self.hardware.total_ram_mb,
-                            self.hardware.logical_cores,
-                        ),
-                        eco,
-                        self.in_private,
-                        Arc::clone(&self.adblock),
-                        on_event,
-                    ));
+                    self.pool = Some(self.create_web_host(hwnd));
                     focus_window(hwnd);
                 }
                 self.sync_titlebar_hit_test();
@@ -1675,22 +1729,9 @@ impl BrowserApp {
                     if let Some(pool) = &mut self.pool {
                         pool.discard(tab_id);
                     }
-                    if let (Some(bounds), Some(pool)) =
-                        (self.current_viewport_bounds(), &mut self.pool)
-                    {
+                    if let Some(bounds) = self.current_viewport_bounds() {
                         self.anim.loading.start(Instant::now());
-                        if pool
-                            .ensure_tab(
-                                tab_id,
-                                &url,
-                                bounds,
-                                self.config.effective_web_color_scheme(),
-                                false,
-                            )
-                            .is_ok()
-                        {
-                            self.active_tab_mut().memory_state = TabMemoryState::Active;
-                        }
+                        self.load_page(tab_id, &url, bounds, false);
                     }
                     self.sync_active_webview();
                 }
@@ -1844,7 +1885,7 @@ impl BrowserApp {
                 }
             }
             Message::OpenUrlInNewTab(raw) => {
-                let target = resolve_input(&raw, &self.config.search_engine);
+                let target = resolve_input(&raw, &self.search_engine());
                 return self.open_new_tab(target);
             }
             Message::DeleteImportedEmail(id) => {
@@ -1934,6 +1975,8 @@ impl BrowserApp {
                     return operation::focus(Id::new(BLUR_TARGET_ID));
                 } else if self.is_fullscreen {
                     self.set_fullscreen(false);
+                } else {
+                    self.send_page_key("Escape");
                 }
             }
             Message::ToggleAutoCheckUpdates => {
@@ -2238,7 +2281,9 @@ impl BrowserApp {
             }
             Message::ReloadTab(tab_id) => {
                 self.context_menu_tab = None;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id)) {
+                if self.load_errors.contains_key(&tab_id) {
+                    self.retry_failed_load(tab_id);
+                } else if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(tab_id)) {
                     let _ = engine.reload();
                 }
                 self.sync_titlebar_hit_test();
@@ -2285,8 +2330,8 @@ impl BrowserApp {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.is_muted = !tab.is_muted;
                     let muted = tab.is_muted;
-                    if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id)) {
-                        let _ = engine.set_muted(muted);
+                    if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(tab_id)) {
+                        engine.set_muted(muted);
                     }
                 }
                 self.sync_titlebar_hit_test();
@@ -2399,9 +2444,7 @@ impl BrowserApp {
                         .map(|t| t.id)
                         .collect();
                     for id in member_ids {
-                        if let Some(pool) = &mut self.pool {
-                            pool.close(id);
-                        }
+                        self.unload_page(id);
                         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
                             closed_members.push(self.tabs.remove(pos));
                         }
@@ -2485,10 +2528,8 @@ impl BrowserApp {
             }
             Message::PromoteGlanceToTab => {
                 if let Some(url) = self.glance.promote_to_tab() {
-                    if let Some(pool) = &mut self.pool {
-                        pool.close_glance();
-                    }
-                    *self.glance_controller.borrow_mut() = None;
+                    self.release_glance_page();
+                    *self.glance_surface.borrow_mut() = None;
                     return self.open_new_tab(PageTarget::Web(url));
                 }
             }
@@ -2518,19 +2559,19 @@ impl BrowserApp {
                     self.find_total_matches = 0;
                 }
                 let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id)) {
                     engine.find_in_page(&self.find_query, true);
                 }
             }
             Message::FindNext => {
                 let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id)) {
                     engine.find_in_page(&self.find_query, true);
                 }
             }
             Message::FindPrev => {
                 let id = self.active_tab().id;
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+                if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id)) {
                     engine.find_in_page(&self.find_query, false);
                 }
             }
@@ -2553,10 +2594,10 @@ impl BrowserApp {
             Message::ClearCurrentSiteData => {
                 let id = self.active_tab().id;
                 let url = self.active_tab().display_url().to_owned();
-                if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
-                    engine.clear_site_data(&url);
-                    let _ = engine.reload();
+                if let Some(pool) = &self.pool {
+                    pool.clear_site_data(id, &url);
                 }
+                self.reload_active_web_tab();
                 self.site_info_open = false;
                 self.sync_titlebar_hit_test();
                 self.sync_active_webview();
@@ -2790,6 +2831,122 @@ impl BrowserApp {
         Task::none()
     }
 
+    /// What the browser draws for a tab. Web content itself covers this area with its own
+    /// child window, so for a loaded page it stays empty.
+    fn tab_content<'a>(&'a self, palette: GeistPalette, tab: &'a TabMeta) -> Element<'a, Message> {
+        if let Some(error) = self.load_errors.get(&tab.id) {
+            return pages::error::view(tab.id, error, self.in_private);
+        }
+        match tab.target {
+            PageTarget::Internal(page) => {
+                let live_webviews = self.pool.as_ref().map_or(0, WebHost::live_count);
+                let ctx = InternalPageContext {
+                    palette,
+                    in_private: self.in_private,
+                    config: &self.config,
+                    settings_section: self.settings_section,
+                    settings_search: &self.settings_search,
+                    newtab_query: &self.newtab_query,
+                    homepage_draft: &self.homepage_draft,
+                    bookmarks: &self.bookmarks_cache,
+                    bookmark_folders: &self.bookmark_folders_cache,
+                    selected_bookmark_folder: &self.selected_bookmark_folder,
+                    bookmarks_search: &self.bookmarks_search,
+                    top_sites: &self.top_sites_cache,
+                    history_entries: &self.history_page_entries,
+                    history_search: &self.history_search,
+                    history_filter: self.history_filter,
+                    history_visible_limit: self.history_visible_limit,
+                    active_downloads: &self.downloads,
+                    saved_downloads: &self.downloads_history_cache,
+                    downloads_search: &self.downloads_search,
+                    downloads_visible_limit: self.downloads_visible_limit,
+                    bookmarks_visible_limit: self.bookmarks_visible_limit,
+                    allowlisted_hosts: &self.allowlisted_hosts_cache,
+                    blocked_count: self.adblock.blocked_count(),
+                    db_path_display: &self.db_path_display,
+                    memory: self.memory,
+                    live_webviews,
+                    engine: self.running_engine(),
+                    engine_choice: self.engine_choice,
+                    total_tabs: self.tabs.len(),
+                    detected_profiles: &self.detected_profiles,
+                    selected_profile_idx: self.selected_profile_idx,
+                    import_options: self.import_options,
+                    import_in_progress: self.import_in_progress,
+                    last_import_report: self.last_import_report.as_ref(),
+                    import_status_banner: self.import_status_banner.as_deref(),
+                    imported_emails: &self.imported_emails_cache,
+                    saved_accounts: &self.saved_accounts_cache,
+                    accounts_search: &self.accounts_search,
+                    emails_visible_limit: self.emails_visible_limit,
+                    accounts_visible_limit: self.accounts_visible_limit,
+                    update_checking: self.update_checking,
+                    update_installing: self.update_installing,
+                    update_status_text: self.update_status_text.as_deref(),
+                    available_update: self.update_cache.latest_release.as_ref().filter(|r| {
+                        velo_core::SemVer::parse(&r.version)
+                            > velo_core::SemVer::parse(env!("CARGO_PKG_VERSION"))
+                    }),
+                    hardware: self.hardware,
+                    eco_active: self.eco_active(),
+                    extensions: &self.extensions,
+                    ext_store_input: &self.ext_store_input,
+                    ext_install_in_progress: self.ext_install_in_progress,
+                    ext_status_banner: self.ext_status_banner.as_deref(),
+                    pending_ext_install: self.pending_ext_install.as_ref(),
+                };
+                pages::view(page, &ctx)
+            }
+            PageTarget::Web(ref url) if tab.crashed => crashed_tab_view(palette, url),
+            PageTarget::Web(_) => Space::new().width(Length::Fill).height(Length::Fill).into(),
+        }
+    }
+
+    /// Both panes at the same proportions `compute_split_rects` gives their web content.
+    fn split_panes(&self, palette: GeistPalette, split: SplitViewState) -> Element<'_, Message> {
+        let ratio = split.ratio.clamp(0.25, 0.75);
+        let first = (ratio * 1000.0).round() as u16;
+        let pane = |id: TabId| -> Element<'_, Message> {
+            let Some(tab) = self.tab(id) else {
+                return Space::new().into();
+            };
+            let content = self.tab_content(palette, tab);
+            if id == split.active_tab_id() || self.shows_web_content(id) {
+                return content;
+            }
+            // The first click on the other pane only selects it.
+            stack![
+                content,
+                mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::SelectTab(id))
+            ]
+            .into()
+        };
+        let (p, s) = (
+            container(pane(split.primary)),
+            container(pane(split.secondary)),
+        );
+        let (first, second) = (
+            Length::FillPortion(first),
+            Length::FillPortion(1000 - first),
+        );
+        match split.orientation {
+            SplitOrientation::Horizontal => row![
+                p.width(first).height(Length::Fill),
+                s.width(second).height(Length::Fill)
+            ]
+            .spacing(2)
+            .into(),
+            SplitOrientation::Vertical => column![
+                p.width(Length::Fill).height(first),
+                s.width(Length::Fill).height(second)
+            ]
+            .spacing(2)
+            .into(),
+        }
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let palette = GeistPalette::resolve(self.config.theme, self.in_private);
         let active = self.active_tab();
@@ -2803,75 +2960,21 @@ impl BrowserApp {
                 &self.tabs,
                 Some(active.id),
                 &self.workspaces,
-                &self.config.search_engine,
+                &self.search_engine(),
                 &self.bookmarks_cache,
                 &self.palette_history,
             )
-        } else if self.glance.is_open() || self.active_ext_popup.is_some() {
+        } else if self.active_ext_popup.is_some() {
             Space::new().width(Length::Fill).height(Length::Fill).into()
-        } else {
-            match active.target {
-                PageTarget::Internal(page) => {
-                    let live_webviews = self.pool.as_ref().map_or(0, WebView2Pool::live_count);
-                    let ctx = InternalPageContext {
-                        palette,
-                        in_private: self.in_private,
-                        config: &self.config,
-                        settings_section: self.settings_section,
-                        settings_search: &self.settings_search,
-                        newtab_query: &self.newtab_query,
-                        homepage_draft: &self.homepage_draft,
-                        bookmarks: &self.bookmarks_cache,
-                        bookmark_folders: &self.bookmark_folders_cache,
-                        selected_bookmark_folder: &self.selected_bookmark_folder,
-                        bookmarks_search: &self.bookmarks_search,
-                        top_sites: &self.top_sites_cache,
-                        history_entries: &self.history_page_entries,
-                        history_search: &self.history_search,
-                        history_filter: self.history_filter,
-                        history_visible_limit: self.history_visible_limit,
-                        active_downloads: &self.downloads,
-                        saved_downloads: &self.downloads_history_cache,
-                        downloads_search: &self.downloads_search,
-                        downloads_visible_limit: self.downloads_visible_limit,
-                        bookmarks_visible_limit: self.bookmarks_visible_limit,
-                        allowlisted_hosts: &self.allowlisted_hosts_cache,
-                        blocked_count: self.adblock.blocked_count(),
-                        db_path_display: &self.db_path_display,
-                        memory: self.memory,
-                        live_webviews,
-                        total_tabs: self.tabs.len(),
-                        detected_profiles: &self.detected_profiles,
-                        selected_profile_idx: self.selected_profile_idx,
-                        import_options: self.import_options,
-                        import_in_progress: self.import_in_progress,
-                        last_import_report: self.last_import_report.as_ref(),
-                        import_status_banner: self.import_status_banner.as_deref(),
-                        imported_emails: &self.imported_emails_cache,
-                        saved_accounts: &self.saved_accounts_cache,
-                        accounts_search: &self.accounts_search,
-                        emails_visible_limit: self.emails_visible_limit,
-                        accounts_visible_limit: self.accounts_visible_limit,
-                        update_checking: self.update_checking,
-                        update_installing: self.update_installing,
-                        update_status_text: self.update_status_text.as_deref(),
-                        available_update: self.update_cache.latest_release.as_ref().filter(|r| {
-                            velo_core::SemVer::parse(&r.version)
-                                > velo_core::SemVer::parse(env!("CARGO_PKG_VERSION"))
-                        }),
-                        hardware: self.hardware,
-                        eco_active: self.eco_active(),
-                        extensions: &self.extensions,
-                        ext_store_input: &self.ext_store_input,
-                        ext_install_in_progress: self.ext_install_in_progress,
-                        ext_status_banner: self.ext_status_banner.as_deref(),
-                        pending_ext_install: self.pending_ext_install.as_ref(),
-                    };
-                    pages::view(page, &ctx)
-                }
-                PageTarget::Web(ref url) if active.crashed => crashed_tab_view(palette, url),
-                PageTarget::Web(_) => Space::new().width(Length::Fill).height(Length::Fill).into(),
+        } else if self.glance.is_open() {
+            match self.glance_error() {
+                Some((id, error)) => pages::error::view(id, error, self.in_private),
+                None => Space::new().width(Length::Fill).height(Length::Fill).into(),
             }
+        } else if let Some(split) = self.split_view {
+            self.split_panes(palette, split)
+        } else {
+            self.tab_content(palette, active)
         };
 
         // Compose top context bars above the live viewport (zero Z-order overlap with WebView2!).
@@ -3034,6 +3137,7 @@ impl BrowserApp {
         let adblock_active_here =
             self.adblock.is_enabled() && !self.adblock.is_site_allowlisted(active.display_url());
         let zoom_percent = self.active_site_zoom_percent();
+        let drm_active = self.pool.as_ref().is_some_and(|p| p.is_drm_tab(active.id));
         let progress = topbar::progress_bar(palette, &self.anim.loading);
 
         let main_shell: Element<'_, Message> = match self.config.layout {
@@ -3054,6 +3158,7 @@ impl BrowserApp {
                     adblock_active_here,
                     blocked_count: self.adblock.blocked_count(),
                     zoom_percent,
+                    drm_active,
                     active_downloads,
                     menu_open: self.menu_open,
                     in_private: self.in_private,
@@ -3094,6 +3199,7 @@ impl BrowserApp {
                     adblock_active_here,
                     blocked_count: self.adblock.blocked_count(),
                     zoom_percent,
+                    drm_active,
                     active_downloads,
                     menu_open: self.menu_open,
                     in_private: self.in_private,
@@ -3203,9 +3309,7 @@ impl BrowserApp {
     }
 
     fn webview_pid(&self) -> Option<u32> {
-        self.pool
-            .as_ref()
-            .and_then(WebView2Pool::browser_process_id)
+        self.pool.as_ref().and_then(WebHost::webview2_process_id)
     }
 
     const fn is_compact_chrome_hidden(&self) -> bool {
@@ -3333,12 +3437,24 @@ impl BrowserApp {
         &mut self.tabs[self.active_index]
     }
 
+    fn search_engine(&self) -> SearchEngine {
+        effective_search_engine(&self.config, self.running_engine())
+    }
+
+    /// The engine this window draws pages with. A new choice in the settings applies to
+    /// the next start.
+    fn running_engine(&self) -> EngineBackendKind {
+        self.pool
+            .as_ref()
+            .map_or(self.engine_choice, WebHost::engine)
+    }
+
     fn current_palette_items(&self) -> Vec<PaletteItem> {
         self.palette.items(
             &self.tabs,
             Some(self.active_tab().id),
             &self.workspaces,
-            &self.config.search_engine,
+            &self.search_engine(),
             &self.bookmarks_cache,
             &self.palette_history,
         )
@@ -3347,13 +3463,7 @@ impl BrowserApp {
     fn current_viewport_bounds(&self) -> Option<ViewportBounds> {
         let hwnd = self.hwnd?;
         let geom = client_geometry(hwnd, self.current_metrics()).ok()?;
-        let rect = geom.viewport_rect();
-        Some(ViewportBounds::new(
-            rect.left,
-            rect.top,
-            (rect.right - rect.left).max(0) as u32,
-            (rect.bottom - rect.top).max(0) as u32,
-        ))
+        Some(bounds_of(geom.viewport_rect()))
     }
 
     fn sync_active_webview_bounds_only(&self) {
@@ -3365,27 +3475,27 @@ impl BrowserApp {
         };
         let rect = geom.viewport_rect();
         if self.active_ext_popup.is_some() {
-            if let Some(ctrl) = self.ext_popup_controller.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            if let Some(ctrl) = self.ext_popup_surface.borrow().as_ref() {
+                ctrl.set_rect(rect);
             }
             return;
         }
         if self.glance.is_open() {
-            if let Some(ctrl) = self.glance_controller.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            if let Some(ctrl) = self.glance_surface.borrow().as_ref() {
+                ctrl.set_rect(rect);
             }
             return;
         }
         if let Some(split) = self.split_view {
             let (p_rect, s_rect) = compute_split_rects(rect, split.orientation, split.ratio);
-            if let Some(ctrl) = self.active_controller.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, p_rect, false);
+            if let Some(ctrl) = self.active_surface.borrow().as_ref() {
+                ctrl.set_rect(p_rect);
             }
-            if let Some(ctrl) = self.secondary_controller.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, s_rect, false);
+            if let Some(ctrl) = self.secondary_surface.borrow().as_ref() {
+                ctrl.set_rect(s_rect);
             }
-        } else if let Some(ctrl) = self.active_controller.borrow().as_ref() {
-            WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+        } else if let Some(ctrl) = self.active_surface.borrow().as_ref() {
+            ctrl.set_rect(rect);
         }
     }
 
@@ -3431,9 +3541,9 @@ impl BrowserApp {
             pool.hide_all();
             match pool.open_extension_popup(popup_url, bounds, scheme) {
                 Ok(ctrl) => {
-                    *self.ext_popup_controller.borrow_mut() = Some(ctrl);
-                    *self.active_controller.borrow_mut() = None;
-                    *self.secondary_controller.borrow_mut() = None;
+                    *self.ext_popup_surface.borrow_mut() = Some(ctrl);
+                    *self.active_surface.borrow_mut() = None;
+                    *self.secondary_surface.borrow_mut() = None;
                 }
                 Err(err) => {
                     warn!(?err, %popup_url, "Extension popup failed to open");
@@ -3449,7 +3559,7 @@ impl BrowserApp {
             if let Some(pool) = &mut self.pool {
                 pool.close_extension_popup();
             }
-            *self.ext_popup_controller.borrow_mut() = None;
+            *self.ext_popup_surface.borrow_mut() = None;
             self.sync_titlebar_hit_test();
             self.sync_active_webview();
         }
@@ -3475,7 +3585,7 @@ impl BrowserApp {
     fn adjust_active_zoom(&mut self, delta: Option<f64>) {
         let id = self.active_tab().id;
         let host = velo_adblock::extract_host(self.active_tab().display_url());
-        if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id))
+        if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id))
             && let Ok(pct) = engine.adjust_zoom(delta)
             && !host.is_empty()
         {
@@ -3490,11 +3600,13 @@ impl BrowserApp {
 
     fn apply_saved_site_zoom(&self, tab_id: TabId, url: &str) {
         let host = velo_adblock::extract_host(url);
-        if let Some(&pct) = self.config.site_zoom_percents.get(&host)
-            && pct != 100
-            && let Some(engine) = self.pool.as_ref().and_then(|p| p.get(tab_id))
-        {
-            let _ = engine.set_zoom_factor(f64::from(pct) / 100.0);
+        let saved = self.config.site_zoom_percents.get(&host).copied();
+        let page = self.pool.as_ref().and_then(|p| p.page(tab_id));
+        // WebView2 keeps zoom per site itself; velo-web keeps it per tab until told.
+        match (saved.filter(|pct| *pct != 100), page) {
+            (Some(pct), Some(page)) => page.set_zoom_factor(f64::from(pct) / 100.0),
+            (None, Some(page @ web::Page::Native(_))) => page.set_zoom_factor(1.0),
+            _ => {}
         }
     }
 
@@ -3562,20 +3674,9 @@ impl BrowserApp {
             return;
         };
         let (p_bounds, s_bounds) = split_bounds_pair(bounds, split.orientation, split.ratio);
-        let scheme = self.config.effective_web_color_scheme();
         for (tab_id, pane_bounds) in [(split.primary, p_bounds), (split.secondary, s_bounds)] {
-            if let Some(PageTarget::Web(url)) = self
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .map(|t| t.target.clone())
-                && let Some(pool) = &mut self.pool
-                && pool
-                    .ensure_tab(tab_id, &url, pane_bounds, scheme, false)
-                    .is_ok()
-                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            {
-                tab.memory_state = TabMemoryState::Active;
+            if let Some(PageTarget::Web(url)) = self.tab(tab_id).map(|t| t.target.clone()) {
+                self.load_page(tab_id, &url, pane_bounds, false);
             }
         }
     }
@@ -3586,7 +3687,7 @@ impl BrowserApp {
             if let Some(pool) = &self.pool {
                 pool.demote_workspace_tabs(&[inactive_id]);
             }
-            *self.secondary_controller.borrow_mut() = None;
+            *self.secondary_surface.borrow_mut() = None;
             *self.split_layout_shared.borrow_mut() = None;
             self.sync_titlebar_hit_test();
             self.sync_active_webview();
@@ -3601,9 +3702,9 @@ impl BrowserApp {
         if let (Some(pool), Some(bounds)) = (&mut self.pool, bounds) {
             match pool.open_glance(url, bounds, scheme) {
                 Ok(ctrl) => {
-                    *self.glance_controller.borrow_mut() = Some(ctrl);
-                    *self.active_controller.borrow_mut() = None;
-                    *self.secondary_controller.borrow_mut() = None;
+                    *self.glance_surface.borrow_mut() = Some(ctrl);
+                    *self.active_surface.borrow_mut() = None;
+                    *self.secondary_surface.borrow_mut() = None;
                 }
                 Err(err) => {
                     warn!(?err, "Glance preview failed; releasing state");
@@ -3614,12 +3715,24 @@ impl BrowserApp {
         }
     }
 
+    fn glance_error(&self) -> Option<(TabId, &LoadError)> {
+        let id = self.pool.as_ref()?.glance_id()?;
+        Some((id, self.load_errors.get(&id)?))
+    }
+
+    fn release_glance_page(&mut self) {
+        if let Some(pool) = &mut self.pool {
+            if let Some(id) = pool.glance_id() {
+                self.load_errors.remove(&id);
+            }
+            pool.close_glance();
+        }
+    }
+
     fn close_glance_and_release(&mut self) {
         if self.glance.close_and_release() {
-            if let Some(pool) = &mut self.pool {
-                pool.close_glance();
-            }
-            *self.glance_controller.borrow_mut() = None;
+            self.release_glance_page();
+            *self.glance_surface.borrow_mut() = None;
             self.sync_titlebar_hit_test();
             self.sync_active_webview();
         }
@@ -3632,7 +3745,7 @@ impl BrowserApp {
             self.find_active_match = 0;
             self.find_total_matches = 0;
             let id = self.active_tab().id;
-            if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+            if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id)) {
                 engine.clear_find();
             }
             self.sync_titlebar_hit_test();
@@ -3915,12 +4028,189 @@ impl BrowserApp {
         self.refresh_newtab_caches();
     }
 
+    fn tab(&self, id: TabId) -> Option<&TabMeta> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Whether a tab currently shows web content, rather than a page drawn by the browser
+    /// (internal page, crash notice or load error).
+    fn shows_web_content(&self, id: TabId) -> bool {
+        self.tab(id)
+            .is_some_and(|t| t.target.is_web() && !t.crashed)
+            && !self.load_errors.contains_key(&id)
+    }
+
+    /// Opens the page of a web tab, or navigates it when `navigate` is set. If no engine
+    /// can start, the tab shows an error page. Returns whether a new page was created.
+    fn load_page(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        bounds: ViewportBounds,
+        navigate: bool,
+    ) -> bool {
+        let scheme = self.config.effective_web_color_scheme();
+        let Some(pool) = &mut self.pool else {
+            return false;
+        };
+        match pool.ensure_tab(tab_id, url, bounds, scheme, navigate) {
+            Ok(created) => {
+                if pool.native_page(tab_id).is_none() {
+                    // velo-web reports its result; WebView2 draws its own error pages.
+                    self.load_errors.remove(&tab_id);
+                }
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.memory_state = TabMemoryState::Active;
+                }
+                created
+            }
+            Err(err) => {
+                error!(?err, %url, "Failed to open web page");
+                self.show_load_error(tab_id, url, Reason::WebView2Unavailable);
+                false
+            }
+        }
+    }
+
+    /// Drops a tab's page and everything the browser remembers about it.
+    fn unload_page(&mut self, tab_id: TabId) {
+        self.load_errors.remove(&tab_id);
+        if let Some(pool) = &mut self.pool {
+            pool.discard(tab_id);
+        }
+    }
+
+    fn show_load_error(&mut self, tab_id: TabId, url: &str, reason: Reason) {
+        let error = LoadError {
+            url: url.to_owned(),
+            reason,
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if !tab.target.is_web() {
+                return;
+            }
+            tab.set_target(PageTarget::Web(url.to_owned()));
+            error.host().clone_into(&mut tab.title);
+        } else if self.pool.as_ref().and_then(WebHost::glance_id) != Some(tab_id) {
+            return;
+        }
+        self.load_errors.insert(tab_id, error);
+        if tab_id == self.active_tab().id {
+            self.anim.loading.finish(Instant::now());
+            if !self.address_focused {
+                url.clone_into(&mut self.address_input);
+            }
+        }
+        self.sync_active_webview();
+    }
+
+    /// Loads the address of an error page again. The error stays until the page arrives.
+    fn retry_failed_load(&mut self, tab_id: TabId) {
+        let Some(url) = self.load_errors.get(&tab_id).map(|e| e.url.clone()) else {
+            return;
+        };
+        if let Some(glance) = self
+            .pool
+            .as_ref()
+            .filter(|p| p.glance_id() == Some(tab_id))
+            .and_then(WebHost::glance_page)
+        {
+            glance.navigate(&url);
+        } else if let Some(bounds) = self.current_viewport_bounds() {
+            if tab_id == self.active_tab().id {
+                self.anim.loading.start(Instant::now());
+            }
+            self.load_page(tab_id, &url, bounds, true);
+            self.sync_active_webview();
+        }
+    }
+
+    /// The velo-web page keyboard input belongs to, if any.
+    fn focused_page(&self) -> Option<&web::NativeTab> {
+        let pool = self.pool.as_ref()?;
+        if self.palette.is_open || self.address_focused || self.active_ext_popup.is_some() {
+            return None;
+        }
+        if self.glance.is_open() {
+            return pool.glance_page();
+        }
+        let id = self.active_tab().id;
+        pool.native_page(id).filter(|_| self.shows_web_content(id))
+    }
+
+    fn send_page_key(&self, key: &'static str) {
+        if let Some(page) = self.focused_page() {
+            page.key(key);
+        }
+    }
+
+    /// Opens developer tools. velo-web has none, so its pages open their source instead.
+    fn inspect_page(&mut self, tab_id: TabId) -> Task<Message> {
+        match self.pool.as_ref().and_then(|p| p.page(tab_id)) {
+            Some(web::Page::Native(_)) => self.update(Message::ViewTabSource(tab_id)),
+            Some(page) => {
+                if let Err(err) = page.open_devtools() {
+                    warn!(?err, "open_devtools failed");
+                }
+                Task::none()
+            }
+            None => Task::none(),
+        }
+    }
+
+    fn create_web_host(&self, hwnd: HWND) -> WebHost {
+        let webview2_data = self
+            .private_temp_dir
+            .clone()
+            .or_else(|| self.storage.as_ref().map(|p| p.webview2_data.clone()))
+            .unwrap_or_else(std::env::temp_dir);
+        let tx = self.event_tx.clone();
+        let on_event = Arc::new(move |evt: TabEngineEvent| {
+            let _ = tx.unbounded_send(evt);
+        });
+        let cookies = self
+            .storage
+            .as_ref()
+            .filter(|_| !self.in_private)
+            .and_then(|paths| {
+                CookieJar::open_sqlite(&paths.root.join(COOKIES_FILE))
+                    .inspect_err(|err| warn!(%err, "Cookies will not be saved"))
+                    .ok()
+            })
+            .unwrap_or_else(CookieJar::in_memory);
+        let pool = WebView2Pool::new(
+            hwnd,
+            webview2_data.clone(),
+            true,
+            self.config.effective_renderer_limit_for_hardware(
+                self.hardware.total_ram_mb,
+                self.hardware.logical_cores,
+            ),
+            self.eco_active(),
+            self.in_private,
+            Arc::clone(&self.adblock),
+            Arc::clone(&on_event) as velo_engine::TabEventCallback,
+        );
+        WebHost::new(WebHostConfig {
+            parent: hwnd,
+            engine: launch_engine(),
+            pool,
+            adblock: Arc::clone(&self.adblock),
+            cookies,
+            download_dir: velo_win_platform::downloads_dir(),
+            webview2_data,
+            on_event,
+        })
+    }
+
     fn reload_active_web_tab(&mut self) {
         let id = self.active_tab().id;
-        if let Some(engine) = self.pool.as_ref().and_then(|p| p.get(id)) {
+        if self.load_errors.contains_key(&id) {
+            self.retry_failed_load(id);
+        } else if let Some(engine) = self.pool.as_ref().and_then(|p| p.page(id)) {
             self.anim.loading.start(Instant::now());
             if let Err(err) = engine.reload() {
-                warn!(?err, "WebView2 reload failed");
+                warn!(?err, "reload failed");
             }
         }
     }
@@ -4144,6 +4434,9 @@ impl BrowserApp {
                         self.address_input.clone_from(&url);
                     }
                 }
+                if self.load_errors.remove(&tab_event.tab_id).is_some() {
+                    self.sync_active_webview();
+                }
                 if changed {
                     self.apply_saved_site_zoom(tab_event.tab_id, &url);
                     if !self.in_private {
@@ -4191,6 +4484,10 @@ impl BrowserApp {
                     self.anim.loading.finish(Instant::now());
                 }
             }
+            EngineEvent::LoadFailed { url, kind, detail } => {
+                warn!(%url, ?kind, %detail, "Page failed to load");
+                self.show_load_error(tab_event.tab_id, &url, Reason::Network(kind));
+            }
             EngineEvent::FullScreenChanged(is_fs) => {
                 if tab_event.tab_id == active_id {
                     self.set_fullscreen(is_fs);
@@ -4202,13 +4499,8 @@ impl BrowserApp {
                 }
             }
             EngineEvent::ProcessFailed => {
-                warn!(
-                    tab = tab_event.tab_id.raw(),
-                    "WebView2 process crashed; isolating tab"
-                );
-                if let Some(pool) = &mut self.pool {
-                    pool.discard(tab_event.tab_id);
-                }
+                warn!(tab = tab_event.tab_id.raw(), "Page crashed; isolating tab");
+                self.unload_page(tab_event.tab_id);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_event.tab_id) {
                     tab.crashed = true;
                     tab.memory_state = TabMemoryState::Discarded;
@@ -4219,9 +4511,15 @@ impl BrowserApp {
                 }
             }
             EngineEvent::NewTabRequested { url, background } => {
+                // Pages cannot open browser pages, and `about:blank` has nothing to load.
+                let target = if is_internal_url(&url) {
+                    PageTarget::Internal(InternalPage::NewTab)
+                } else {
+                    PageTarget::Web(url)
+                };
                 if background {
                     let now_secs = self.elapsed_secs();
-                    let mut tab = TabMeta::from_target(PageTarget::Web(url));
+                    let mut tab = TabMeta::from_target(target);
                     tab.workspace_id = self.active_workspace;
                     let new_id = tab.id;
                     tab.touch(now_secs);
@@ -4230,7 +4528,7 @@ impl BrowserApp {
                     self.sync_titlebar_hit_test();
                     self.persist_session();
                 } else {
-                    return self.open_new_tab(PageTarget::Web(url));
+                    return self.open_new_tab(target);
                 }
             }
             EngineEvent::GlanceRequested(url) => {
@@ -4292,6 +4590,8 @@ impl BrowserApp {
                     self.sync_titlebar_hit_test();
                     self.sync_active_webview();
                 }
+                // Typing now belongs to the page, not to the last used text field.
+                return operation::focus(Id::new(BLUR_TARGET_ID));
             }
             EngineEvent::Download(update) => {
                 self.handle_download_update(&update);
@@ -4301,13 +4601,24 @@ impl BrowserApp {
                 url,
                 key_system,
             } => {
-                tracing::info!(
-                    origin = %origin,
-                    url = %url,
-                    key_system = %key_system,
-                    "External DRM fallback requested by native engine"
-                );
+                info!(%origin, %key_system, "Page needs DRM; moving the tab to WebView2");
+                let tab_id = tab_event.tab_id;
+                let scheme = self.config.effective_web_color_scheme();
+                let bounds = self.current_viewport_bounds();
+                if let (Some(pool), Some(bounds)) = (&mut self.pool, bounds) {
+                    match pool.open_drm_fallback(tab_id, &origin, &url, &key_system, bounds, scheme)
+                    {
+                        Ok(()) => self.sync_active_webview(),
+                        Err(err) => {
+                            error!(?err, "DRM fallback failed");
+                            self.show_load_error(tab_id, &url, Reason::WebView2Unavailable);
+                        }
+                    }
+                }
             }
+            // The preview has no toolbar of its own for shortcuts to act on.
+            EngineEvent::Shortcut(_)
+                if self.pool.as_ref().and_then(WebHost::glance_id) == Some(tab_event.tab_id) => {}
             EngineEvent::Shortcut(shortcut) => {
                 let msg = match shortcut {
                     BrowserShortcut::FocusAddressBar => Message::FocusAddressBar,
@@ -4408,13 +4719,11 @@ impl BrowserApp {
             && split.contains(tab_id)
         {
             self.split_view = None;
-            *self.secondary_controller.borrow_mut() = None;
+            *self.secondary_surface.borrow_mut() = None;
             *self.split_layout_shared.borrow_mut() = None;
         }
 
-        if let Some(pool) = &mut self.pool {
-            pool.close(tab_id);
-        }
+        self.unload_page(tab_id);
 
         let mut closed = self.tabs[pos].clone();
         closed.memory_state = TabMemoryState::Discarded;
@@ -4554,7 +4863,7 @@ impl BrowserApp {
                 self.split_view = Some(split);
             } else {
                 self.split_view = None;
-                *self.secondary_controller.borrow_mut() = None;
+                *self.secondary_surface.borrow_mut() = None;
                 *self.split_layout_shared.borrow_mut() = None;
             }
         }
@@ -4564,23 +4873,14 @@ impl BrowserApp {
 
         match target {
             PageTarget::Web(url) => {
-                let bounds = self.current_viewport_bounds();
-                let scheme = self.config.effective_web_color_scheme();
-                let is_muted = self.active_tab().is_muted;
-                if let (Some(bounds), Some(pool)) = (bounds, &mut self.pool) {
-                    match pool.ensure_tab(tab_id, &url, bounds, scheme, false) {
-                        Ok(spawned_new) => {
-                            if is_muted && let Some(eng) = pool.get(tab_id) {
-                                let _ = eng.set_muted(true);
-                            }
-                            if spawned_new {
-                                self.anim.loading.start(Instant::now());
-                            }
-                            self.active_tab_mut().memory_state = TabMemoryState::Active;
-                        }
-                        Err(err) => {
-                            error!(?err, %url, "Failed to lazily restore WebView2 tab");
-                        }
+                if let Some(bounds) = self.current_viewport_bounds()
+                    && self.load_page(tab_id, &url, bounds, false)
+                {
+                    self.anim.loading.start(Instant::now());
+                    if self.active_tab().is_muted
+                        && let Some(page) = self.pool.as_ref().and_then(|p| p.page(tab_id))
+                    {
+                        page.set_muted(true);
                     }
                 }
             }
@@ -4625,23 +4925,9 @@ impl BrowserApp {
         match target {
             PageTarget::Web(url) => {
                 self.anim.loading.start(Instant::now());
-                if let Some(bounds) = self.current_viewport_bounds()
-                    && let Some(pool) = &mut self.pool
-                {
-                    match pool.ensure_tab(
-                        tab_id,
-                        &url,
-                        bounds,
-                        self.config.effective_web_color_scheme(),
-                        true,
-                    ) {
-                        Ok(_) => {
-                            self.active_tab_mut().memory_state = TabMemoryState::Active;
-                        }
-                        Err(err) => {
-                            error!(?err, %url, "Failed to navigate WebView2 tab");
-                        }
-                    }
+                self.load_errors.remove(&tab_id);
+                if let Some(bounds) = self.current_viewport_bounds() {
+                    self.load_page(tab_id, &url, bounds, true);
                 }
                 self.sync_active_webview();
                 self.persist_session();
@@ -4649,9 +4935,7 @@ impl BrowserApp {
             }
             PageTarget::Internal(page) => {
                 self.anim.loading.reset();
-                if let Some(pool) = &mut self.pool {
-                    pool.discard(tab_id);
-                }
+                self.unload_page(tab_id);
                 self.active_tab_mut().memory_state = TabMemoryState::Discarded;
                 self.sync_active_webview();
                 self.persist_session();
@@ -4908,29 +5192,18 @@ impl BrowserApp {
         self.sync_titlebar_hit_test();
         if self.active_ext_popup.is_some() && !self.palette.is_open {
             if let Some(bounds) = self.current_viewport_bounds()
-                && let Some(ctrl) = self.ext_popup_controller.borrow().as_ref()
+                && let Some(ctrl) = self.ext_popup_surface.borrow().as_ref()
             {
-                let rect = RECT {
-                    left: bounds.x,
-                    top: bounds.y,
-                    right: bounds.x + bounds.width as i32,
-                    bottom: bounds.y + bounds.height as i32,
-                };
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+                ctrl.set_rect(rect_of(bounds));
             }
             return;
         }
         if self.glance.is_open() && !self.palette.is_open {
-            if let Some(bounds) = self.current_viewport_bounds()
-                && let Some(ctrl) = self.glance_controller.borrow().as_ref()
-            {
-                let rect = RECT {
-                    left: bounds.x,
-                    top: bounds.y,
-                    right: bounds.x + bounds.width as i32,
-                    bottom: bounds.y + bounds.height as i32,
-                };
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+            if let (Some(pool), Some(bounds)) = (&self.pool, self.current_viewport_bounds()) {
+                pool.show_glance(self.glance_error().is_none().then_some(bounds));
+                if let Some(ctrl) = self.glance_surface.borrow().as_ref() {
+                    ctrl.set_rect(rect_of(bounds));
+                }
             }
             return;
         }
@@ -4941,55 +5214,48 @@ impl BrowserApp {
             if let (Some(pool), Some(bounds)) = (&self.pool, self.current_viewport_bounds()) {
                 let (p_bounds, s_bounds) =
                     split_bounds_pair(bounds, split.orientation, split.ratio);
-                let p_web = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == split.primary)
-                    .is_some_and(|t| t.target.is_web() && !t.crashed);
-                let s_web = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == split.secondary)
-                    .is_some_and(|t| t.target.is_web() && !t.crashed);
+                let pane = |id, bounds| self.shows_web_content(id).then_some((id, bounds));
                 let (p_ctrl, s_ctrl) = pool.show_split(
-                    p_web.then_some((split.primary, p_bounds)),
-                    s_web.then_some((split.secondary, s_bounds)),
+                    pane(split.primary, p_bounds),
+                    pane(split.secondary, s_bounds),
                 );
-                *self.active_controller.borrow_mut() = p_ctrl;
-                *self.secondary_controller.borrow_mut() = s_ctrl;
+                *self.active_surface.borrow_mut() = p_ctrl;
+                *self.secondary_surface.borrow_mut() = s_ctrl;
                 *self.split_layout_shared.borrow_mut() = Some((split.orientation, split.ratio));
                 return;
             }
         } else {
-            *self.secondary_controller.borrow_mut() = None;
+            *self.secondary_surface.borrow_mut() = None;
             *self.split_layout_shared.borrow_mut() = None;
         }
 
-        // Keep WebView2 LIVE and visible while docked side panels are open.
-        // Hide WebView2 for the centered `Ctrl+K` Command Palette, Internal pages, or crashed tab recovery.
-        let show_web = !self.palette.is_open
-            && self.active_tab().target.is_web()
-            && !self.active_tab().crashed;
+        // Web content stays visible while docked side panels are open. It is hidden for the
+        // centered `Ctrl+K` Command Palette and for pages the browser draws itself.
         let active_id = self.active_tab().id;
+        let show_web = !self.palette.is_open && self.shows_web_content(active_id);
 
         if !show_web {
             if let Some(pool) = &self.pool {
                 pool.hide_all();
             }
-            *self.active_controller.borrow_mut() = None;
+            *self.active_surface.borrow_mut() = None;
             return;
         }
 
         if let (Some(pool), Some(bounds)) = (&self.pool, self.current_viewport_bounds()) {
-            let controller = pool.show_only(Some(active_id), bounds);
+            let controller = pool.show_only(active_id, bounds);
             if controller.is_some() {
                 self.active_tab_mut().memory_state = TabMemoryState::Active;
             }
-            *self.active_controller.borrow_mut() = controller;
+            *self.active_surface.borrow_mut() = controller;
         }
     }
 
     fn sync_titlebar_hit_test(&self) {
+        web::set_edge_policy(EdgePolicy {
+            fullscreen: self.is_fullscreen,
+            compact_chrome_hidden: self.is_compact_chrome_hidden(),
+        });
         update_titlebar_metrics(self.current_metrics());
     }
 
@@ -5024,50 +5290,50 @@ impl BrowserApp {
             error!(?err, "Failed to install Win32 frameless subclass");
         }
 
-        let resize_ctrl = Rc::clone(&self.active_controller);
-        let resize_sec = Rc::clone(&self.secondary_controller);
-        let resize_glance = Rc::clone(&self.glance_controller);
-        let resize_ext = Rc::clone(&self.ext_popup_controller);
+        let resize_ctrl = Rc::clone(&self.active_surface);
+        let resize_sec = Rc::clone(&self.secondary_surface);
+        let resize_glance = Rc::clone(&self.glance_surface);
+        let resize_ext = Rc::clone(&self.ext_popup_surface);
         let resize_split = Rc::clone(&self.split_layout_shared);
         set_resize_callback(Box::new(move |new_geom| {
             let rect = new_geom.viewport_rect();
             if let Some(ctrl) = resize_ext.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+                ctrl.set_rect(rect);
                 return;
             }
             if let Some(ctrl) = resize_glance.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+                ctrl.set_rect(rect);
                 return;
             }
             if let Some((orient, ratio)) = *resize_split.borrow() {
                 let (p_rect, s_rect) = compute_split_rects(rect, orient, ratio);
                 if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
-                    WebView2Engine::apply_controller_viewport(ctrl, p_rect, false);
+                    ctrl.set_rect(p_rect);
                 }
                 if let Some(ctrl) = resize_sec.borrow().as_ref() {
-                    WebView2Engine::apply_controller_viewport(ctrl, s_rect, false);
+                    ctrl.set_rect(s_rect);
                 }
             } else if let Some(ctrl) = resize_ctrl.borrow().as_ref() {
-                WebView2Engine::apply_controller_viewport(ctrl, rect, false);
+                ctrl.set_rect(rect);
             }
         }));
 
-        let move_ctrl = Rc::clone(&self.active_controller);
-        let move_sec = Rc::clone(&self.secondary_controller);
-        let move_glance = Rc::clone(&self.glance_controller);
-        let move_ext = Rc::clone(&self.ext_popup_controller);
+        let move_ctrl = Rc::clone(&self.active_surface);
+        let move_sec = Rc::clone(&self.secondary_surface);
+        let move_glance = Rc::clone(&self.glance_surface);
+        let move_ext = Rc::clone(&self.ext_popup_surface);
         set_move_callback(Box::new(move || {
             if let Some(ctrl) = move_ext.borrow().as_ref() {
-                WebView2Engine::notify_parent_moved(ctrl);
+                ctrl.parent_moved();
             }
             if let Some(ctrl) = move_glance.borrow().as_ref() {
-                WebView2Engine::notify_parent_moved(ctrl);
+                ctrl.parent_moved();
             }
             if let Some(ctrl) = move_ctrl.borrow().as_ref() {
-                WebView2Engine::notify_parent_moved(ctrl);
+                ctrl.parent_moved();
             }
             if let Some(ctrl) = move_sec.borrow().as_ref() {
-                WebView2Engine::notify_parent_moved(ctrl);
+                ctrl.parent_moved();
             }
         }));
 
@@ -5076,32 +5342,7 @@ impl BrowserApp {
             let _ = edge_tx.unbounded_send(hovered);
         }));
 
-        let user_data_dir = if let Some(tmp) = &self.private_temp_dir {
-            tmp.clone()
-        } else {
-            self.storage
-                .as_ref()
-                .map_or_else(std::env::temp_dir, |p| p.webview2_data.clone())
-        };
-
-        let tx = self.event_tx.clone();
-        let on_event = Arc::new(move |evt: TabEngineEvent| {
-            let _ = tx.unbounded_send(evt);
-        });
-
-        let mut pool = WebView2Pool::new(
-            hwnd,
-            user_data_dir,
-            true,
-            self.config.effective_renderer_limit_for_hardware(
-                self.hardware.total_ram_mb,
-                self.hardware.logical_cores,
-            ),
-            eco,
-            self.in_private,
-            Arc::clone(&self.adblock),
-            on_event,
-        );
+        let mut pool = self.create_web_host(hwnd);
         let startup_exts: Vec<(String, PathBuf)> =
             filter_extensions_for_mode(&self.extensions, self.in_private)
                 .into_iter()
@@ -5114,18 +5355,18 @@ impl BrowserApp {
         info!(
             layout = ?self.config.layout,
             restored_tabs = self.tabs.len(),
-            "Initialized Velo with dual layout, SQLite WAL, AdblockEngine, and lazy WebView2Pool"
+            engine = ?launch_engine(),
+            "Initialized Velo window; web engines start with the first web page"
         );
 
         let cli_multi_launch = LAUNCH_OPTIONS
             .get()
             .is_some_and(|o| o.initial_urls.len() > 1);
         if let Some(bounds) = self.current_viewport_bounds() {
-            let color_scheme = self.config.effective_web_color_scheme();
             if cli_multi_launch {
                 // When multiple URLs are explicitly passed on the CLI (e.g. multi-tab load or
-                // benchmarks), load each tab into the shared WebView2 pool so peak memory and
-                // real TrySuspend / Hard Discard reclamation are genuinely exercised.
+                // benchmarks), load every tab so peak memory and real suspend / discard
+                // reclamation are genuinely exercised.
                 let active_idx = self.active_index;
                 let targets: Vec<(usize, TabId, String)> = self
                     .tabs
@@ -5136,34 +5377,18 @@ impl BrowserApp {
                         PageTarget::Internal(_) => None,
                     })
                     .collect();
-                if let Some(pool) = &mut self.pool {
-                    for (idx, tid, url) in targets {
-                        let visible = idx == active_idx;
-                        if visible {
-                            self.anim.loading.start(Instant::now());
-                        }
-                        if pool
-                            .ensure_tab(tid, &url, bounds, color_scheme, visible)
-                            .is_ok()
-                        {
-                            self.tabs[idx].memory_state = TabMemoryState::Active;
-                        }
+                for (idx, tid, url) in targets {
+                    let visible = idx == active_idx;
+                    if visible {
+                        self.anim.loading.start(Instant::now());
                     }
+                    self.load_page(tid, &url, bounds, visible);
                 }
                 self.sync_active_webview();
             } else if let PageTarget::Web(url) = self.active_tab().target.clone() {
                 let active_id = self.active_tab().id;
-                if let Some(pool) = &mut self.pool {
-                    self.anim.loading.start(Instant::now());
-                    match pool.ensure_tab(active_id, &url, bounds, color_scheme, false) {
-                        Ok(_) => {
-                            self.active_tab_mut().memory_state = TabMemoryState::Active;
-                        }
-                        Err(err) => {
-                            error!(?err, %url, "Failed to initialize startup WebView2 tab");
-                        }
-                    }
-                }
+                self.anim.loading.start(Instant::now());
+                self.load_page(active_id, &url, bounds, false);
                 self.sync_active_webview();
             }
         }
@@ -5376,6 +5601,38 @@ fn map_iced_key_event(key: &Key, modifiers: Modifiers) -> Option<Message> {
     None
 }
 
+/// Input for the focused page: keys the browser itself has no use for.
+fn page_key_event(key: &Key, modifiers: Modifiers, input: Option<&str>) -> Option<Message> {
+    if modifiers.control() && !modifiers.alt() {
+        let paste = matches!(key, Key::Character(ch) if ch.eq_ignore_ascii_case("v"));
+        return paste.then_some(Message::ReadClipboardForPage);
+    }
+    // Ctrl+Alt is AltGr, which types characters such as `@` on many keyboards.
+    if modifiers.alt() && !modifiers.control() {
+        return None;
+    }
+    if let Some(input) = input
+        && !input.is_empty()
+        && !input.chars().any(char::is_control)
+    {
+        return Some(Message::PageText(input.to_owned()));
+    }
+    let Key::Named(named) = key else { return None };
+    Some(Message::PageKey(match named {
+        Named::ArrowLeft => "ArrowLeft",
+        Named::ArrowRight => "ArrowRight",
+        Named::PageUp => "PageUp",
+        Named::PageDown => "PageDown",
+        Named::Home => "Home",
+        Named::End => "End",
+        Named::Backspace => "Backspace",
+        Named::Delete => "Delete",
+        Named::Enter => "Enter",
+        Named::Tab => "Tab",
+        _ => return None,
+    }))
+}
+
 fn compute_split_rects(rect: RECT, orientation: SplitOrientation, ratio: f32) -> (RECT, RECT) {
     let clamped = ratio.clamp(0.25, 0.75);
     let gap = 2;
@@ -5422,27 +5679,8 @@ fn split_bounds_pair(
     orientation: SplitOrientation,
     ratio: f32,
 ) -> (ViewportBounds, ViewportBounds) {
-    let rect = RECT {
-        left: bounds.x,
-        top: bounds.y,
-        right: bounds.x + bounds.width as i32,
-        bottom: bounds.y + bounds.height as i32,
-    };
-    let (p, s) = compute_split_rects(rect, orientation, ratio);
-    (
-        ViewportBounds::new(
-            p.left,
-            p.top,
-            (p.right - p.left).max(0) as u32,
-            (p.bottom - p.top).max(0) as u32,
-        ),
-        ViewportBounds::new(
-            s.left,
-            s.top,
-            (s.right - s.left).max(0) as u32,
-            (s.bottom - s.top).max(0) as u32,
-        ),
-    )
+    let (p, s) = compute_split_rects(rect_of(bounds), orientation, ratio);
+    (bounds_of(p), bounds_of(s))
 }
 
 fn update_progress_stream() -> impl Stream<Item = u8> {

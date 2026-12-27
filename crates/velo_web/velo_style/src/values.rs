@@ -48,6 +48,39 @@ impl Default for LengthContext {
     }
 }
 
+/// Splits a property value at top-level whitespace, keeping `rgba(...)` intact.
+#[must_use]
+pub fn split_value_tokens(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut paren = 0_u32;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                paren += 1;
+            }
+            ')' => paren = paren.saturating_sub(1),
+            c if c.is_ascii_whitespace() && paren == 0 => {
+                if let Some(s) = start.take() {
+                    out.push(&raw[s..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        out.push(&raw[s..]);
+    }
+    out
+}
+
 /// Errors produced when expanding CSS `var(...)` expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarError {
@@ -202,6 +235,10 @@ pub fn parse_color(raw: &str, current_color: Option<Rgba>) -> Option<Rgba> {
     }
     if let Some(inner) = strip_func(&lower, "hsl").or_else(|| strip_func(&lower, "hsla")) {
         return parse_hsl_func(inner);
+    }
+    // Pages are painted on a light canvas, so the light half applies.
+    if let Some(inner) = strip_func(&lower, "light-dark") {
+        return parse_color(inner.split(',').next()?, current_color);
     }
     parse_basic_named_color(&lower)
 }

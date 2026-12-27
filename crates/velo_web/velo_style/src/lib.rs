@@ -6,6 +6,7 @@
 pub mod cascade;
 pub mod selector;
 pub mod syntax;
+mod user_agent;
 pub mod values;
 
 pub use cascade::{
@@ -21,8 +22,10 @@ pub use syntax::{
     CssToken, Declaration, FontFaceRule, Rule, StyleRule, Stylesheet, parse_declaration_list,
     parse_stylesheet, tokenize,
 };
+pub use user_agent::user_agent_stylesheet;
 pub use values::{
     LengthContext, Rgba, VarError, eval_length_px, parse_color, resolve_var_expression,
+    split_value_tokens,
 };
 
 /// Computes cascaded styles for an entire `Document` from author stylesheets.
@@ -90,6 +93,50 @@ mod tests {
         assert_eq!(is_sel.specificity, Specificity(1, 0, 1));
         assert_eq!(not_sel.specificity, Specificity(1, 0, 1));
         assert_eq!(before.specificity, Specificity(0, 0, 2));
+    }
+
+    #[test]
+    fn common_state_and_position_pseudo_classes_match() {
+        let parsed = parse_html(
+            "<ul><li>1<li>2<li>3</ul><a href='/x'>link</a><a>plain</a>\
+             <input type=checkbox checked><input type=text disabled><button>ok</button>",
+        );
+        let doc = &parsed.document;
+        let count = |raw: &str| {
+            let selector = parse_selector(raw).expect(raw);
+            let states = std::collections::HashMap::<_, ElementState>::new();
+            ["html", "li", "a", "input", "button"]
+                .iter()
+                .flat_map(|tag| doc.find_all_tags(doc.root, tag))
+                .filter(|&node| {
+                    matches_selector(
+                        doc,
+                        node,
+                        &selector,
+                        AncestorBloom::empty(),
+                        &states,
+                        ShadowContext::default(),
+                    )
+                })
+                .count()
+        };
+        for (selector, expected) in [
+            (":root", 1),
+            ("a:link", 1),
+            ("a:any-link:not(:visited)", 1),
+            ("a:visited", 0),
+            ("input:checked", 1),
+            ("input:disabled", 1),
+            ("input:enabled", 1),
+            ("button:enabled", 1),
+            ("li:nth-last-child(1)", 1),
+            ("li:nth-of-type(odd)", 2),
+            ("a:first-of-type", 1),
+            ("a:last-of-type", 1),
+            ("li:only-child", 0),
+        ] {
+            assert_eq!(count(selector), expected, "{selector}");
+        }
     }
 
     #[test]

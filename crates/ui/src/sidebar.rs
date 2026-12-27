@@ -8,6 +8,7 @@
 use crate::anim::{UiAnimations, lerp, lerp_color, with_alpha};
 use crate::app::Message;
 use crate::icons::{self, Icon};
+use crate::overlays;
 use crate::theme::{
     FONT_MONO, FONT_SANS, GeistPalette, RADIUS, box_style, hairline_style, icon_button_style,
     input_style, tab_button_style, tab_close_button_style,
@@ -43,6 +44,8 @@ pub struct SidebarProps<'a> {
     pub adblock_active_here: bool,
     pub blocked_count: u64,
     pub zoom_percent: u16,
+    /// The site runs in WebView2 because it needs DRM.
+    pub drm_active: bool,
     pub active_downloads: usize,
     pub menu_open: bool,
     pub in_private: bool,
@@ -128,6 +131,7 @@ fn expanded_sidebar<'a>(props: &SidebarProps<'a>) -> Element<'a, Message> {
         props.adblock_active_here,
         props.blocked_count,
         props.zoom_percent,
+        props.drm_active,
     );
 
     // 3. Zen Essentials Grid (shared across ALL Workspaces; strictly lazy-loaded on click)
@@ -731,6 +735,7 @@ fn sidebar_omnibox<'a>(
     adblock_active_here: bool,
     blocked_count: u64,
     zoom_percent: u16,
+    drm_active: bool,
 ) -> Element<'a, Message> {
     if focused {
         let border_col = lerp_color(
@@ -877,6 +882,9 @@ fn sidebar_omnibox<'a>(
             .on_press(Message::ZoomReset)
             .style(move |_, status| icon_button_style(palette, status)),
         );
+    }
+    if drm_active {
+        omni_row = omni_row.push(overlays::drm_badge(palette));
     }
     omni_row = omni_row.push(shield_badge).push(star_btn);
 

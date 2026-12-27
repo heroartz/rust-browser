@@ -173,6 +173,18 @@ impl SearchEngine {
             Self::Custom(template) => template.replace("{q}", &encoded),
         }
     }
+
+    /// The engine whose result page velo-web can draw. Google and the regular DuckDuckGo
+    /// page build their results with scripts velo-web cannot run yet and would stay blank.
+    #[must_use]
+    pub fn for_velo_web(&self) -> Self {
+        match self {
+            Self::Google | Self::DuckDuckGo => {
+                Self::Custom(String::from("https://html.duckduckgo.com/html/?q={q}"))
+            }
+            Self::Kagi | Self::Custom(_) => self.clone(),
+        }
+    }
 }
 
 /// Minimal percent-encoding for omnibox search queries.
@@ -354,6 +366,12 @@ mod tests {
     fn encodes_search_queries() {
         let url = SearchEngine::Google.search_url("rust webview2 & dwm");
         assert_eq!(url, "https://www.google.com/search?q=rust+webview2+%26+dwm");
+        assert_eq!(
+            SearchEngine::Google.for_velo_web().search_url("a b"),
+            "https://html.duckduckgo.com/html/?q=a+b"
+        );
+        let custom = SearchEngine::Custom(String::from("https://s.test/?q={q}"));
+        assert_eq!(custom.for_velo_web(), custom);
     }
 
     #[test]

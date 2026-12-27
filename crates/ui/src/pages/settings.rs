@@ -17,6 +17,7 @@ use velo_core::{
     PerformanceProfile, SavedAccount, SearchEngine, StartupBehavior, ThemeMode, UpdateReleaseInfo,
     WebThemePreference,
 };
+use velo_engine::EngineBackendKind;
 use velo_win_platform::memory::MemorySnapshot;
 use velo_win_platform::system::SystemHardwareProfile;
 
@@ -168,10 +169,12 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
             ctx.update_installing,
             ctx.update_status_text,
             ctx.available_update,
+            ctx.engine,
+            ctx.engine_choice,
         ),
         SettingsSection::Appearance => appearance_panel(palette, config),
         SettingsSection::Tabs => tabs_panel(palette, config),
-        SettingsSection::Search => search_panel(palette, config),
+        SettingsSection::Search => search_panel(palette, config, ctx.engine),
         SettingsSection::Import => import_panel(
             palette,
             ctx.detected_profiles,
@@ -236,6 +239,14 @@ pub fn view<'a>(ctx: &InternalPageContext<'a>) -> Element<'a, Message> {
         .into()
 }
 
+/// Engine name as shown on the settings and about pages.
+pub const fn engine_name(engine: EngineBackendKind) -> &'static str {
+    match engine {
+        EngineBackendKind::VeloNative => "velo-web",
+        EngineBackendKind::WebView2DrmFallback => "WebView2",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn general_panel<'a>(
     palette: GeistPalette,
@@ -248,6 +259,8 @@ fn general_panel<'a>(
     update_installing: bool,
     update_status_text: Option<&'a str>,
     available_update: Option<&'a UpdateReleaseInfo>,
+    engine: EngineBackendKind,
+    engine_choice: EngineBackendKind,
 ) -> Element<'a, Message> {
     let mode_tag = if eco_active { "Eco Mode" } else { "Standard" };
     let banner = grouped_card(
@@ -255,7 +268,8 @@ fn general_panel<'a>(
             row![
                 icons::view(Icon::Cpu, 16.0, palette.accent_blue),
                 text(format!(
-                    "Velo + WebView2 · {} MB Total · {} ({} GB RAM, {} threads)",
+                    "Velo + {} · {} MB Total · {} ({} GB RAM, {} threads)",
+                    engine_name(engine),
                     memory.total_megabytes(),
                     mode_tag,
                     hardware.total_ram_mb / 1024,
@@ -265,12 +279,6 @@ fn general_panel<'a>(
                 .font(FONT_SANS)
                 .color(palette.text_primary)
                 .width(Length::Fill),
-                option_pill(
-                    "Use velo-native on restart",
-                    false,
-                    Message::SelectNativeEngine,
-                    palette
-                ),
                 option_pill(
                     "Import from Chrome",
                     true,
@@ -286,8 +294,32 @@ fn general_panel<'a>(
         palette,
     );
 
+    let engine_pill = |choice| {
+        option_pill(
+            engine_name(choice),
+            engine_choice == choice,
+            Message::SelectEngine(choice),
+            palette,
+        )
+    };
     let startup_card = grouped_card(
         vec![
+            stacked_setting_row(
+                "Web Engine",
+                Some(if engine_choice == engine {
+                    "velo-web is Velo's own engine and still experimental. It opens WebView2 only for sites that need DRM"
+                } else {
+                    "Restart Velo to switch the engine"
+                }),
+                row![
+                    engine_pill(EngineBackendKind::VeloNative),
+                    engine_pill(EngineBackendKind::WebView2DrmFallback),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                palette,
+            ),
             stacked_setting_row(
                 "Performance Profile",
                 Some(
@@ -614,7 +646,7 @@ fn tabs_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message>
         vec![
             stacked_setting_row(
                 "Stage 1 · SoftSleep (TrySuspend)",
-                Some("Puts idle tabs into low memory target + WebView2 TrySuspend"),
+                Some("Pauses idle tabs and drops their rendered frames"),
                 row![
                     option_pill(
                         "1m",
@@ -647,7 +679,7 @@ fn tabs_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message>
                 palette,
             ),
             stacked_setting_row(
-                "Stage 2 · Hard Discard (0 MB WebView2)",
+                "Stage 2 · Hard Discard (page unloaded)",
                 Some("Calls Controller::Close() on idle tabs until clicked"),
                 row![
                     option_pill("5m", discard_mins == 5, Message::SetDiscardMins(5), palette),
@@ -688,11 +720,22 @@ fn tabs_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message>
     .into()
 }
 
-fn search_panel(palette: GeistPalette, config: &AppConfig) -> Element<'_, Message> {
+fn search_panel(
+    palette: GeistPalette,
+    config: &AppConfig,
+    engine: EngineBackendKind,
+) -> Element<'_, Message> {
+    let hint = if engine == EngineBackendKind::VeloNative
+        && config.search_engine.for_velo_web() != config.search_engine
+    {
+        "velo-web cannot draw this engine's results yet, so searches open DuckDuckGo's HTML page"
+    } else {
+        "Used for non-URL omnibox and Command Palette searches"
+    };
     let card = grouped_card(
         vec![setting_row(
             "Default Search Engine",
-            Some("Used for non-URL omnibox and Command Palette searches"),
+            Some(hint),
             row![
                 option_pill(
                     "Google",
@@ -892,10 +935,7 @@ fn memory_panel(
 
     column![
         section_title("Memory & Engine", palette),
-        subsection_label(
-            "Shared CoreWebView2Environment & Win32 Working Set",
-            palette
-        ),
+        subsection_label("Process Limits & Win32 Working Set", palette),
         card,
     ]
     .spacing(14)
@@ -971,7 +1011,9 @@ fn privacy_panel<'a>(
             ),
             setting_row(
                 "Clear Browsing Data",
-                Some("Clears history, saved session, downloads, and WebView2 cookies/cache"),
+                Some(
+                    "Clears history, saved session, downloads, cookies, and cache of both engines",
+                ),
                 option_pill(
                     "Clear Browsing Data",
                     false,
@@ -982,9 +1024,7 @@ fn privacy_panel<'a>(
             ),
             setting_row(
                 "Reset Browser",
-                Some(
-                    "Resets all settings, tabs, history, and WebView2 data to a clean first launch",
-                ),
+                Some("Resets all settings, tabs, history, and site data to a clean first launch"),
                 option_pill("Reset Browser", false, Message::ResetBrowser, palette),
                 palette,
             ),

@@ -4,6 +4,7 @@
 
 pub mod d2d;
 pub mod display_list;
+mod glyph;
 pub mod images;
 pub mod software;
 pub mod video;
@@ -12,6 +13,7 @@ pub use d2d::{D2DCompositor, D2DError};
 pub use display_list::{
     DamageTracker, DisplayList, PaintCommand, build_display_list, build_display_list_with_video,
 };
+pub use glyph::release_text_resources;
 pub use images::{DecodedImage, ImageCache, ImageDecodeError, decode_image};
 pub use software::{
     Framebuffer, rasterize_dirty_rects, rasterize_dirty_rects_with_video, rasterize_software,

@@ -14,6 +14,8 @@ pub mod timer;
 pub mod vault;
 
 use thiserror::Error;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 /// Errors returned by Windows platform operations.
 #[derive(Debug, Error)]
@@ -51,13 +53,28 @@ pub fn open_path_default(path: &std::path::Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// The current user's Downloads folder, wherever they moved it.
+#[must_use]
+pub fn downloads_dir() -> Option<std::path::PathBuf> {
+    // SAFETY: the returned string is copied, then freed once with the matching allocator.
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
+            .ok()
+            .and_then(|path| {
+                let copy = path.to_string().ok();
+                CoTaskMemFree(Some(path.0.cast()));
+                copy
+            })
+    };
+    known.map(std::path::PathBuf::from).or_else(|| {
+        std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads"))
+    })
+}
+
 /// Opens the current Windows user's Downloads folder in File Explorer.
 pub fn open_downloads_folder() -> std::io::Result<()> {
-    let downloads = std::env::var_os("USERPROFILE").map_or_else(std::env::temp_dir, |p| {
-        std::path::PathBuf::from(p).join("Downloads")
-    });
     std::process::Command::new("explorer.exe")
-        .arg(downloads)
+        .arg(downloads_dir().unwrap_or_else(std::env::temp_dir))
         .spawn()
         .map(|_| ())
 }

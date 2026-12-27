@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Velo — Fast Windows-native Rust + WebView2 desktop browser"
+description = "Velo — Windows desktop browser with the Rust velo-web engine and optional WebView2"
 
 [[bin]]
 name = "velo"

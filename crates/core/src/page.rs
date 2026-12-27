@@ -45,11 +45,22 @@ impl InternalPage {
         }
     }
 
-    /// Parses a `velo://` or `app://` internal URL (case-insensitive).
+    /// Parses an internal URL (`velo://`, `app://`, `about:`), case-insensitively.
+    ///
+    /// Every `velo://` and `about:` address resolves to a page, so a mistyped one opens the
+    /// new tab page instead of reaching the network or a search engine.
     #[must_use]
     pub fn from_url(input: &str) -> Option<Self> {
         let normalized = input.trim().trim_end_matches('/').to_ascii_lowercase();
-        match normalized.as_str() {
+        if let Some(page) = Self::from_normalized(&normalized) {
+            return Some(page);
+        }
+        (normalized.starts_with("velo:") || normalized.starts_with("about:"))
+            .then_some(Self::NewTab)
+    }
+
+    fn from_normalized(normalized: &str) -> Option<Self> {
+        match normalized {
             "velo://newtab" | "app://newtab" => Some(Self::NewTab),
             "velo://history" | "app://history" | "chrome://history" => Some(Self::History),
             "velo://bookmarks" | "app://bookmarks" | "chrome://bookmarks" => Some(Self::Bookmarks),
@@ -58,7 +69,7 @@ impl InternalPage {
                 Some(Self::Extensions)
             }
             "velo://settings" | "app://settings" | "chrome://settings" => Some(Self::Settings),
-            "velo://about" | "app://about" => Some(Self::About),
+            "velo://about" | "app://about" | "about:velo" => Some(Self::About),
             _ => None,
         }
     }
@@ -165,7 +176,7 @@ fn is_localhost_or_ipv4(lower: &str) -> bool {
 }
 
 fn looks_like_domain(lower: &str) -> bool {
-    let host_port = lower.split('/').next().unwrap_or(lower);
+    let host_port = lower.split(['/', '?', '#']).next().unwrap_or(lower);
     let (host, port_part) = match host_port.split_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (host_port, None),
@@ -290,6 +301,48 @@ mod tests {
             resolve_input("velo://about", &se),
             PageTarget::Internal(InternalPage::About)
         );
+    }
+
+    #[test]
+    fn velo_and_about_addresses_never_become_web_targets() {
+        let se = SearchEngine::Google;
+        for (input, page) in [
+            ("velo://newtab", InternalPage::NewTab),
+            ("velo://settings", InternalPage::Settings),
+            ("velo://history", InternalPage::History),
+            ("velo://bookmarks", InternalPage::Bookmarks),
+            ("velo://downloads", InternalPage::Downloads),
+            ("velo://extensions", InternalPage::Extensions),
+            ("velo://about", InternalPage::About),
+            ("about:blank", InternalPage::NewTab),
+            ("ABOUT:BLANK", InternalPage::NewTab),
+            ("velo://no-such-page", InternalPage::NewTab),
+        ] {
+            assert_eq!(
+                resolve_input(input, &se),
+                PageTarget::Internal(page),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_domains_get_https_and_other_text_becomes_a_search() {
+        let se = SearchEngine::Google;
+        for (input, url) in [
+            ("example.com", "https://example.com"),
+            ("example.com?q=1", "https://example.com?q=1"),
+            ("sub.example.co.uk/a#b", "https://sub.example.co.uk/a#b"),
+        ] {
+            assert_eq!(resolve_input(input, &se), PageTarget::Web(url.to_owned()));
+        }
+        for input in ["rust", "hava durumu", "what is 3.14", "about time"] {
+            assert_eq!(
+                resolve_input(input, &se),
+                PageTarget::Web(se.search_url(input)),
+                "{input}"
+            );
+        }
     }
 
     #[test]

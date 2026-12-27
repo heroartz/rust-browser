@@ -25,6 +25,10 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
     THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
 };
+use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetThreadDpiAwarenessContext, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
 use windows_core::{HSTRING, PCWSTR};
 
@@ -286,6 +290,22 @@ pub fn sanitize_crash_text(raw: &str) -> String {
         format!("{}...", &joined[..1024])
     } else {
         joined
+    }
+}
+
+/// Makes the process per-monitor DPI aware (v2), so Windows never scales its windows and
+/// client sizes are physical pixels. Returns whether that mode is active.
+#[must_use]
+pub fn enable_per_monitor_dpi() -> bool {
+    // SAFETY: plain process and thread settings, called before the first window exists.
+    unsafe {
+        // Fails when a manifest already set it; the check below covers both cases.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+        .as_bool()
     }
 }
 

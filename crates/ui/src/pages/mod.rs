@@ -4,6 +4,7 @@
 pub mod about;
 pub mod bookmarks;
 pub mod downloads;
+pub mod error;
 pub mod extensions;
 pub mod history;
 pub mod newtab;
@@ -19,6 +20,7 @@ use velo_core::{
     AppConfig, Bookmark, DetectedBrowserProfile, DownloadRecord, ExtensionRecord, HistoryEntry,
     ImportOptions, ImportReport, ImportedEmail, InternalPage, SavedAccount, UpdateReleaseInfo,
 };
+use velo_engine::EngineBackendKind;
 use velo_win_platform::memory::MemorySnapshot;
 use velo_win_platform::system::SystemHardwareProfile;
 
@@ -50,6 +52,10 @@ pub struct InternalPageContext<'a> {
     pub db_path_display: &'a str,
     pub memory: MemorySnapshot,
     pub live_webviews: usize,
+    /// Engine this window runs.
+    pub engine: EngineBackendKind,
+    /// Engine the next start will use.
+    pub engine_choice: EngineBackendKind,
     pub total_tabs: usize,
     pub detected_profiles: &'a [DetectedBrowserProfile],
     pub selected_profile_idx: usize,
@@ -123,6 +129,7 @@ pub fn view<'a>(page: InternalPage, ctx: &InternalPageContext<'a>) -> Element<'a
         InternalPage::About => about::view(
             ctx.palette,
             ctx.memory,
+            ctx.engine,
             ctx.live_webviews,
             ctx.total_tabs,
             ctx.blocked_count,
