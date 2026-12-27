@@ -27,6 +27,7 @@ Velo opens its full desktop UI again, and **velo-web** now draws the pages insid
 - velo-web draws real text and lays out inline content, floats, tables, column flexboxes and grid templates. It also supports more CSS selectors.
 - Closing a tab no longer risks ending the browser while text resources are released. A crash while drawing a page stays inside its tab.
 - One press of Escape closes the command palette.
+- The memory badge no longer counts WebView2 processes that have already exited.
 - Clippy on Rust 1.101 passes, which had stopped the v2.5.0 release build.
 
 ### Known limits of velo-web
