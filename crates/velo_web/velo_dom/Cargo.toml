@@ -1,0 +1,14 @@
+[package]
+name = "velo-dom"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web arena DOM, Atom interner, WHATWG HTML5 tokenizer/tree-builder, Shadow DOM v1, Custom Elements v1"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "velo-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web Automated Test262 Runner, Pixel-Diff Harness, and Standard SPA Conformance Profiles"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+velo-dom.workspace = true
+velo-engine.workspace = true
+velo-js = { path = "../velo_js" }
+velo-layout.workspace = true
+velo-media = { path = "../velo_media" }
+velo-net = { path = "../velo_net" }
+velo-paint = { path = "../velo_paint" }
+velo-runtime = { path = "../velo_runtime" }
+velo-security = { path = "../velo_security" }
+velo-style = { path = "../velo_style" }
+velo-wasm = { path = "../velo_wasm" }
+velo-webapi = { path = "../velo_webapi" }
+
+[lints]
+workspace = true

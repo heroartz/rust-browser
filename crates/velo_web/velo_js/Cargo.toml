@@ -1,0 +1,23 @@
+[package]
+name = "velo-js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web ECMAScript Bytecode Engine (PIC, x86_64 Baseline JIT, Promises/async-await, Event Loop, ESM, Proxy/Reflect, WebIDL DOM)"
+
+[dependencies]
+regex = "1"
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-ident = "1"
+velo-dom.workspace = true
+velo-layout = { path = "../velo_layout" }
+velo-style = { path = "../velo_style" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "velo-webapi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web Platform APIs: Fetch/Streams, URL/History, IndexedDB (SQLite WAL), WebCrypto, WebSocket/SSE, Workers, Channels"
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+cbc.workspace = true
+png = "0.17"
+ring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+velo-dom.workspace = true
+velo-js = { path = "../velo_js" }
+velo-media = { path = "../velo_media" }
+velo-net = { path = "../velo_net" }
+velo-style = { path = "../velo_style" }
+velo-wasm = { path = "../velo_wasm" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+windows-core.workspace = true
+
+[lints]
+workspace = true

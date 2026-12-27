@@ -1,0 +1,27 @@
+[package]
+name = "velo-paint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web Retained Display List, Dirty-Rect Damage Tracking, Software Rasterizer, Direct2D GPU Path, Image Decoders, LRU Cache"
+
+[dependencies]
+image-webp = "0.2"
+png = "0.17"
+thiserror.workspace = true
+velo-dom.workspace = true
+velo-layout.workspace = true
+velo-style = { path = "../velo_style" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+] }
+windows-core.workspace = true
+zune-jpeg = "0.4"
+
+[lints]
+workspace = true

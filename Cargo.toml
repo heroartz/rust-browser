@@ -8,6 +8,18 @@ members = [
     "crates/storage",
     "crates/ui",
     "tools/velo-bench",
+    "crates/velo_web/velo_net",
+    "crates/velo_web/velo_dom",
+    "crates/velo_web/velo_style",
+    "crates/velo_web/velo_layout",
+    "crates/velo_web/velo_paint",
+    "crates/velo_web/velo_js",
+    "crates/velo_web/velo_wasm",
+    "crates/velo_web/velo_webapi",
+    "crates/velo_web/velo_media",
+    "crates/velo_web/velo_security",
+    "crates/velo_web/velo_runtime",
+    "crates/velo_web/velo_conformance",
 ]
 default-members = ["crates/ui"]
 
@@ -25,6 +37,10 @@ velo-win-platform = { path = "crates/win_platform" }
 velo-engine = { path = "crates/engine" }
 velo-adblock = { path = "crates/adblock" }
 velo-storage = { path = "crates/storage" }
+
+# Pure-Rust Velo-Web engine crates (added to workspace.dependencies as downstream crates depend on them)
+velo-dom = { path = "crates/velo_web/velo_dom" }
+velo-layout = { path = "crates/velo_web/velo_layout" }
 
 # Windows Native & Win32 / DWM / COM
 windows = { version = "0.62", features = [
@@ -67,13 +83,28 @@ iced = { version = "0.14", default-features = false, features = ["tiny-skia", "w
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 
-# Serialization, compression (already in Cargo.lock), errors & observability
+# Serialization, compression, crypto (already in Cargo.lock / local cache), errors & observability
+aes = "0.9"
+base64 = "0.22"
+brotli = "8"
+bytes = "1"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 flate2 = "1"
+h2 = "0.4"
+http = "1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features", "simd"] }
+webpki-roots = "0.26"
+zstd = "0.13"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

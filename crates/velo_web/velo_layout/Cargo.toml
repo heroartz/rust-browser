@@ -1,0 +1,17 @@
+[package]
+name = "velo-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web Flat-Tree Box Generation, BFC/IFC, Flexbox, CSS Grid, Table, Positioning, DirectWrite Shaping, Hit-Testing"
+
+[dependencies]
+velo-dom.workspace = true
+velo-style = { path = "../velo_style" }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectWrite"] }
+windows-core.workspace = true
+
+[lints]
+workspace = true

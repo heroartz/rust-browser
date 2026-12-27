@@ -482,4 +482,29 @@ impl WebView2Pool {
     pub fn live_count(&self) -> usize {
         self.instances.len()
     }
+
+    /// Returns `true` if a shared `ICoreWebView2Environment` is currently resident in memory.
+    #[must_use]
+    pub const fn has_shared_environment(&self) -> bool {
+        self.shared_env.is_some()
+    }
+
+    /// Releases the shared `ICoreWebView2Environment` reference and browser PID when zero
+    /// WebView2 controllers (tabs, glance, extension popups) remain open — guaranteeing
+    /// zero residual WebView2 RAM/process overhead after the last DRM tab exits.
+    pub fn release_environment_if_idle(&mut self) -> bool {
+        if self.instances.is_empty()
+            && self.glance_instance.is_none()
+            && self.extension_popup.is_none()
+            && self.shared_env.is_some()
+        {
+            self.shared_env = None;
+            self.browser_pid = None;
+            self.extensions_bootstrapped = false;
+            info!("Released idle ICoreWebView2Environment (zero residual WebView2 footprint)");
+            true
+        } else {
+            false
+        }
+    }
 }

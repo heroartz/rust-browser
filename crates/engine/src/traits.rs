@@ -96,6 +96,13 @@ pub enum EngineEvent {
     WebViewFocused,
     Shortcut(BrowserShortcut),
     Download(DownloadUpdate),
+    /// Emitted when a page requests an external proprietary DRM key system
+    /// (e.g. `com.widevine.alpha` or `com.microsoft.playready`) that is not handled locally.
+    DrmFallbackRequested {
+        origin: String,
+        url: String,
+        key_system: String,
+    },
 }
 
 /// Callback invoked on engine navigation, title updates, downloads, and accelerators.
@@ -138,12 +145,12 @@ pub struct EngineConfig {
     pub on_event: Option<EngineEventCallback>,
 }
 
-/// Errors produced by a `RenderEngine` backend.
+/// Errors produced by a `RenderEngine` backend (platform- and backend-agnostic).
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("parent window HWND is invalid or null")]
     InvalidParentHwnd,
-    #[error("WebView2 initialization failed: {0}")]
+    #[error("engine initialization failed: {0}")]
     InitFailed(String),
     #[error("navigation to `{url}` failed: {reason}")]
     NavigationFailed { url: String, reason: String },
@@ -151,15 +158,63 @@ pub enum EngineError {
     BoundsFailed(String),
     #[error("theme update failed: {0}")]
     ThemeFailed(String),
-    #[error("WebView2 COM operation `{operation}` failed: {source}")]
-    ComError {
+    #[error("network transport error: {0}")]
+    Transport(String),
+    #[error("render pipeline error: {0}")]
+    Render(String),
+    #[error("backend operation `{operation}` failed: {message}")]
+    Backend {
         operation: &'static str,
-        #[source]
-        source: windows_core::Error,
+        message: String,
     },
 }
 
+impl EngineError {
+    /// Constructs a backend-agnostic operation error from any displayable error value.
+    #[must_use]
+    pub fn backend(operation: &'static str, err: impl std::fmt::Display) -> Self {
+        Self::Backend {
+            operation,
+            message: err.to_string(),
+        }
+    }
+}
+
 pub type EngineResult<T> = Result<T, EngineError>;
+
+/// Pointer button identifier for `EngineInputSink`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Primary,
+    Secondary,
+    Middle,
+}
+
+/// Optional input routing contract for native engines receiving pointer/wheel/keyboard events.
+pub trait EngineInputSink {
+    fn on_pointer_move(&self, x: f32, y: f32) -> EngineResult<()>;
+    fn on_pointer_down(&self, x: f32, y: f32, button: MouseButton) -> EngineResult<()>;
+    fn on_pointer_up(&self, x: f32, y: f32, button: MouseButton) -> EngineResult<()>;
+    fn on_wheel(&self, delta_x: f32, delta_y: f32) -> EngineResult<()>;
+    fn on_key(&self, key: &str, pressed: bool) -> EngineResult<()>;
+}
+
+/// Lightweight serializable tab state preserved across zero-RAM hard discard & lazy restore.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TabRestoreSnapshot {
+    pub url: String,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub media_time_secs: Option<f64>,
+    pub history_urls: Vec<String>,
+    pub history_index: usize,
+}
+
+/// Optional state-preservation contract for hard-discard and lazy-restore cycles.
+pub trait EngineStateSnapshot {
+    fn capture_snapshot(&self) -> EngineResult<TabRestoreSnapshot>;
+    fn restore_snapshot(&self, snapshot: &TabRestoreSnapshot) -> EngineResult<()>;
+}
 
 /// Lightweight trait abstracting a single web viewport instance.
 pub trait RenderEngine {

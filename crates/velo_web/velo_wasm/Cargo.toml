@@ -1,0 +1,19 @@
+[package]
+name = "velo-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web WebAssembly 2.0 + SIMD128 + Bulk Memory + Reference Types + JS API Bridge"
+
+[dependencies]
+thiserror.workspace = true
+velo-js = { path = "../velo_js" }
+wasmparser.workspace = true
+
+[dev-dependencies]
+wat = "1.264"
+
+[lints]
+workspace = true

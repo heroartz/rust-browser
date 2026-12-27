@@ -4290,6 +4290,18 @@ impl BrowserApp {
             EngineEvent::Download(update) => {
                 self.handle_download_update(&update);
             }
+            EngineEvent::DrmFallbackRequested {
+                origin,
+                url,
+                key_system,
+            } => {
+                tracing::info!(
+                    origin = %origin,
+                    url = %url,
+                    key_system = %key_system,
+                    "External DRM fallback requested by native engine"
+                );
+            }
             EngineEvent::Shortcut(shortcut) => {
                 let msg = match shortcut {
                     BrowserShortcut::FocusAddressBar => Message::FocusAddressBar,

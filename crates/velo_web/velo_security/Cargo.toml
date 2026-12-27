@@ -1,0 +1,33 @@
+[package]
+name = "velo-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web Same-Origin Policy, Site Isolation, Windows AppContainer/JobObject Sandbox, Validated Shared-Memory & Named-Pipe IPC, SRI, Mixed Content"
+
+[dependencies]
+base64.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+velo-net = { path = "../velo_net" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+windows-core.workspace = true
+
+[lints]
+workspace = true

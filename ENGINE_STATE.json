@@ -1,0 +1,100 @@
+{
+  "project": "Velo Browser",
+  "engine": "velo-web",
+  "spec_document": "docs/VELO_ENGINE_SPEC.md",
+  "current_phase": "M6",
+  "completed_phases": [
+    "M0",
+    "M1",
+    "M2",
+    "M3",
+    "M4",
+    "M5"
+  ],
+  "phase_status": {
+    "M0": "done",
+    "M1": "done",
+    "M2": "done",
+    "M3": "done",
+    "M4": "done",
+    "M5": "done",
+    "M6": "pending"
+  },
+  "completed_tasks": [
+    "Inspected existing Velo v2.0.0 workspace crates and audited crates/engine/src/traits.rs",
+    "Authored original engineering specification in docs/VELO_ENGINE_SPEC.md",
+    "M0: Decoupled EngineError from windows_core::Error (platform-independent Backend/Transport/Render variants) and added EngineInputSink + EngineStateSnapshot traits in crates/engine/src/traits.rs without regressing WebView2",
+    "M1: Scaffolded 12-crate workspace layout under crates/velo_web/ with zero warnings",
+    "M1: Implemented and verified velo-net (4/4 tests: URL/Origin, Cookies RFC 6265bis, HTTP/1.1 gzip/brotli/chunked/redirects/Range-206/CORS/ETag-304/Adblock, TLS 1.3 + HTTP/2 ALPN h2)",
+    "M1: Implemented and verified velo-dom (30/30 tests: Arena Document/NodeId(u32), AtomInterner, compact core+numeric+pluggable EntityResolver, pull Tokenizer, DomBuilder with implied closures, foster placement, formatting re-opening, inert <template>, SVG/MathML namespaces, parse_fragment, innerHTML/outerHTML)",
+    "M2: Implemented and verified velo-style (13/13 tests: CSS Syntax L3 tokenizer & error-recovering parser with @media/@supports/@layer/@font-face, 64-bit AncestorBloom filter & bucketed RuleIndex, right-to-left Selectors L4 matching, Cascade L5 origin/@layer/!important inversion, CoW Arc<InheritedProps>, inherit/initial/unset, var() cycle detection & fallback, calc()/min()/max()/clamp(), compact color parser)",
+    "M2: Implemented and verified velo-layout (10/10 tests: flat arena BoxTree, BFC margin collapsing + box-sizing + aspect-ratio + floats/clear, IFC wrapping + white-space + text-overflow:ellipsis, Flexbox, CSS Grid fr/minmax/repeat/gap/grid-template-areas, Table + colspan, relative/absolute/fixed/sticky positioning, Windows DirectWrite shaper + deterministic fallback, stacking-context hit_test/element_from_point/get_bounding_client_rect)",
+    "M2: Implemented and verified velo-paint (4/4 tests: retained DisplayList, DamageTracker dirty-rect diffing, deterministic RGBA software rasterizer with rounded rects/borders/shadows/gradients/opacity/clip/images/text, Windows Direct2D GPU path, PNG/JPEG/WebP decoding, byte-bounded LRU ImageCache)",
+    "M2: Implemented and verified velo-runtime single-process VeloNativeEngine (1/1 end-to-end integration test: local HTTP HTML+CSS+Flex+Grid+PNG pixel verification, scroll offset repaint, hit_test link navigation to page 2, go_back/go_forward history, capture_snapshot/restore_snapshot)",
+    "M3: Implemented and verified velo-js core engine (10/10 tests: 64-bit NaN-boxed JsVal, StrPool interning, Hidden Classes ShapeTable + monomorphic PropCache IC, Mark-and-Sweep GC with WeakMap/WeakSet ephemeron pruning and cyclic garbage collection, unicode-ident lexer, Pratt/recursive-descent parser, bytecode compiler & stack VM, closures/upvalues, lexical arrow this, prototype chains & class/extends/super/static, destructuring/defaults/rest/spread, ?./??, try/catch/finally/throw, for..of, JSON, Map/Set/WeakMap/WeakSet, ArrayBuffer/Uint8Array/Int32Array/Float64Array, RegExp)",
+    "M3: Extended velo-js with Promises (then/catch/finally/all/race), suspendable async/await, queueMicrotask, Proxy/Reflect, Symbol (+ well-known symbols & custom [Symbol.iterator]), ES Modules (import/export with pluggable ModuleResolver & single-eval cache), HTML5 Event Loop (setTimeout/setInterval/microtask checkpoint/requestAnimationFrame), and WebIDL DOM bridge (EventTarget -> Node -> Element -> HTMLElement + Document + Event/CustomEvent, getElementById, querySelector/All, createElement, appendChild, remove, setAttribute/getAttribute, textContent, innerHTML, classList, style, addEventListener/removeEventListener/dispatchEvent, console) (15/15 tests passing)",
+    "M3: Wired <script> and <script type=\"module\"> execution via velo-js into velo-runtime with HTTP module resolution, click event dispatch, and automatic re-style/re-layout/repaint on DOM & inline style mutations (2/2 end-to-end tests passing)",
+    "M3: Implemented Shadow DOM v1 (attachShadow open/closed, Declarative Shadow DOM <template shadowrootmode>, named/default <slot> assignedNodes/assignedElements/slotchange, Flat Tree traversal, scoped shadow styles + :host/:host()/::slotted(), event retargeting & composedPath), Custom Elements v1 (customElements.define/get/whenDefined/upgrade + [CEReactions] connected/disconnected/attributeChanged/observedAttributes), Observers (MutationObserver microtask delivery, ResizeObserver, IntersectionObserver with viewport intersection ratios), and Forms/Range/Selection/contenteditable/IME/ClipboardEvent across velo-dom (32/32), velo-style (14/14), velo-layout (11/11), and velo-js (19/19)",
+    "M3: Implemented RFC 6455 WebSocket client (ws/wss, masked frames, fragmented reassembly, Ping->Pong, Close, cancel-safe recv) and WHATWG SSE EventSource client (text/event-stream, Last-Event-ID, chunked & raw streaming) in velo-net (6/6 tests)",
+    "M3: Implemented velo-webapi and bound all globals onto velo-js + velo-runtime (7/7 integration tests): fetch + ReadableStream/WritableStream/TransformStream + Headers/Request/Response + XMLHttpRequest + AbortController/AbortSignal + URL/URLSearchParams + Blob/File + TextEncoder/TextDecoder + atob/btoa + structuredClone; location/history(pushState/replaceState/back/forward/go/popstate)/navigator/matchMedia/performance; origin-isolated localStorage/sessionStorage + SQLite WAL IndexedDB (open/onupgradeneeded/transaction/objectStore/index/openCursor/IDBKeyRange); WebCrypto (getRandomValues/randomUUID/subtle AES-GCM/AES-CBC/ECDH P-256/ECDSA P-256/Ed25519/X25519/HMAC/SHA-256/384/512/HKDF/PBKDF2 via ring + RustCrypto aes/cbc); WebSocket, EventSource, Dedicated Worker (postMessage + Transferable ArrayBuffer), MessageChannel, BroadcastChannel",
+    "M4: Implemented velo-wasm WebAssembly 2.0 validator/decoder/runtime powered by wasmparser (multi-value, bulk memory, reference types, SIMD128 core ops, 64-bit bounds-checked linear memory with zero-copy SharedArrayBuffer JS backing, Table, Global) and WebAssembly JS API bridge (Module, Instance, Memory, Table, Global, validate, compile, instantiate, compileStreaming/instantiateStreaming wired into velo-webapi) (3/3 tests)",
+    "M4: Upgraded velo-js with persistent ChunkProfile hot call/loop backedge counters, 4-entry Polymorphic Inline Cache (PIC) with megamorphic fallback, SharedArrayBuffer TypedArray support, and Windows x86_64 W^X Baseline JIT (VirtualAlloc PAGE_READWRITE -> VirtualProtect PAGE_EXECUTE_READ -> VirtualFree) with exact overflow/division/neg-zero/type-guard deopt fallback to bytecode VM (21/21 tests)",
+    "M4: Implemented platform-independent velo-media core (4/4 tests): HTMLMediaElement state machine (readyState/networkState/play/pause/seek/TimeRanges/volume/muted/playbackRate/events), full MSE (MediaSource/MediaObjectUrlRegistry/isTypeSupported/SourceBuffer appendBuffer/remove/abort/mode/timestampOffset + fixed-RAM-ceiling GOP ring-buffer eviction), pure-Rust ISO-BMFF/fMP4 (ftyp/moov/sidx/moof/mdat/pssh) and WebM/Matroska (EBML/Segment/Info/Tracks/Cluster/SimpleBlock/BlockGroup) demuxers, WebVTT subtitle parser & cue timing, and EME (requestMediaKeySystemAccess/MediaKeys/MediaKeySession/CdmAdapter + ClearKeyCdm AES-128-CTR decryption)",
+    "M4: Implemented Windows Media Foundation Transform (MFT) + D3D11 DXVA HW video decoder (H.264/HEVC/VP9/AV1) with deterministic software fallback, WASAPI shared-mode audio sink + CaptureAudioSink + Audio-Master A/V clock (late-frame drop & flush-on-seek) in velo-media (5/5 tests); added zero-copy VideoSurfaceHandle/DrawVideoFrame + NV12/RGBA compositing + dirty-rect-only video repaint in velo-paint (5/5 tests); wired HTMLMediaElement/HTMLVideoElement/HTMLAudioElement/MediaSource/SourceBuffer/URL.createObjectURL WebIDL hooks in velo-js + velo-webapi + velo-runtime with full local fMP4/MSE playback, A/V sync, seek, and dirty-rect pixel verification (3/3 tests)",
+    "M4: Completed rich graphics, audio, RTC, system APIs, and DRM fallback hook (11/11 velo-webapi tests, 4/4 velo-runtime tests, 169/169 workspace tests): added Uint8ClampedArray/Uint16Array/Float32Array + Math trig + String/Boolean globals in velo-js; implemented Canvas 2D (paths, affine transforms, save/restore, gradients, fillRect/strokeRect/clearRect, text, drawImage, getImageData/putImageData, PNG toDataURL/toBlob) + OffscreenCanvas + <canvas> dirty-rect velo-paint binding; implemented WebGL 1.0/2.0 (compact core constants, buffers/shaders/programs/uniforms/textures/framebuffers/drawArrays/drawElements/readPixels + barycentric software triangle rasterizer); implemented Web Audio API (AudioContext + WASAPI sink bridge, OfflineAudioContext.startRendering(), AudioBuffer, AudioBufferSourceNode, OscillatorNode, GainNode, BiquadFilterNode, AnalyserNode, MediaElementAudioSourceNode); implemented WebRTC loopback (RTCPeerConnection/SDP/ICE/RTCDataChannel/MediaStream/getUserMedia), WebAuthn (Windows webauthn.dll dynamic probe + software ECDSA P-256 mock authenticator), Fullscreen API, Page Visibility API; wired EngineEvent::DrmFallbackRequested for Widevine/PlayReady while keeping local ClearKey CDM active",
+    "M5: Implemented and verified velo-security (5/5 tests): Same-Origin Policy (SOP), registrable Site Keys (eTLD+1), COOP/COEP/CORP isolation & browsing-context-group swap evaluation, Mixed Content enforcement, constant-time W3C SRI (sha256/sha384/sha512 with strongest-algorithm precedence), SiteIsolationManager + OriginLock broker enforcement, Windows RendererSandbox (Win32JobObject memory/active-process/UI limits + KILL_ON_JOB_CLOSE + RestrictedTokenHandle DISABLE_MAX_PRIVILEGE + userenv.dll AppContainer probe), and validated IPC (fixed-header wire framing, kill-on-invalid broker policy, Windows CreateFileMappingW SharedMemRingBuffer, and local-only PIPE_REJECT_REMOTE_CLIENTS NamedPipeEndpoint)",
+    "M5: Implemented multi-process isolation in velo-runtime (6/6 tests) and zero-residue WebView2 DRM fallback manager in velo-engine (1/1 test): MultiProcessOrchestrator coordinating Broker/Network/GPU/Site-Isolated Renderer processes over velo-security Job Objects & validated IPC ring buffers with bfcache instant back restoration and one-click crashed-tab recovery leaving Broker/Network/GPU/sibling tabs intact; BrowsingContextGroup implementing window.open(), window.opener (with COOP/noopener severing), strict targetOrigin cross-origin postMessage(), and opaque-origin <iframe sandbox> isolation; ZeroResidueDrmManager + DrmOriginCache + WebView2Pool::release_environment_if_idle() guaranteeing zero WebView2 pre-warming at startup, origin-cached direct routing with cookie transfer, and full Controller + Environment release when active_drm_tabs reaches 0"
+  ],
+  "pending_tasks": [
+    "M6: Implement velo-conformance (automated Test262/WPT/pixel-diff harness), native shell efficiency & MemoryPressure governance, reproducible velo-bench runs, and release packaging"
+  ],
+  "blocked_tasks": [],
+  "tests_passed": 177,
+  "tests_failed": 0,
+  "tests_by_crate": {
+    "velo-adblock": 3,
+    "velo-bench": 6,
+    "velo-core": 26,
+    "velo-dom": 32,
+    "velo-engine": 1,
+    "velo-js": 21,
+    "velo-layout": 11,
+    "velo-media": 5,
+    "velo-net": 6,
+    "velo-paint": 5,
+    "velo-runtime": 6,
+    "velo-security": 5,
+    "velo-storage": 10,
+    "velo-style": 14,
+    "velo-ui": 1,
+    "velo-wasm": 3,
+    "velo-webapi": 11,
+    "velo-win-platform": 11
+  },
+  "tests_not_run": [
+    "WPT / Test262 external conformance suites (scheduled for M4+)"
+  ],
+  "known_limitations": [
+    "velo-net HTTP/3 (QUIC) and zstd remain explicit todo!() placeholders; HTTP/1.1, HTTP/2 (ALPN h2), TLS 1.2/1.3, RFC 6455 WebSocket, and WHATWG SSE EventSource are active",
+    "velo-dom entity decoder ships compact core named entities + full numeric/C1/surrogate decoding; full 2200+ named entity table plugs in via EntityResolver",
+    "velo-style color parser covers core named colors + #hex (3/4/6/8) + rgb()/rgba()/hsl()/hsla() + transparent/currentcolor; shadow DOM scoped styles, :host/:host(), and ::slotted() are active in resolve_document",
+    "velo-layout delegates Windows text shaping to DirectWrite (with deterministic fallback) and does not yet implement CSS Grid subgrid or @font-face WOFF2 decoding",
+    "velo-paint Direct2D GPU path currently accelerates clear/clip/opacity/rects/rounded-rects/borders/video-frames while software rasterizer provides full deterministic coverage for gradients, shadows, images, NV12/RGBA video surfaces, dirty-rect partial repaint, and pixel-diff testing",
+    "velo-js includes 4-entry Polymorphic Inline Cache (PIC) + hot call/loop profiler + Windows x86_64 W^X Baseline JIT for hot arithmetic/loop functions with safe bytecode deopt fallback alongside full ECMAScript bytecode VM, Promises/async-await, Proxy/Reflect/Symbol, ESM, Event Loop, WebIDL DOM + Shadow DOM v1 + Custom Elements v1 + Observers + Forms/contenteditable + host DOM property hooks",
+    "velo-wasm covers WebAssembly 2.0 validation/decoding/execution (multi-value, bulk memory, reference types, SIMD128 core ops, bounds-checked linear memory with zero-copy SharedArrayBuffer JS backing) and WebAssembly JS API including compileStreaming/instantiateStreaming hooks",
+    "velo-media covers HTMLMediaElement state machine, MSE with GOP ring-buffer eviction, pure-Rust fMP4 & WebM demuxers, WebVTT subtitles, EME + ClearKeyCdm, Windows Media Foundation Transform (MFT) + D3D11 DXVA hardware decode (with deterministic software fallback), WASAPI shared-mode audio sink (with CaptureAudioSink fallback), and Audio-Master A/V synchronization",
+    "velo-webapi covers fetch/Streams/XHR/AbortController, URL/Blob/File/TextCodec/Base64/structuredClone, location/history/navigator/matchMedia/performance, localStorage/sessionStorage/IndexedDB (SQLite WAL), WebCrypto (ring + RustCrypto aes/cbc), WebSocket/EventSource/Worker (Transferable ArrayBuffer)/MessageChannel/BroadcastChannel, WebAssembly, HTMLMediaElement/MediaSource/SourceBuffer/URL.createObjectURL/EME (ClearKey local + Widevine/PlayReady DRM fallback hook), Canvas 2D + OffscreenCanvas, WebGL 1/2 (deterministic software rasterizer), Web Audio API (DSP graph + WASAPI/OfflineAudioContext), WebRTC loopback (RTCPeerConnection/RTCDataChannel/MediaStream/getUserMedia), WebAuthn (Windows webauthn.dll probe + software ECDSA P-256 test provider), Fullscreen API, and Page Visibility API",
+    "velo-security implements SOP, eTLD+1 SiteKey, COOP/COEP/CORP, Mixed Content, constant-time SRI, SiteIsolationManager + OriginLock, Windows Job Object + RestrictedToken + userenv.dll AppContainer probe, and validated Shared-Memory Ring Buffer + Named Pipe IPC",
+    "velo-runtime provides both single-process VeloNativeEngine and multi-process MultiProcessOrchestrator + BrowsingContextGroup (Site-Isolated Win32 Job Object renderers, validated IPC, window.open/opener/postMessage, opaque <iframe sandbox>, bfcache, one-click crash recovery); velo-engine provides ZeroResidueDrmManager for zero-prewarm/zero-residue WebView2 DRM handoffs",
+    "Downstream M6 crate (velo-conformance) contains explicit todo!() skeletons"
+  ],
+  "open_todos": [
+    "velo-web::velo_net::http3_quic",
+    "velo-web::velo_net::zstd_content_encoding",
+    "velo-web::velo_conformance::test262_runner",
+    "velo-web::velo_conformance::pixel_diff_harness"
+  ],
+  "last_verified_commit": "9cdbb98",
+  "next_action": "Begin Milestone M6: implement velo-conformance (automated Test262/WPT/pixel-diff harness), integrate MemoryPressure governance + native shell wiring, run reproducible velo-bench benchmarks, and finalize release packaging.",
+  "updated_at": "2026-12-27T17:52:00+03:00"
+}

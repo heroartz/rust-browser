@@ -1,0 +1,29 @@
+[package]
+name = "velo-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Velo-Web Single-Process & Multi-Process Orchestrator, Browsing Contexts, and RenderEngine Bridge"
+
+[dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+velo-core.workspace = true
+velo-dom.workspace = true
+velo-engine.workspace = true
+velo-js = { path = "../velo_js" }
+velo-layout.workspace = true
+velo-media = { path = "../velo_media" }
+velo-net = { path = "../velo_net" }
+velo-paint = { path = "../velo_paint" }
+velo-security = { path = "../velo_security" }
+velo-style = { path = "../velo_style" }
+velo-webapi = { path = "../velo_webapi" }
+
+[dev-dependencies]
+png = "0.17"
+
+[lints]
+workspace = true

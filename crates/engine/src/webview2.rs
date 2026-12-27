@@ -498,10 +498,7 @@ impl WebView2Engine {
         unsafe {
             controller
                 .SetZoomFactor(clamped)
-                .map_err(|source| EngineError::ComError {
-                    operation: "ICoreWebView2Controller::SetZoomFactor",
-                    source,
-                })
+                .map_err(|err| EngineError::backend("ICoreWebView2Controller::SetZoomFactor", err))
         }
     }
 
@@ -514,10 +511,7 @@ impl WebView2Engine {
         unsafe {
             core8
                 .SetIsMuted(muted)
-                .map_err(|source| EngineError::ComError {
-                    operation: "ICoreWebView2_8::SetIsMuted",
-                    source,
-                })
+                .map_err(|err| EngineError::backend("ICoreWebView2_8::SetIsMuted", err))
         }
     }
 
@@ -589,10 +583,7 @@ impl WebView2Engine {
         // SAFETY: Valid COM pointer on UI thread.
         unsafe {
             core.OpenDevToolsWindow()
-                .map_err(|source| EngineError::ComError {
-                    operation: "ICoreWebView2::OpenDevToolsWindow",
-                    source,
-                })
+                .map_err(|err| EngineError::backend("ICoreWebView2::OpenDevToolsWindow", err))
         }
     }
 
@@ -1490,10 +1481,8 @@ impl RenderEngine for WebView2Engine {
         let core = self.core_webview2();
         // SAFETY: Valid COM pointer on UI thread.
         unsafe {
-            core.GoBack().map_err(|source| EngineError::ComError {
-                operation: "ICoreWebView2::GoBack",
-                source,
-            })
+            core.GoBack()
+                .map_err(|err| EngineError::backend("ICoreWebView2::GoBack", err))
         }
     }
 
@@ -1501,10 +1490,8 @@ impl RenderEngine for WebView2Engine {
         let core = self.core_webview2();
         // SAFETY: Valid COM pointer on UI thread.
         unsafe {
-            core.GoForward().map_err(|source| EngineError::ComError {
-                operation: "ICoreWebView2::GoForward",
-                source,
-            })
+            core.GoForward()
+                .map_err(|err| EngineError::backend("ICoreWebView2::GoForward", err))
         }
     }
 
@@ -1548,24 +1535,18 @@ impl RenderEngine for WebView2Engine {
         };
         // SAFETY: Valid `ICoreWebView2_19` pointer on UI thread.
         unsafe {
-            core19
-                .SetMemoryUsageTargetLevel(level)
-                .map_err(|source| EngineError::ComError {
-                    operation: "ICoreWebView2_19::SetMemoryUsageTargetLevel",
-                    source,
-                })
+            core19.SetMemoryUsageTargetLevel(level).map_err(|err| {
+                EngineError::backend("ICoreWebView2_19::SetMemoryUsageTargetLevel", err)
+            })
         }
     }
 
     fn try_suspend(&self) -> EngineResult<()> {
         let _ = self.set_low_memory_mode(true);
-        let core3: ICoreWebView2_3 =
-            self.core_webview2()
-                .cast()
-                .map_err(|source| EngineError::ComError {
-                    operation: "QueryInterface<ICoreWebView2_3>",
-                    source,
-                })?;
+        let core3: ICoreWebView2_3 = self
+            .core_webview2()
+            .cast()
+            .map_err(|err| EngineError::backend("QueryInterface<ICoreWebView2_3>", err))?;
 
         let handler = TrySuspendCompletedHandler::create(Box::new(|hr, is_successful| {
             debug!(?hr, is_successful, "WebView2 TrySuspend completed");
@@ -1576,28 +1557,21 @@ impl RenderEngine for WebView2Engine {
         unsafe {
             core3
                 .TrySuspend(&handler)
-                .map_err(|source| EngineError::ComError {
-                    operation: "ICoreWebView2_3::TrySuspend",
-                    source,
-                })
+                .map_err(|err| EngineError::backend("ICoreWebView2_3::TrySuspend", err))
         }
     }
 
     fn resume(&self) -> EngineResult<()> {
-        let core3: ICoreWebView2_3 =
-            self.core_webview2()
-                .cast()
-                .map_err(|source| EngineError::ComError {
-                    operation: "QueryInterface<ICoreWebView2_3>",
-                    source,
-                })?;
+        let core3: ICoreWebView2_3 = self
+            .core_webview2()
+            .cast()
+            .map_err(|err| EngineError::backend("QueryInterface<ICoreWebView2_3>", err))?;
 
-        // SAFETY: Valid `ICoreWebView2_3` pointer on UI thread.
+        // SAFETY: Valid `ICoreWebView2_3` pointer and COM callback handler on UI thread.
         unsafe {
-            core3.Resume().map_err(|source| EngineError::ComError {
-                operation: "ICoreWebView2_3::Resume",
-                source,
-            })?;
+            core3
+                .Resume()
+                .map_err(|err| EngineError::backend("ICoreWebView2_3::Resume", err))?;
         }
         let _ = self.set_low_memory_mode(false);
         Ok(())
