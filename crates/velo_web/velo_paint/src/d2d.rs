@@ -41,6 +41,62 @@ impl Default for D2DCompositor {
 }
 
 impl D2DCompositor {
+    /// Present the complete software frame including text, images and video.
+    pub fn present(&self, hwnd: HWND, frame: &crate::Framebuffer) -> Result<(), D2DError> {
+        let factory = self.factory.as_ref().ok_or(D2DError::FactoryUnavailable)?;
+        let size = D2D_SIZE_U {
+            width: frame.width,
+            height: frame.height,
+        };
+        let stride = frame
+            .width
+            .checked_mul(4)
+            .ok_or(D2DError::FactoryUnavailable)?;
+        if frame.pixels.len() != stride as usize * frame.height as usize
+            || stride == 0
+            || frame.height == 0
+        {
+            return Err(D2DError::Win32 {
+                operation: "present",
+                message: "invalid frame".into(),
+            });
+        }
+        let props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: size,
+            ..Default::default()
+        };
+        let bitmap = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let fail = |e: windows::core::Error| D2DError::Win32 {
+            operation: "present",
+            message: e.to_string(),
+        };
+        // SAFETY: Direct2D copies the validated RGBA buffer synchronously. The caller owns the window.
+        unsafe {
+            let target = factory
+                .CreateHwndRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES::default(), &raw const props)
+                .map_err(fail)?;
+            let bmp = target
+                .CreateBitmap(
+                    size,
+                    Some(frame.pixels.as_ptr().cast()),
+                    stride,
+                    &raw const bitmap,
+                )
+                .map_err(fail)?;
+            target.BeginDraw();
+            target.DrawBitmap(&bmp, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            target.EndDraw(None, None).map_err(fail)?;
+        }
+        Ok(())
+    }
     #[must_use]
     pub fn new() -> Self {
         // SAFETY: `D2D1CreateFactory` initializes a standard process-local Direct2D factory.

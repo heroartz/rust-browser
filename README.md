@@ -1,8 +1,8 @@
 <div align="center">
 
-# Velo
+# Velo Browser v2.5.0
 
-**The Windows browser engineered for speed without compromise.**
+**A Windows browser with a Rust rendering engine and an optional WebView2 backend.**
 
 [![Latest Release](https://img.shields.io/github/v/release/heroartz/rust-browser?style=flat-square&color=2563EB)](https://github.com/heroartz/rust-browser/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/heroartz/rust-browser/ci.yml?style=flat-square&label=Windows%20CI)](https://github.com/heroartz/rust-browser/actions/workflows/ci.yml)
@@ -10,93 +10,79 @@
 [![Built with Rust](https://img.shields.io/badge/Rust-Edition%202024-111113?style=flat-square)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111113?style=flat-square)](LICENSE)
 
-[**Download Installer**](https://github.com/heroartz/rust-browser/releases/latest) · [**Portable `.exe`**](https://github.com/heroartz/rust-browser/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Benchmarks**](#visual-benchmarks)
+[**Download Installer**](https://github.com/heroartz/rust-browser/releases/latest) · [**Portable ZIP**](https://github.com/heroartz/rust-browser/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Benchmarks**](#visual-benchmarks)
 
 </div>
 
 ---
 
-Velo combines Zen's focused workspace ergonomics, Brave's built-in ad and tracker blocking, and Chrome's 100% web, DRM, and Chrome extension compatibility into a single native Rust Windows browser. Built directly on Win32, DWM, and Microsoft Edge WebView2 with zero telemetry, zero background updater daemons, and real-time OS memory pressure reclamation that keeps 2-4 GB RAM and dual-core PCs responsive without artificially restricting tabs or web features.
+## Getting started
 
----
+Download the [Windows x64 release](https://github.com/heroartz/rust-browser/releases/tag/v2.5.0). Extract the entire portable ZIP before opening **velo.exe**. The empty **portable.flag** selects a local profile. Verify SHA-256 against **SHA256SUMS.txt** before running the browser.
 
-## Why Velo Beats Chrome, Brave, and Zen
+## Engines and tab lifecycle
 
-- **vs. Google Chrome:** Zero telemetry and zero closed-state background services or `GoogleUpdate` scheduled tasks (`0` background footprint). Built-in lock-free network + cosmetic adblocking (`adblock-rust`), automatic OS-pressure-aware 3-stage Hard Discard (`0 MB` idle WebView2 controllers), and native Workspaces, Split View, Compact Mode, and Glance without extensions.
-- **vs. Brave:** Zero crypto wallet, Rewards, Leo AI, News, or VPN bloat. Compact single-binary Windows footprint, sharp Vercel/Geist minimalist UI, faster cold start, and native vertical/horizontal layout switching.
-- **vs. Zen Browser:** Full vertical sidebar, Compact Mode, Workspaces, Essentials, Split View, and Glance ergonomics without Firefox/Gecko's Windows memory overhead or site/DRM/extension compatibility gaps, plus 1-click switching to **Classic Top (Chrome)** mode whenever you want a traditional tab strip.
+The default Win32 shell runs **velo-web**. Rust crates implement networking, DOM construction, CSS cascade, layout, rasterization, JavaScript, WebAssembly, media and web APIs. Direct2D presents the rendered frames. The native browser uses the single-process runtime. Its compatibility and isolation are still experimental. Use a separate test profile for unfamiliar sites.
 
-### Feature Comparison Matrix
+- Launch with `--engine=velo-native` or `--engine=webview2`. The native **Menu** and WebView2 **Settings > General** save the default for the next launch. Command-line selection takes precedence.
+- On HTTPS, the client learns same-host HTTP/3 alternatives from Alt-Svc. Eligible GET and HEAD requests try QUIC with quinn and h3. TLS ALPN negotiates HTTP/2 or HTTP/1.1 on fallback. Compressed responses support gzip, deflate, Brotli and zstd.
+- A Widevine or PlayReady request routes that tab to a lazy WebView2 pool and displays a **DRM** badge. The last fallback tab leaving the pool releases the environment. WebView2 Runtime is required for this mode. The transition test checks process exit and memory on Windows. It does not validate commercial licenses.
+- Idle windows block in GetMessageW. Active frames target 120 Hz. Moderate pressure collects background JS garbage and trims texture and media buffers. Under critical pressure, inactive tabs idle for at least 60 seconds can drop their renderer. Selecting the tab reloads it and restores history, scroll, eligible form fields and media time. Playing media and the selected tab are protected.
 
-| Capability | **Velo** | Google Chrome | Brave | Zen Browser |
-| :--- | :---: | :---: | :---: | :---: |
-| Engine & Web / DRM Compatibility | Edge WebView2 (Chromium) | Blink (Chromium) | Blink (Chromium) | Gecko (Firefox) |
-| Native Rust UI Shell (Zero Electron/HTML Shell) | Yes | No | No | No |
-| Dual Layout (`Zen Sidebar` + `Classic Top Chrome`) | Yes (1-click) | Top only | Top / Vertical | Vertical only |
-| Workspaces, Lazy Essentials, Split View & Glance | Native | Extensions | Partial | Native |
-| Built-In Lock-Free Network + Cosmetic Adblock | Yes (`adblock-rust`) | No | Yes (`adblock-rust`) | No |
-| Chrome Extension Support (MV3 / CRX3 / Web Store) | Yes | Yes | Yes | Firefox Add-ons |
-| 3-Stage Memory Lifecycle (`LOW` -> `TrySuspend` -> `0 MB Close`) | OS-Pressure Aware | Memory Saver | Memory Saver | Tab Unload |
-| Closed Background Services / Updaters | **0** | Multiple (`GoogleUpdate`) | Multiple (`BraveUpdate`) | Maintenance Service |
-| Zero Crypto / AI / Telemetry Bloat | Yes | No | No | Yes |
-| Built-In Verified SHA-256 Silent Auto-Updater | Yes (ETag/304) | Background Daemon | Background Daemon | Background Daemon |
+The WebView2 shell retains the existing sidebar, extensions, downloads, and workspace UI. The native shell currently provides a smaller set of controls. See [engine state and limitations](ENGINE_STATE.json).
 
----
+## Türkçe kurulum
 
-## Architecture: How Velo Stays Fast on 2-4 GB RAM (No Artificial Limits)
+Windows x64 için ZIP dosyasının tamamını çıkarın ve **velo.exe** dosyasını açın. Varsayılan deneysel **velo-web** motoru Win32 ve Direct2D kullanır. Klasik arayüz için **--engine=webview2** seçeneğini kullanın. DRM isteyen sekmeler WebView2 gerektirir. Son DRM sekmesi kapandığında ortam serbest bırakılır. Aşağıdaki sonuçlar derleme sürerken tek makinede bir kez ölçüldü.
 
-Velo never caps your tab count or strips JavaScript, WebGL, DRM, or video features to save RAM. Every millisecond and megabyte comes from Windows systems engineering:
+## Conformance
 
-- **Single-GPU Architecture (`tiny-skia` UI + WebView2):** In `Auto` and `Eco` profiles, Velo renders its static chrome on a lightweight CPU software compositor (`tiny-skia`) with zero idle redraws and 100% cached static SVG handles (`OnceLock`), leaving 100% of GPU and VRAM budgets dedicated to WebView2 web pages and video playback. (`Standard` profile unlocks hardware DX12 Mailbox rendering via `wgpu`.)
-- **Zero Idle Redraw (`< 0.5%` Idle CPU):** Frame subscriptions detach completely whenever no animation is running. Hovering tabs, opening menus, or viewing `velo://settings` never triggers per-frame SVG re-rasterization.
-- **Dynamic Memory Pressure (`GlobalMemoryStatusEx`) + 3-Stage Hard Discard:** Background tabs immediately drop to `IsVisible = FALSE` and `MemoryUsageTargetLevel::LOW`, transition into `ICoreWebView2_3::TrySuspend()`, and under idle timeouts or `Moderate`/`Critical` OS RAM pressure (`< 600 MB` / `< 300 MB` free) call `ICoreWebView2Controller::Close()` to release 100% of WebView2 RAM (`0 MB`) while keeping URL, title, workspace, and group metadata for instant lazy restore. Active tabs, Split View panes, audible media tabs, and active downloads are strictly protected.
-- **2-Core Thread Priority Isolation & Async WAL SQLite:** Background SQLite WAL commits (`crates/storage/src/writer.rs`), adblock rule compilation, Chrome profile scanning, history/downloads queries, memory tree sampling, and update checks run on `THREAD_PRIORITY_BELOW_NORMAL` threads so foreground input never stalls.
-- **Lock-Free Network + Cosmetic Adblock (`crates/adblock`):** `WebResourceRequested` intercepts ads, trackers, and ad subframes before hitting the network using lock-free reads, instant scheme bypass (`velo://`, `about:`, `data:`, `blob:`), serialized filter snapshots, and lightweight cosmetic CSS slot collapsing.
-- **True Process-Tree RAM Telemetry & Zero-Leak Profiles:** Reads `PROCESS_MEMORY_COUNTERS_EX2::PrivateWorkingSetSize` strictly across Velo's own main + WebView2 child tree (excluding other apps). Debug builds isolate into `%LOCALAPPDATA%\Velo-Dev\`, Release builds into `%LOCALAPPDATA%\Velo\`, ensuring clean first-run startup (`velo://newtab`) with zero leaked dev state.
+Run these commands from the repository root. Omit the optional directory argument for the local suites. External runs execute trusted test code. Modules requiring a fixture resolver and unsupported WPT harness modes are outside the tracked subset.
 
----
+```powershell
+cargo run -p velo-conformance --bin test262_runner
+cargo run -p velo-conformance --bin wpt_runner
+cargo test -p velo-conformance
+```
 
 ## Visual Benchmarks
 
-<!-- BENCHMARK:START -->
-> **Host Fingerprint:** `12th Gen Intel(R) Core(TM) i5-12500H` (16 threads, 16 GB RAM) · GPU `Intel(R) Iris(R) Xe Graphics` (driver `32.0.101.7088`) · `Windows 10 Pro 26H2 (Build 26300)` · Power Plan `Balanced` · WebView2 `159.0.4402.78` · Background CPU Noise `22.4%` *(noisy host > 8% CPU)* · `N = 3` runs + `1` warmup · Measured `2026-12-26T22:05:07Z`
+The v2.5.0 Windows release candidate ran during compilation. Native and WebView2 respectively measured 120 and 1,829 ms to the first-paint beacon, 2.1 and 15.4 MB of idle private working set on a new tab, 35.5 and 260.7 MB at five tabs, and 89.1 and 86.8 MB at the end of the 90-second 15-tab trace. Idle CPU was 0.12% and 0.02%. The native ad fixture returned no report.
 
-**Tested Binaries:** **Velo** `v2.0.0` · **Google Chrome** `159.0.8154.113` · **Brave** `N/A (not installed on host)` · **Zen Browser** `1.28b`
+This release uses one measured run, one cold-start warmup, a 10-second idle sample and a 90-second 15-tab trace. These are local observations. The trace measures memory at its endpoint without forcing a discard. S6 measures a fresh launch. Missing beacons are not successful measurements. Page feature coverage varies between engines, so a lower memory number alone does not establish equivalent page execution.
+
+<!-- BENCHMARK:START -->
+> **Host Fingerprint:** `12th Gen Intel(R) Core(TM) i5-12500H` (16 threads, 16 GB RAM) · GPU `Intel(R) Iris(R) Xe Graphics` (driver `32.0.101.7088`) · `Windows 10 Pro 26H2 (Build 26300)` · Power Plan `Balanced` · WebView2 `159.0.4402.78` · Background CPU Noise `13.6%` *(noisy host > 8% CPU)* · `N = 1` runs + `1` warmup · Measured `2026-12-27T19:26:52Z`
+
+**Tested Binaries:** **Velo native** `v2.5.0` · **Velo WebView2** `v2.5.0` · **Edge** `159.0.4402.78` · **Google Chrome** `159.0.8154.113` · **Brave** `159.1.101.68` · **Zen Browser** `1.28b`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/hero-scorecard-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/hero-scorecard-light.png">
   <img alt="Velo Browser Technical Benchmark Overview Scorecard" src="benchmarks/charts/hero-scorecard-dark.png" width="100%">
 </picture>
-<sub>At-a-glance median (`p50`) comparison across cold start, idle RAM, 15-tab post-discard memory, GPU VRAM, and zero closed background daemons. Raw vectors: <a href="benchmarks/charts/hero-scorecard-dark.svg">dark.svg</a> · <a href="benchmarks/charts/hero-scorecard-light.svg">light.svg</a></sub>
+<sub>At-a-glance median (`p50`) comparison across cold start, idle RAM, 15-tab end-of-run memory, GPU VRAM, and background services. Raw vectors: <a href="benchmarks/charts/hero-scorecard-dark.svg">dark.svg</a> · <a href="benchmarks/charts/hero-scorecard-light.svg">light.svg</a></sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/memory-lifecycle-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/memory-lifecycle-light.png">
   <img alt="Browser Memory Lifecycle — Private Working Set and Commit Charge" src="benchmarks/charts/memory-lifecycle-dark.png" width="100%">
 </picture>
-<sub>Full process-tree `PrivateWorkingSetSize` (`p50 ± IQR`) and Commit Charge across Idle, 5-Tab Heavy Load, 15-Tab Peak, and 15-Tab Post-Discard. Raw vectors: <a href="benchmarks/charts/memory-lifecycle-dark.svg">dark.svg</a> · <a href="benchmarks/charts/memory-lifecycle-light.svg">light.svg</a></sub>
+<sub>Full process-tree `PrivateWorkingSetSize` (`p50 ± IQR`) and Commit Charge across Idle, 5-Tab Heavy Load, 15-Tab Peak, and 15-Tab End. Raw vectors: <a href="benchmarks/charts/memory-lifecycle-dark.svg">dark.svg</a> · <a href="benchmarks/charts/memory-lifecycle-light.svg">light.svg</a></sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/s4-memory-timeline-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/s4-memory-timeline-light.png">
   <img alt="S4 15-Tab Memory Timeline and Automatic Reclamation Curve" src="benchmarks/charts/s4-memory-timeline-dark.png" width="100%">
 </picture>
-<sub>1-second resolution memory curve showing peak load (`t=20s`), Eco `TrySuspend` (`t=75s`), and automatic Hard Discard (`t=180s`). Raw vectors: <a href="benchmarks/charts/s4-memory-timeline-dark.svg">dark.svg</a> · <a href="benchmarks/charts/s4-memory-timeline-light.svg">light.svg</a></sub>
+<sub>One sample per second across 15 tabs. The trace ends at the configured duration. Raw vectors: <a href="benchmarks/charts/s4-memory-timeline-dark.svg">dark.svg</a> · <a href="benchmarks/charts/s4-memory-timeline-light.svg">light.svg</a></sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/cold-start-and-gpu-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/cold-start-and-gpu-light.png">
   <img alt="Cold Start Phases and 5-Tab GPU / VRAM Usage" src="benchmarks/charts/cold-start-and-gpu-dark.png" width="100%">
 </picture>
-<sub>Stacked cold-start timing (`HWND` → `First Paint` → `Full Load`) alongside PDH Dedicated + Shared GPU memory illustrating Velo's single-GPU `tiny-skia` UI separation. Raw vectors: <a href="benchmarks/charts/cold-start-and-gpu-dark.svg">dark.svg</a> · <a href="benchmarks/charts/cold-start-and-gpu-light.svg">light.svg</a></sub>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/low-spec-2core-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/low-spec-2core-light.png">
-  <img alt="S7 Constrained 2-Core CPU Benchmark (Affinity 0x03)" src="benchmarks/charts/low-spec-2core-dark.png" width="100%">
-</picture>
-<sub>Process tree pinned to 2 logical cores (`SetProcessAffinityMask(0x03)`) comparing responsiveness and commit headroom on low-spec hardware. Raw vectors: <a href="benchmarks/charts/low-spec-2core-dark.svg">dark.svg</a> · <a href="benchmarks/charts/low-spec-2core-light.svg">light.svg</a></sub>
+<sub>Stacked cold-start timing (`HWND` → `First Paint` → `Full Load`) alongside PDH Dedicated + Shared GPU memory for the five-tab workload. Raw vectors: <a href="benchmarks/charts/cold-start-and-gpu-dark.svg">dark.svg</a> · <a href="benchmarks/charts/cold-start-and-gpu-light.svg">light.svg</a></sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/adblock-and-footprint-dark.png">
@@ -107,37 +93,37 @@ Velo never caps your tab count or strips JavaScript, WebGL, DRM, or video featur
 
 ### Core Performance & Memory Table (`p50 ± IQR` · `p95` · `Δ% vs Velo`)
 
-| Browser | Version | S1 Cold Start Paint | S2 Idle Private WS | S3 5-Tab Private WS | S4 15-Tab Peak (`t=20s`) | S4 15-Tab End | S3 GPU Mem | S5 Adblock | S8 Disk / Daemons |
+| Browser | Version | S1 Cold Start Paint | S2 Idle Private WS | S3 5-Tab Private WS | S4 15-Tab Sample (`t=20s`) | S4 15-Tab End | S3 GPU Mem | S5 Adblock | S8 Disk / Daemons |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Velo** | `v2.0.0` | **539 ± 66 ms** (`p95 642`) | **15 ± 0 MB** (`p95 15`) | **211 ± 14 MB** (`p95 217`) | **339 ± 3 MB** (`p95 342`) | **70 ± 41 MB** (`p95 112`) | 128.6 MB | 100.0% (413 KB) | 15.8 MB / 0 bg |
-| **Google Chrome** | `159.0.8154.113` | 3978 ± 2439 ms *(Velo -86.4%)* | 291 ± 83 MB *(Velo -94.8%)* | 320 ± 11 MB *(Velo -34.1%)* | 355 ± 10 MB *(Velo -4.4%)* | 296 ± 24 MB *(Velo -76.3%)* | 29.5 MB | 23.8% (55 KB) | 532.5 MB / 2 bg |
-| **Brave** | `N/A (not installed on host)` | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| **Zen Browser** | `1.28b` | 7444 ± 613 ms *(Velo -92.8%)* | 656 ± 187 MB *(Velo -97.7%)* | 867 ± 44 MB *(Velo -75.7%)* | 1692 ± 204 MB *(Velo -79.9%)* | 1705 ± 16 MB *(Velo -95.9%)* | 437.5 MB | 14.3% (0 KB) | 436.4 MB / 1 bg |
+| **Velo native** | `v2.5.0` | **120 ± 0 ms** (`p95 120`) | **2 ± 0 MB** (`p95 2`) | **36 ± 0 MB** (`p95 36`) | **89 ± 0 MB** (`p95 89`) | **89 ± 0 MB** (`p95 89`) | 0.0 MB | N/A | 23 MB / 0 bg |
+| **Velo WebView2** | `v2.5.0` | 1829 ± 0 ms *(Velo -93.5%)* | 15 ± 0 MB *(Velo -86.0%)* | 261 ± 0 MB *(Velo -86.4%)* | 354 ± 2 MB *(Velo -74.9%)* | 87 ± 1 MB *(Velo +2.6%)* | 148.4 MB | 100.0% (413 KB) | 23 MB / 0 bg |
+| **Edge** | `159.0.4402.78` | 1033 ± 0 ms *(Velo -88.4%)* | 236 ± 0 MB *(Velo -99.1%)* | 305 ± 0 MB *(Velo -88.4%)* | 286 ± 0 MB *(Velo -68.8%)* | 263 ± 12 MB *(Velo -66.1%)* | 63.2 MB | 59.5% (236 KB) | 2324 MB / 2 bg |
+| **Google Chrome** | `159.0.8154.113` | 1041 ± 0 ms *(Velo -88.5%)* | 278 ± 0 MB *(Velo -99.2%)* | 343 ± 0 MB *(Velo -89.6%)* | 440 ± 3 MB *(Velo -79.8%)* | 382 ± 1 MB *(Velo -76.7%)* | 34.6 MB | 42.9% (146 KB) | 532 MB / 2 bg |
+| **Brave** | `159.1.101.68` | 724 ± 0 ms *(Velo -83.5%)* | 197 ± 0 MB *(Velo -98.9%)* | 250 ± 0 MB *(Velo -85.8%)* | 323 ± 23 MB *(Velo -72.4%)* | 321 ± 1 MB *(Velo -72.3%)* | 35.9 MB | 47.6% (170 KB) | 1113 MB / 3 bg |
+| **Zen Browser** | `1.28b` | 5886 ± 0 ms *(Velo -98.0%)* | 451 ± 0 MB *(Velo -99.5%)* | 813 ± 0 MB *(Velo -95.6%)* | 1706 ± 15 MB *(Velo -94.8%)* | 1707 ± 11 MB *(Velo -94.8%)* | 389.5 MB | 14.3% (0 KB) | 436 MB / 1 bg |
 
-### Commit Charge, Idle CPU, Restore Latency & 2-Core Simulation (`S2` / `S6` / `S7`)
+### Commit Charge, Idle CPU, Fresh Launch Latency & 2-Core Simulation (`S2` / `S6` / `S7`)
 
-| Browser | S2 Idle Commit | S2 Idle CPU (`ms/min`) | S3 5-Tab Commit | S6 Restore Latency (`p50` / `p95`) | S7 2-Core Cold Start | S7 2-Core 15-Tab Commit |
+| Browser | S2 Idle Commit | S2 Idle CPU (`ms/min`) | S3 5-Tab Commit | S6 Fresh Launch Latency (`p50` / `p95`) | S7 2-Core Cold Start | S7 2-Core 15-Tab Commit |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Velo** | 17 MB | 0.83% (8375 ms) | 307 MB | 625 / 660 ms | 1509 ms | 318 MB |
-| **Google Chrome** | 433 MB | 1.57% (16062 ms) | 461 MB | 976 / 2524 ms | 0 ms | 506 MB |
-| **Brave** | N/A | N/A | N/A | N/A | N/A | N/A |
-| **Zen Browser** | 858 MB | 2.88% (28000 ms) | 1156 MB | 5265 / 5367 ms | 8754 ms | 2126 MB |
+| **Velo native** | 3 MB | 0.12% (1125 ms) | 38 MB | 97 / 97 ms | Not run | Not run |
+| **Velo WebView2** | 17 MB | 0.02% (188 ms) | 331 MB | 674 / 674 ms | Not run | Not run |
+| **Edge** | 389 MB | 0.82% (2250 ms) | 465 MB | 1036 / 1036 ms | Not run | Not run |
+| **Google Chrome** | 400 MB | 1.32% (13312 ms) | 504 MB | 718 / 718 ms | Not run | Not run |
+| **Brave** | 266 MB | 0.78% (7688 ms) | 354 MB | 1094 / 1094 ms | Not run | Not run |
+| **Zen Browser** | 643 MB | 2.30% (22219 ms) | 1109 MB | 6136 / 6136 ms | Not run | Not run |
 
 Full raw data & methodology: [benchmarks/RESULTS.md](benchmarks/RESULTS.md) · [benchmarks/METHODOLOGY.md](benchmarks/METHODOLOGY.md) · [benchmarks/results.json](benchmarks/results.json)
 
 <!-- BENCHMARK:END -->
 
-### Reproduce on Your Own Windows Machine
-
-Don't trust marketing charts. Generate these exact measurements, raw CSVs, Dark/Light SVGs, and `@2x` PNG graphs directly on your own PC:
+### Reproduce on Windows
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/benchmark.ps1 -Runs 5 -SyncReadme
-powershell -ExecutionPolicy Bypass -File scripts/benchmark.ps1 -Runs 5 -SimulateLowSpec -SyncReadme
-powershell -ExecutionPolicy Bypass -File scripts/benchmark.ps1 -Runs 5 -IncludeLiveWeb -SyncReadme
+.\scripts\benchmark.ps1 -Runs 1 -IdleSecs 10 -S4Secs 90 -SyncReadme
 ```
 
----
+See [results](benchmarks/results.json) and [methodology](benchmarks/METHODOLOGY.md). The following desktop features and keyboard shortcuts apply to the WebView2 shell.
 
 ## Chrome Extensions
 
@@ -147,7 +133,7 @@ Open `velo://extensions` (`Ctrl+Shift+E`) or click the toolbar Puzzle icon to:
 - Sideload **`.crx` / `.zip`** packages or **Unpacked extension folders** (`manifest.json` with `_locales` `__MSG_` resolution).
 - Pin extension action icons to the toolbar with a **single pooled WebView2 popup host** (closed immediately on dismiss for `0 MB` idle overhead), toggle **Allow in Incognito**, or open extension options pages.
 
-## Zero-Effort Auto-Updates
+## Automatic updates
 
 Velo checks GitHub Releases silently in the background 4 seconds after launch and every 4 hours using HTTP `If-None-Match` / `ETag` (`304 Not Modified` burns zero rate-limit quota). When a new release is ready:
 
@@ -198,9 +184,9 @@ cargo build --release -p velo-ui
 - `--private` / `--incognito`: Launch an isolated InPrivate window inheriting UI layout and theme read-only.
 - `--layout <classic|zen>`: Override initial navigation layout.
 
-## Privacy Guarantee
+## WebView2 profile and update behavior
 
-- **Zero Telemetry:** No analytics, crash uploads, or background phoning home. Local crash logs redact URLs and user paths and rotate at 3 files max.
+- **Zero Telemetry:** Automatic update checks contact GitHub. Local crash logs redact URLs and user paths and rotate at 3 files max.
 - **Zero Closed Background Processes:** Closing Velo terminates every process cleanly. No Windows services, scheduled tasks, or startup updaters are ever installed.
 - **True InPrivate Isolation:** Private windows use `SetIsInPrivateModeEnabled(TRUE)` with ephemeral temp storage deleted on exit and never touch `velo.db` history, bookmarks, or session state.
 

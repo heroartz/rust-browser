@@ -254,6 +254,23 @@ impl CookieJar {
     }
 
     #[must_use]
+    pub fn navigation_cookies(&self, url: &ParsedUrl) -> Vec<StoredCookie> {
+        let now = unix_now();
+        let Ok(cookies) = self.cookies.lock() else {
+            return Vec::new();
+        };
+        cookies
+            .iter()
+            .filter(|c| {
+                !c.partitioned
+                    && c.expires_unix.is_none_or(|expiry| expiry > now)
+                    && cookie_matches_request(c, url, CookieContext::http_navigation(true))
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.cookies.lock().map_or(0, |g| g.len())
     }

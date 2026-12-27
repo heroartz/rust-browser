@@ -86,12 +86,19 @@ fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, EncodingError> {
 }
 
 fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, EncodingError> {
-    let decoder =
+    let mut decoder =
         zstd::stream::read::Decoder::new(input).map_err(|e| EncodingError::DecodeFailed {
             encoding: String::from("zstd"),
             message: e.to_string(),
         })?;
     let mut out = Vec::new();
+    // HTTP zstd limits the decoding window to 8 MiB (RFC 9659).
+    decoder
+        .window_log_max(23)
+        .map_err(|e| EncodingError::DecodeFailed {
+            encoding: String::from("zstd"),
+            message: e.to_string(),
+        })?;
     let mut limited = decoder.take(MAX_DECOMPRESSED_BYTES + 1);
     limited
         .read_to_end(&mut out)
@@ -106,4 +113,22 @@ fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, EncodingError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_chains_and_truncated_frames() -> Result<(), Box<dyn std::error::Error>> {
+        let mut frames = zstd::stream::encode_all(&b"first"[..], 1)?;
+        frames.extend(zstd::stream::encode_all(&b"second"[..], 1)?);
+        let mut outer = flate2::read::GzEncoder::new(&frames[..], flate2::Compression::fast());
+        let mut encoded = Vec::new();
+        outer.read_to_end(&mut encoded)?;
+        assert_eq!(decode_body(&encoded, Some("Zstd, gzip"))?, b"firstsecond");
+        frames.pop();
+        assert!(decode_body(&frames, Some("zstd")).is_err());
+        Ok(())
+    }
 }

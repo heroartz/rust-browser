@@ -164,7 +164,9 @@ pub fn run_full_suite(
     let server = FixtureServer::start().map_err(|e| format!("FixtureServer start failed: {e}"))?;
     let mut results = Vec::new();
 
-    for install in installs {
+    let mut ordered: Vec<_> = installs.iter().collect();
+    ordered.sort_by_key(|b| matches!(b.kind, BrowserKind::Velo | BrowserKind::WebView2));
+    for install in ordered {
         let s8 = S8FootprintResult {
             installed_disk_mb: install.installed_disk_mb,
             installer_disk_mb: install.installer_disk_mb,
@@ -220,13 +222,14 @@ pub fn run_full_suite(
             s2_idle: Some(s2),
             s3_five_tabs: Some(s3),
             s4_fifteen_tabs: Some(s4),
-            s5_adblock: Some(s5),
+            s5_adblock: (s5.blocked_requests.n > 0).then_some(s5),
             s6_discard_restore: Some(s6),
             s7_low_spec_2core: s7,
             s8_footprint: s8,
         });
     }
 
+    results.sort_by_key(|r| BrowserKind::ALL.iter().position(|k| *k == r.browser));
     Ok(BenchmarkReport {
         schema_version: 2,
         runs_per_scenario: cfg.runs,
@@ -294,7 +297,7 @@ fn run_s1_cold_start(
                 if let Some(v) = fp {
                     paint_ms.push(v);
                 }
-                if let Some(v) = ld.or(fp) {
+                if let Some(v) = ld {
                     load_ms.push(v);
                 }
             }
@@ -334,7 +337,7 @@ fn run_s2_idle(
 
     for i in 0..cfg.runs {
         let prof = temp_profile(install.kind, &format!("s2_{i}"));
-        let urls = if install.kind == BrowserKind::Velo {
+        let urls = if matches!(install.kind, BrowserKind::Velo | BrowserKind::WebView2) {
             Vec::new() // Clean `velo://newtab`
         } else {
             vec![server.coldstart_url(&format!("s2_idle_{i}"))]
@@ -554,12 +557,6 @@ fn run_s4_fifteen_tabs(
         run.terminate_and_cleanup();
     }
 
-    if t75_pws.is_empty()
-        && let Some(last) = recorded_series.last()
-    {
-        t75_pws.push(last.private_ws_mb);
-    }
-
     let res = S4TimelineResult {
         peak_t20_private_ws_mb: SummaryStats::from_samples(&peak20_pws),
         peak_t20_commit_mb: SummaryStats::from_samples(&peak20_commit),
@@ -654,6 +651,10 @@ fn run_s5_adblock(
         private_ws_mb: SummaryStats::from_samples(&pws_samples),
         cosmetic_hidden_count: cosmetic_hidden,
     };
+    if res.blocked_requests.is_empty() {
+        eprintln!("  [S5 Adblock] N/A (no report beacon)");
+        return res;
+    }
     eprintln!(
         "  [S5 Adblock] Blocked={:.0}/{} ({:.1}%)  Saved={:.0}KB  Load={:.0}ms  CosmeticHidden={}",
         res.blocked_requests.p50,

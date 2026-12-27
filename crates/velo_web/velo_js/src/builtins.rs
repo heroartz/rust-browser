@@ -184,8 +184,10 @@ pub fn install_builtins(vm: &mut Vm) {
     // Error constructors
     let err_proto = vm.heap.alloc_plain(Some(vm.object_proto));
     let _ = def_ctor(vm, "Error", err_proto, error_ctor);
-    let _ = def_ctor(vm, "TypeError", err_proto, error_ctor);
-    let _ = def_ctor(vm, "RangeError", err_proto, error_ctor);
+    for name in ["TypeError", "RangeError", "ReferenceError", "SyntaxError"] {
+        let proto = vm.heap.alloc_plain(Some(err_proto));
+        let _ = def_ctor(vm, name, proto, error_ctor);
+    }
 
     // console
     let console_obj = vm.heap.alloc_plain(Some(vm.object_proto));

@@ -87,6 +87,8 @@ impl Palette {
     const fn browser_color(self, kind: BrowserKind) -> &'static str {
         match kind {
             BrowserKind::Velo => self.velo,
+            BrowserKind::Edge => "#1c99af",
+            BrowserKind::WebView2 => "#a17ee8",
             BrowserKind::Chrome => self.chrome,
             BrowserKind::Brave => self.brave,
             BrowserKind::Zen => self.zen,
@@ -283,9 +285,17 @@ fn render_hero_scorecard(report: &BenchmarkReport, theme: ChartTheme) -> String 
 
     let velo = find_browser(report, BrowserKind::Velo);
 
-    let cold_v = velo.and_then(|v| v.s1_cold_start.as_ref().map(|s| s.first_paint_ms.p50));
+    let cold_v = velo.and_then(|v| {
+        v.s1_cold_start
+            .as_ref()
+            .filter(|s| s.first_paint_ms.n > 0)
+            .map(|s| s.first_paint_ms.p50)
+    });
     let cold_c = best_competitor_val(report, |b| {
-        b.s1_cold_start.as_ref().map(|s| s.first_paint_ms.p50)
+        b.s1_cold_start
+            .as_ref()
+            .filter(|s| s.first_paint_ms.n > 0)
+            .map(|s| s.first_paint_ms.p50)
     });
 
     let idle_v = velo.and_then(|v| v.s2_idle.as_ref().map(|s| s.private_ws_mb.p50));
@@ -356,7 +366,7 @@ fn render_hero_scorecard(report: &BenchmarkReport, theme: ChartTheme) -> String 
             idle_v.zip(idle_c).is_some_and(|(v, (_, c))| v <= c),
         ),
         (
-            "15-TAB AFTER DISCARD",
+            "15-TAB END OF TRACE",
             s4_v.map_or_else(|| String::from("N/A"), |v| format!("{v:.0} MB")),
             match (s4_v, s4_c) {
                 (Some(v), Some((name, c))) => {
@@ -365,7 +375,7 @@ fn render_hero_scorecard(report: &BenchmarkReport, theme: ChartTheme) -> String 
                         format_delta(delta_percent_vs_competitor(v, c))
                     )
                 }
-                _ => String::from("3-stage Hard Discard"),
+                _ => String::from("End of trace"),
             },
             s4_v.zip(s4_c).is_some_and(|(v, (_, c))| v <= c),
         ),
@@ -379,7 +389,7 @@ fn render_hero_scorecard(report: &BenchmarkReport, theme: ChartTheme) -> String 
                         format_delta(delta_percent_vs_competitor(v, c))
                     )
                 }
-                _ => String::from("Single-GPU tiny-skia UI"),
+                _ => String::from("Dedicated + shared GPU"),
             },
             gpu_v.zip(gpu_c).is_some_and(|(v, (_, c))| v <= c),
         ),
@@ -484,7 +494,7 @@ fn render_memory_lifecycle(report: &BenchmarkReport, theme: ChartTheme) -> Strin
                 )
             })
         }),
-        ("15-Tab Post-Discard (S4)", |b| {
+        ("15-Tab End (S4)", |b| {
             b.s4_fifteen_tabs.as_ref().map(|s| {
                 (
                     s.post_discard_end_private_ws_mb.p50,
@@ -524,8 +534,8 @@ fn render_memory_lifecycle(report: &BenchmarkReport, theme: ChartTheme) -> Strin
     }
 
     let group_h = 76.0_f64;
-    let bar_h = 13.0_f64;
-    let bar_gap = 3.0_f64;
+    let bar_h = 9.0_f64;
+    let bar_gap = 2.0_f64;
 
     for (s_idx, (stage_label, extractor)) in stages.iter().enumerate() {
         let gy = 98.0 + (s_idx as f64) * group_h;
@@ -615,7 +625,7 @@ fn render_s4_timeline(report: &BenchmarkReport, theme: ChartTheme) -> String {
     svg_header(
         &mut buf,
         "S4 — 15-Tab Memory Timeline & Automatic Reclamation Curve",
-        "1-second Private Working Set trace showing Peak Load (t=20s), Eco TrySuspend (t=75s), and Hard Discard (t=180s)",
+        "Private working set sampled once per second across 15 local fixture tabs",
         p,
     );
     svg_legend(&mut buf, report, 28.0, 76.0, p);
@@ -662,11 +672,7 @@ fn render_s4_timeline(report: &BenchmarkReport, theme: ChartTheme) -> String {
     }
 
     // Milestone vertical markers
-    for (sec, label) in [
-        (20.0, "t=20s Peak"),
-        (75.0, "t=75s TrySuspend"),
-        (180.0, "t=180s Hard Discard"),
-    ] {
+    for (sec, label) in [(20.0, "t=20s"), (75.0, "t=75s"), (180.0, "t=180s")] {
         if sec <= max_sec {
             let mx = left + (sec / max_sec) * cw;
             let _ = writeln!(
@@ -766,11 +772,11 @@ fn render_s4_timeline(report: &BenchmarkReport, theme: ChartTheme) -> String {
 }
 
 // ============================================================================
-// Chart 4: Cold Start & GPU VRAM Side-by-Side (800 x 420 -> 1600 x 840 @2x PNG)
+// Chart 4: Cold Start & GPU VRAM Side-by-Side (dynamic height)
 // ============================================================================
 fn render_cold_start_and_gpu(report: &BenchmarkReport, theme: ChartTheme) -> String {
     let p = theme.palette();
-    let (w, h) = (800_u32, 420_u32);
+    let (w, h) = (800_u32, 180 + 63 * report.browsers.len().max(4) as u32);
     let mut buf = svg_open(w, h, p);
 
     svg_header(
@@ -815,7 +821,7 @@ fn render_cold_start_and_gpu(report: &BenchmarkReport, theme: ChartTheme) -> Str
     let ms_scale = nice_ceil(max_ms * 1.18);
 
     for (idx, b) in report.browsers.iter().enumerate() {
-        let y = 122.0 + (idx as f64) * 60.0;
+        let y = 122.0 + (idx as f64) * 63.0;
         let _ = writeln!(
             buf,
             "<text x=\"44\" y=\"{:.1}\" fill=\"{}\" font-family=\"Segoe UI\" font-size=\"11\" font-weight=\"600\">{}</text>",
@@ -839,6 +845,15 @@ fn render_cold_start_and_gpu(report: &BenchmarkReport, theme: ChartTheme) -> Str
             continue;
         }
         if let Some(s1) = &b.s1_cold_start {
+            if s1.first_paint_ms.is_empty() || s1.full_load_ms.is_empty() {
+                let _ = writeln!(
+                    buf,
+                    r#"<text x="44" y="{}" fill="{}" font-size="11">Incomplete beacon data</text>"#,
+                    y + 30.0,
+                    p.subtle
+                );
+                continue;
+            }
             let max_w = 240.0_f64;
             let hwnd_w = ((s1.first_hwnd_ms.p50 / ms_scale) * max_w).clamp(2.0, max_w);
             let fp_total = s1.first_paint_ms.p50.max(s1.first_hwnd_ms.p50);
@@ -863,7 +878,7 @@ fn render_cold_start_and_gpu(report: &BenchmarkReport, theme: ChartTheme) -> Str
                 "<rect x=\"44\" y=\"{:.1}\" width=\"{hwnd_w:.1}\" height=\"18\" rx=\"3\" fill=\"{col}\"/>",
                 y + 19.0
             );
-            let lbl = format!("{fp_total:.0} ms");
+            let lbl = format!("{:.0} ms", s1.first_paint_ms.p50);
             let _ = writeln!(
                 buf,
                 "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"Consolas\" font-size=\"10\">{lbl}</text>",
@@ -897,7 +912,7 @@ fn render_cold_start_and_gpu(report: &BenchmarkReport, theme: ChartTheme) -> Str
     let gpu_scale = nice_ceil(max_gpu * 1.2);
 
     for (idx, b) in report.browsers.iter().enumerate() {
-        let y = 122.0 + (idx as f64) * 60.0;
+        let y = 122.0 + (idx as f64) * 63.0;
         let _ = writeln!(
             buf,
             "<text x=\"424\" y=\"{:.1}\" fill=\"{}\" font-family=\"Segoe UI\" font-size=\"11\" font-weight=\"600\">{}</text>",
@@ -965,11 +980,11 @@ fn render_cold_start_and_gpu(report: &BenchmarkReport, theme: ChartTheme) -> Str
 }
 
 // ============================================================================
-// Chart 5: Low-Spec 2-Core Simulation S7 (800 x 420 -> 1600 x 840 @2x PNG)
+// Chart 5: Low-Spec 2-Core Simulation S7 (dynamic height)
 // ============================================================================
 fn render_low_spec_2core(report: &BenchmarkReport, theme: ChartTheme) -> String {
     let p = theme.palette();
-    let (w, h) = (800_u32, 420_u32);
+    let (w, h) = (800_u32, 180 + 63 * report.browsers.len().max(4) as u32);
     let mut buf = svg_open(w, h, p);
 
     svg_header(
@@ -1043,7 +1058,7 @@ fn render_low_spec_2core(report: &BenchmarkReport, theme: ChartTheme) -> String 
         let scale = nice_ceil(max_v * 1.18);
 
         for (b_idx, b) in report.browsers.iter().enumerate() {
-            let y = 146.0 + (b_idx as f64) * 56.0;
+            let y = 146.0 + (b_idx as f64) * 37.0;
             let _ = writeln!(
                 buf,
                 "<text x=\"{:.0}\" y=\"{:.0}\" fill=\"{}\" font-family=\"Segoe UI\" font-size=\"10.5\">{}</text>",
@@ -1087,11 +1102,11 @@ fn render_low_spec_2core(report: &BenchmarkReport, theme: ChartTheme) -> String 
 }
 
 // ============================================================================
-// Chart 6: Adblock & Disk/Background Footprint (800 x 420 -> 1600 x 840 @2x PNG)
+// Chart 6: Adblock & Disk/Background Footprint (dynamic height)
 // ============================================================================
 fn render_adblock_and_footprint(report: &BenchmarkReport, theme: ChartTheme) -> String {
     let p = theme.palette();
-    let (w, h) = (800_u32, 420_u32);
+    let (w, h) = (800_u32, 180 + 63 * report.browsers.len().max(4) as u32);
     let mut buf = svg_open(w, h, p);
 
     svg_header(
@@ -1123,7 +1138,7 @@ fn render_adblock_and_footprint(report: &BenchmarkReport, theme: ChartTheme) -> 
     );
 
     for (idx, b) in report.browsers.iter().enumerate() {
-        let y = 122.0 + (idx as f64) * 60.0;
+        let y = 122.0 + (idx as f64) * 63.0;
         let _ = writeln!(
             buf,
             "<text x=\"44\" y=\"{:.1}\" fill=\"{}\" font-family=\"Segoe UI\" font-size=\"11\" font-weight=\"600\">{}</text>",
@@ -1142,6 +1157,13 @@ fn render_adblock_and_footprint(report: &BenchmarkReport, theme: ChartTheme) -> 
                 buf,
                 "<text x=\"52\" y=\"{:.1}\" fill=\"{}\" font-family=\"Consolas\" font-size=\"9.5\">N/A (not installed on host)</text>",
                 y + 31.5,
+                p.subtle
+            );
+        } else if b.s5_adblock.is_none() {
+            let _ = writeln!(
+                buf,
+                r#"<text x="44" y="{}" fill="{}" font-size="11">N/A (no beacon)</text>"#,
+                y + 30.0,
                 p.subtle
             );
         } else if let Some(s5) = &b.s5_adblock {
@@ -1191,7 +1213,7 @@ fn render_adblock_and_footprint(report: &BenchmarkReport, theme: ChartTheme) -> 
     let disk_scale = nice_ceil(max_disk * 1.18);
 
     for (idx, b) in report.browsers.iter().enumerate() {
-        let y = 122.0 + (idx as f64) * 60.0;
+        let y = 122.0 + (idx as f64) * 63.0;
         let _ = writeln!(
             buf,
             "<text x=\"424\" y=\"{:.1}\" fill=\"{}\" font-family=\"Segoe UI\" font-size=\"11\" font-weight=\"600\">{}</text>",
@@ -1214,7 +1236,15 @@ fn render_adblock_and_footprint(report: &BenchmarkReport, theme: ChartTheme) -> 
             );
             continue;
         }
-        let disk_mb = b.s8_footprint.installed_disk_mb.unwrap_or(0.0);
+        let Some(disk_mb) = b.s8_footprint.installed_disk_mb else {
+            let _ = writeln!(
+                buf,
+                r#"<text x="424" y="{}" fill="{}" font-size="11">N/A</text>"#,
+                y + 30.0,
+                p.subtle
+            );
+            continue;
+        };
         let bw = ((disk_mb / disk_scale) * 235.0).clamp(3.0, 235.0);
         let col = p.browser_color(b.browser);
         let _ = writeln!(

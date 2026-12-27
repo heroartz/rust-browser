@@ -346,12 +346,67 @@ mod tests {
 
         let client = HttpClient::new().with_extra_root_certs(&[cert_der]);
         let req = HttpRequest::get(&format!("https://localhost:{port}/h2test")).expect("req");
-        let resp = client.fetch(req).await.expect("h2 tls fetch");
+        let resp = client.fetch_http3(req).await.expect("fallback to h2 tls");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.version, HttpVersion::Http2);
         assert_eq!(resp.body, b"hello-http2-tls13");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_h3_round_trip() {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = rcgen::generate_simple_self_signed(vec![String::from("127.0.0.1")])
+            .expect("certificate");
+        let der = cert.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).expect("key");
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS")
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key)
+            .expect("server");
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let config = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic config");
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(config)),
+            "127.0.0.1:0".parse().expect("address"),
+        )
+        .expect("bind");
+        let addr = server.local_addr().expect("udp");
+        let task = tokio::spawn(async move {
+            let c = server
+                .accept()
+                .await
+                .expect("incoming")
+                .await
+                .expect("handshake");
+            let mut h3 = h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(c))
+                .await
+                .expect("h3");
+            let resolver = h3.accept().await.expect("accept").expect("request");
+            let (request, mut stream) = resolver.resolve_request().await.expect("headers");
+            assert_eq!(request.uri().path(), "/test");
+            stream
+                .send_response(http::Response::new(()))
+                .await
+                .expect("send headers");
+            stream
+                .send_data(Bytes::from_static(b"quic"))
+                .await
+                .expect("body");
+            stream.finish().await.expect("fin");
+            let _ = h3.accept().await;
+        });
+        let client = HttpClient::new().with_extra_root_certs(&[der]);
+        let req = HttpRequest::get(&format!("https://{addr}/test")).expect("url");
+        let response = client.fetch_http3(req).await.expect("http/3");
+        assert_eq!(response.version, HttpVersion::Http3);
+        assert_eq!(response.body, b"quic");
+        task.abort();
     }
 
     #[tokio::test]

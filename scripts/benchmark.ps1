@@ -16,7 +16,7 @@ param(
     [switch]$SyncReadme,
     [switch]$RenderOnly,
     [switch]$SkipBuild,
-    [string]$Browsers = "velo,chrome,brave,zen"
+    [string]$Browsers = "velo,webview2,edge,chrome,brave,zen"
 )
 
 $ErrorActionPreference = "Stop"

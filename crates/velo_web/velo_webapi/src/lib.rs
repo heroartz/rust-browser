@@ -91,6 +91,17 @@ pub struct WebApiHandle {
 }
 
 impl WebApiHandle {
+    pub fn set_low_memory(&self, low: bool) {
+        self.media_hub.borrow().set_low_memory(low);
+    }
+    #[must_use]
+    pub fn playback_time(&self) -> Option<f64> {
+        self.media_hub.borrow().playback_time()
+    }
+    #[must_use]
+    pub fn playing(&self) -> bool {
+        self.media_hub.borrow().playing()
+    }
     /// Pumps all ready network/socket/SSE/worker/WebRTC completions into `vm` and drains microtasks.
     pub fn pump(&self, vm: &mut Vm) -> Result<usize, VmError> {
         let mut count = 0usize;

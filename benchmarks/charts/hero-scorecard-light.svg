@@ -5,28 +5,28 @@
 <rect x="28" y="74" width="238" height="120" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
 <rect x="29" y="74" width="236" height="2.5" rx="1" fill="#2563EB"/>
 <text x="44" y="100" fill="#52525B" font-family="Consolas" font-size="10" font-weight="600">COLD START PAINT</text>
-<text x="44" y="142" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">539 ms</text>
-<text x="44" y="172" fill="#16A34A" font-family="Segoe UI" font-size="11">-86.4% vs Google Chrome (3978 ms)</text>
+<text x="44" y="142" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">120 ms</text>
+<text x="44" y="172" fill="#16A34A" font-family="Segoe UI" font-size="11">-83.5% vs Brave (724 ms)</text>
 <rect x="281" y="74" width="238" height="120" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
 <rect x="282" y="74" width="236" height="2.5" rx="1" fill="#2563EB"/>
 <text x="297" y="100" fill="#52525B" font-family="Consolas" font-size="10" font-weight="600">IDLE RAM (PRIVATE WS)</text>
-<text x="297" y="142" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">15 MB</text>
-<text x="297" y="172" fill="#16A34A" font-family="Segoe UI" font-size="11">-94.8% vs Google Chrome (291 MB)</text>
+<text x="297" y="142" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">2 MB</text>
+<text x="297" y="172" fill="#16A34A" font-family="Segoe UI" font-size="11">-86.0% vs Velo WebView2 (15 MB)</text>
 <rect x="534" y="74" width="238" height="120" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
 <rect x="535" y="74" width="236" height="2.5" rx="1" fill="#2563EB"/>
-<text x="550" y="100" fill="#52525B" font-family="Consolas" font-size="10" font-weight="600">15-TAB AFTER DISCARD</text>
-<text x="550" y="142" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">70 MB</text>
-<text x="550" y="172" fill="#16A34A" font-family="Segoe UI" font-size="11">-76.3% vs Google Chrome (296 MB)</text>
+<text x="550" y="100" fill="#52525B" font-family="Consolas" font-size="10" font-weight="600">15-TAB END OF TRACE</text>
+<text x="550" y="142" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">89 MB</text>
+<text x="550" y="172" fill="#52525B" font-family="Segoe UI" font-size="11">+2.6% vs Velo WebView2 (87 MB)</text>
 <rect x="28" y="208" width="365" height="122" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
 <rect x="29" y="208" width="363" height="2.5" rx="1" fill="#2563EB"/>
 <text x="44" y="234" fill="#52525B" font-family="Consolas" font-size="10" font-weight="600">5-TAB GPU MEMORY</text>
-<text x="44" y="276" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">129 MB</text>
-<text x="44" y="306" fill="#52525B" font-family="Segoe UI" font-size="11">+335.6% vs Google Chrome (30 MB)</text>
+<text x="44" y="276" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">0 MB</text>
+<text x="44" y="306" fill="#16A34A" font-family="Segoe UI" font-size="11">-100.0% vs Google Chrome (35 MB)</text>
 <rect x="407" y="208" width="365" height="122" rx="8" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1"/>
 <rect x="408" y="208" width="363" height="2.5" rx="1" fill="#2563EB"/>
 <text x="423" y="234" fill="#52525B" font-family="Consolas" font-size="10" font-weight="600">BACKGROUND SERVICES</text>
 <text x="423" y="276" fill="#09090B" font-family="Consolas" font-size="28" font-weight="700">0</text>
-<text x="423" y="306" fill="#16A34A" font-family="Segoe UI" font-size="11">Google Chrome: 2 closed updater/tasks</text>
+<text x="423" y="306" fill="#16A34A" font-family="Segoe UI" font-size="11">Brave: 3 closed updater/tasks</text>
 <line x1="28" y1="348" x2="772" y2="348" stroke="#E4E4E7" stroke-width="1"/>
-<text x="28" y="367" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=3 p50 · 2026-12-26 · N/A: Brave</text>
+<text x="28" y="367" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=1 p50 · 2026-12-27</text>
 </svg>

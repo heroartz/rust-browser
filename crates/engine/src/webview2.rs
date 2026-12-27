@@ -556,6 +556,46 @@ impl WebView2Engine {
         }
     }
 
+    pub(crate) fn import_cookies(
+        &self,
+        cookies: &[crate::TransferredCookie],
+    ) -> windows_core::Result<()> {
+        use crate::drm_fallback::CookiePolicy;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+        };
+        use windows_core::HSTRING;
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let core = self.core_webview2().cast::<ICoreWebView2_2>()?;
+        // SAFETY: COM objects stay on the controller apartment. HSTRING inputs live through CreateCookie.
+        unsafe {
+            let manager = core.CookieManager()?;
+            for c in cookies {
+                let item = manager.CreateCookie(
+                    &HSTRING::from(&c.name),
+                    &HSTRING::from(&c.value),
+                    &HSTRING::from(&c.domain),
+                    &HSTRING::from(&c.path),
+                )?;
+                item.SetIsHttpOnly(c.http_only)?;
+                item.SetIsSecure(c.secure)?;
+                item.SetSameSite(match c.same_site {
+                    CookiePolicy::Strict => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+                    CookiePolicy::Lax => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                    CookiePolicy::None => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                })?;
+                if let Some(exp) = c.expires_unix {
+                    item.SetExpires(exp as f64)?;
+                }
+                manager.AddOrUpdateCookie(&item)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clears cookies and web storage (`localStorage` / `sessionStorage`) strictly for `origin_url`.
     pub fn clear_site_data(&self, origin_url: &str) {
         let core = self.core_webview2();

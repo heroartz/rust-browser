@@ -252,6 +252,7 @@ pub enum Message {
     // Settings (`velo://settings`)
     SelectSettingsSection(SettingsSection),
     SettingsSearchChanged(String),
+    SelectNativeEngine,
     SetPerformanceProfile(PerformanceProfile),
     SetStartupBehavior(StartupBehavior),
     SetTheme(ThemeMode),
@@ -1509,6 +1510,11 @@ impl BrowserApp {
                         self.refresh_browser_profiles_async(false);
                     }
                     self.refresh_import_caches();
+                }
+            }
+            Message::SelectNativeEngine => {
+                if let Some(opts) = LAUNCH_OPTIONS.get() {
+                    crate::native::save_engine(opts, "velo-native");
                 }
             }
             Message::SettingsSearchChanged(query) => {

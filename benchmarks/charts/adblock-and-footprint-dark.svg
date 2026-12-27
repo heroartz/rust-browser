@@ -1,44 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
-<rect width="800" height="420" rx="10" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="558" viewBox="0 0 800 558">
+<rect width="800" height="558" rx="10" fill="#09090B" stroke="#27272A" stroke-width="1"/>
 <text x="28" y="34" fill="#FAFAFA" font-family="Segoe UI" font-size="16" font-weight="600">S5 Adblock Efficiency &amp; S8 Disk / Background Footprint</text>
 <text x="28" y="53" fill="#A1A1AA" font-family="Segoe UI" font-size="11">Left: Local /fixtures/ad-heavy blocked requests (%) &amp; saved payload KB · Right: Installed Disk MB &amp; Closed Background Daemons</text>
 <rect x="28" y="72" width="364" height="304" rx="8" fill="#111113" stroke="#27272A" stroke-width="1"/>
 <rect x="408" y="72" width="364" height="304" rx="8" fill="#111113" stroke="#27272A" stroke-width="1"/>
 <text x="44" y="96" fill="#FAFAFA" font-family="Segoe UI" font-size="12.5" font-weight="600">S5 — Built-In Adblock Shield (% Blocked)</text>
 <text x="424" y="96" fill="#FAFAFA" font-family="Segoe UI" font-size="12.5" font-weight="600">S8 — Installed Footprint &amp; Closed Daemons</text>
-<text x="44" y="134.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Velo</text>
-<rect x="44" y="141.0" width="240.0" height="18" rx="3" fill="#18181B"/>
-<rect x="44" y="141.0" width="240.0" height="18" rx="3" fill="#3B82F6"/>
-<text x="292.0" y="154.0" fill="#FAFAFA" font-family="Consolas" font-size="10">100.0%</text>
-<text x="44" y="171.0" fill="#71717A" font-family="Consolas" font-size="8.5">42/42 blocked · 413 KB saved · Load 228 ms</text>
-<text x="44" y="194.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Google Chrome</text>
-<rect x="44" y="201.0" width="240.0" height="18" rx="3" fill="#18181B"/>
-<rect x="44" y="201.0" width="57.1" height="18" rx="3" fill="#A1A1AA"/>
-<text x="292.0" y="214.0" fill="#FAFAFA" font-family="Consolas" font-size="10">23.8%</text>
-<text x="44" y="231.0" fill="#71717A" font-family="Consolas" font-size="8.5">10/42 blocked · 55 KB saved · Load 1074 ms</text>
-<text x="44" y="254.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Brave</text>
-<rect x="44" y="261.0" width="180" height="18" rx="3" fill="none" stroke="#27272A" stroke-dasharray="3,2"/>
-<text x="52" y="273.5" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed on host)</text>
-<text x="44" y="314.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Zen Browser</text>
-<rect x="44" y="321.0" width="240.0" height="18" rx="3" fill="#18181B"/>
-<rect x="44" y="321.0" width="34.3" height="18" rx="3" fill="#52525B"/>
-<text x="292.0" y="334.0" fill="#FAFAFA" font-family="Consolas" font-size="10">14.3%</text>
-<text x="44" y="351.0" fill="#71717A" font-family="Consolas" font-size="8.5">6/42 blocked · 0 KB saved · Load 330 ms</text>
-<text x="424" y="134.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Velo</text>
-<rect x="424" y="141.0" width="5.0" height="18" rx="3" fill="#3B82F6"/>
-<text x="437.0" y="154.0" fill="#FAFAFA" font-family="Consolas" font-size="10">15.8 MB</text>
+<text x="44" y="134.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Velo native</text>
+<text x="44" y="152" fill="#71717A" font-size="11">N/A (no beacon)</text>
+<text x="44" y="197.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Velo WebView2</text>
+<rect x="44" y="204.0" width="240.0" height="18" rx="3" fill="#18181B"/>
+<rect x="44" y="204.0" width="240.0" height="18" rx="3" fill="#a17ee8"/>
+<text x="292.0" y="217.0" fill="#FAFAFA" font-family="Consolas" font-size="10">100.0%</text>
+<text x="44" y="234.0" fill="#71717A" font-family="Consolas" font-size="8.5">42/42 blocked · 413 KB saved · Load 242 ms</text>
+<text x="44" y="260.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Edge</text>
+<rect x="44" y="267.0" width="240.0" height="18" rx="3" fill="#18181B"/>
+<rect x="44" y="267.0" width="142.8" height="18" rx="3" fill="#1c99af"/>
+<text x="292.0" y="280.0" fill="#FAFAFA" font-family="Consolas" font-size="10">59.5%</text>
+<text x="44" y="297.0" fill="#71717A" font-family="Consolas" font-size="8.5">25/42 blocked · 236 KB saved · Load 1447 ms</text>
+<text x="44" y="323.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Google Chrome</text>
+<rect x="44" y="330.0" width="240.0" height="18" rx="3" fill="#18181B"/>
+<rect x="44" y="330.0" width="102.9" height="18" rx="3" fill="#A1A1AA"/>
+<text x="292.0" y="343.0" fill="#FAFAFA" font-family="Consolas" font-size="10">42.9%</text>
+<text x="44" y="360.0" fill="#71717A" font-family="Consolas" font-size="8.5">18/42 blocked · 146 KB saved · Load 234 ms</text>
+<text x="44" y="386.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Brave</text>
+<rect x="44" y="393.0" width="240.0" height="18" rx="3" fill="#18181B"/>
+<rect x="44" y="393.0" width="114.3" height="18" rx="3" fill="#71717A"/>
+<text x="292.0" y="406.0" fill="#FAFAFA" font-family="Consolas" font-size="10">47.6%</text>
+<text x="44" y="423.0" fill="#71717A" font-family="Consolas" font-size="8.5">20/42 blocked · 170 KB saved · Load 296 ms</text>
+<text x="44" y="449.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Zen Browser</text>
+<rect x="44" y="456.0" width="240.0" height="18" rx="3" fill="#18181B"/>
+<rect x="44" y="456.0" width="34.3" height="18" rx="3" fill="#52525B"/>
+<text x="292.0" y="469.0" fill="#FAFAFA" font-family="Consolas" font-size="10">14.3%</text>
+<text x="44" y="486.0" fill="#71717A" font-family="Consolas" font-size="8.5">6/42 blocked · 0 KB saved · Load 320 ms</text>
+<text x="424" y="134.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Velo native</text>
+<rect x="424" y="141.0" width="3.0" height="18" rx="3" fill="#3B82F6"/>
+<text x="435.0" y="154.0" fill="#FAFAFA" font-family="Consolas" font-size="10">22.6 MB</text>
 <text x="424" y="171.0" fill="#22C55E" font-family="Consolas" font-size="8.5">Closed background services/tasks: 0 (0 svc, 0 tasks)</text>
-<text x="424" y="194.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Google Chrome</text>
-<rect x="424" y="201.0" width="166.8" height="18" rx="3" fill="#A1A1AA"/>
-<text x="598.8" y="214.0" fill="#FAFAFA" font-family="Consolas" font-size="10">532.5 MB</text>
-<text x="424" y="231.0" fill="#71717A" font-family="Consolas" font-size="8.5">Closed background services/tasks: 2 (2 svc, 0 tasks)</text>
-<text x="424" y="254.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Brave</text>
-<rect x="424" y="261.0" width="180" height="18" rx="3" fill="none" stroke="#27272A" stroke-dasharray="3,2"/>
-<text x="432" y="273.5" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed on host)</text>
-<text x="424" y="314.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Zen Browser</text>
-<rect x="424" y="321.0" width="136.7" height="18" rx="3" fill="#52525B"/>
-<text x="568.7" y="334.0" fill="#FAFAFA" font-family="Consolas" font-size="10">436.4 MB</text>
-<text x="424" y="351.0" fill="#71717A" font-family="Consolas" font-size="8.5">Closed background services/tasks: 1 (1 svc, 0 tasks)</text>
-<line x1="28" y1="388" x2="772" y2="388" stroke="#27272A" stroke-width="1"/>
-<text x="28" y="407" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=3 p50 · 2026-12-26 · N/A: Brave</text>
+<text x="424" y="197.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Velo WebView2</text>
+<rect x="424" y="204.0" width="3.0" height="18" rx="3" fill="#a17ee8"/>
+<text x="435.0" y="217.0" fill="#FAFAFA" font-family="Consolas" font-size="10">22.6 MB</text>
+<text x="424" y="234.0" fill="#22C55E" font-family="Consolas" font-size="8.5">Closed background services/tasks: 0 (0 svc, 0 tasks)</text>
+<text x="424" y="260.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Edge</text>
+<rect x="424" y="267.0" width="182.1" height="18" rx="3" fill="#1c99af"/>
+<text x="614.1" y="280.0" fill="#FAFAFA" font-family="Consolas" font-size="10">2324.3 MB</text>
+<text x="424" y="297.0" fill="#71717A" font-family="Consolas" font-size="8.5">Closed background services/tasks: 2 (2 svc, 0 tasks)</text>
+<text x="424" y="323.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Google Chrome</text>
+<rect x="424" y="330.0" width="41.7" height="18" rx="3" fill="#A1A1AA"/>
+<text x="473.7" y="343.0" fill="#FAFAFA" font-family="Consolas" font-size="10">532.5 MB</text>
+<text x="424" y="360.0" fill="#71717A" font-family="Consolas" font-size="8.5">Closed background services/tasks: 2 (2 svc, 0 tasks)</text>
+<text x="424" y="386.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Brave</text>
+<rect x="424" y="393.0" width="87.2" height="18" rx="3" fill="#71717A"/>
+<text x="519.2" y="406.0" fill="#FAFAFA" font-family="Consolas" font-size="10">1112.7 MB</text>
+<text x="424" y="423.0" fill="#71717A" font-family="Consolas" font-size="8.5">Closed background services/tasks: 3 (3 svc, 0 tasks)</text>
+<text x="424" y="449.0" fill="#FAFAFA" font-family="Segoe UI" font-size="11" font-weight="600">Zen Browser</text>
+<rect x="424" y="456.0" width="34.2" height="18" rx="3" fill="#52525B"/>
+<text x="466.2" y="469.0" fill="#FAFAFA" font-family="Consolas" font-size="10">436.4 MB</text>
+<text x="424" y="486.0" fill="#71717A" font-family="Consolas" font-size="8.5">Closed background services/tasks: 1 (1 svc, 0 tasks)</text>
+<line x1="28" y1="526" x2="772" y2="526" stroke="#27272A" stroke-width="1"/>
+<text x="28" y="545" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=1 p50 · 2026-12-27</text>
 </svg>

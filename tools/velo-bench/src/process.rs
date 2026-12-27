@@ -23,9 +23,9 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CreateProcessW, OpenProcess, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CreateProcessW, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, QueryFullProcessImageNameW,
+    ResumeThread, STARTUPINFOW, SetProcessAffinityMask, TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -37,18 +37,29 @@ use windows::core::{BOOL, PWSTR};
 #[serde(rename_all = "lowercase")]
 pub enum BrowserKind {
     Velo,
+    WebView2,
+    Edge,
     Chrome,
     Brave,
     Zen,
 }
 
 impl BrowserKind {
-    pub const ALL: [Self; 4] = [Self::Velo, Self::Chrome, Self::Brave, Self::Zen];
+    pub const ALL: [Self; 6] = [
+        Self::Velo,
+        Self::WebView2,
+        Self::Edge,
+        Self::Chrome,
+        Self::Brave,
+        Self::Zen,
+    ];
 
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Velo => "velo",
+            Self::WebView2 => "webview2",
+            Self::Edge => "edge",
             Self::Chrome => "chrome",
             Self::Brave => "brave",
             Self::Zen => "zen",
@@ -58,7 +69,9 @@ impl BrowserKind {
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Velo => "Velo",
+            Self::Velo => "Velo native",
+            Self::WebView2 => "Velo WebView2",
+            Self::Edge => "Edge",
             Self::Chrome => "Google Chrome",
             Self::Brave => "Brave",
             Self::Zen => "Zen Browser",
@@ -69,6 +82,8 @@ impl BrowserKind {
     pub fn from_slug(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "velo" => Some(Self::Velo),
+            "webview2" => Some(Self::WebView2),
+            "edge" => Some(Self::Edge),
             "chrome" => Some(Self::Chrome),
             "brave" => Some(Self::Brave),
             "zen" => Some(Self::Zen),
@@ -157,7 +172,7 @@ fn locate_browser_binary(
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     match kind {
-        BrowserKind::Velo => {
+        BrowserKind::Velo | BrowserKind::WebView2 => {
             if let Some(p) = velo_override {
                 candidates.push(p.to_path_buf());
             }
@@ -167,6 +182,11 @@ fn locate_browser_binary(
             }
             if let Some(p) = &pf {
                 candidates.push(p.join("Velo").join("velo.exe"));
+            }
+        }
+        BrowserKind::Edge => {
+            for p in [&pf86, &pf, &local].into_iter().flatten() {
+                candidates.push(p.join("Microsoft/Edge/Application/msedge.exe"));
             }
         }
         BrowserKind::Chrome => {
@@ -236,7 +256,7 @@ fn locate_browser_binary(
 }
 
 fn detect_binary_version(kind: BrowserKind, exe: &Path, repo_root: &Path) -> String {
-    if kind == BrowserKind::Velo {
+    if matches!(kind, BrowserKind::Velo | BrowserKind::WebView2) {
         let cargo_toml = repo_root.join("Cargo.toml");
         if let Ok(raw) = std::fs::read_to_string(cargo_toml) {
             for line in raw.lines() {
@@ -267,7 +287,7 @@ fn detect_binary_version(kind: BrowserKind, exe: &Path, repo_root: &Path) -> Str
 }
 
 fn measure_installed_disk_mb(kind: BrowserKind, exe: &Path) -> Option<f64> {
-    if kind == BrowserKind::Velo {
+    if matches!(kind, BrowserKind::Velo | BrowserKind::WebView2) {
         let len = std::fs::metadata(exe).ok()?.len();
         return Some(round2(len as f64 / (1024.0 * 1024.0)));
     }
@@ -302,7 +322,7 @@ fn dir_size_bytes(path: &Path, depth: u8) -> u64 {
 }
 
 fn find_installer_size_mb(kind: BrowserKind, repo_root: &Path) -> Option<f64> {
-    if kind != BrowserKind::Velo {
+    if !matches!(kind, BrowserKind::Velo | BrowserKind::WebView2) {
         return None;
     }
     let dist = repo_root.join("dist");
@@ -323,7 +343,8 @@ fn find_installer_size_mb(kind: BrowserKind, repo_root: &Path) -> Option<f64> {
 
 fn audit_closed_background_footprint(kind: BrowserKind) -> (Vec<String>, Vec<String>, Vec<String>) {
     let patterns: &[&str] = match kind {
-        BrowserKind::Velo => &["VeloUpdate", "VeloService", "VeloHelper"],
+        BrowserKind::Velo | BrowserKind::WebView2 => &["VeloUpdate", "VeloService", "VeloHelper"],
+        BrowserKind::Edge => &["edgeupdate", "edgeupdatem"],
         BrowserKind::Chrome => &["GoogleUpdater", "gupdate", "GoogleUpdate"],
         BrowserKind::Brave => &["BraveElevation", "brave", "BraveSoftwareUpdate"],
         BrowserKind::Zen => &["ZenMaintenance", "MozillaMaintenance"],
@@ -394,7 +415,6 @@ fn audit_closed_background_footprint(kind: BrowserKind) -> (Vec<String>, Vec<Str
 
 /// Active isolated browser instance wrapped in a Windows Job Object.
 pub struct IsolatedBrowserRun {
-    pub kind: BrowserKind,
     pub root_pid: u32,
     pub profile_dir: PathBuf,
     pub launched_at: Instant,
@@ -459,7 +479,7 @@ impl IsolatedBrowserRun {
                 None,
                 None,
                 false,
-                CREATE_NEW_PROCESS_GROUP,
+                CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
                 None,
                 None,
                 &raw const startup,
@@ -476,7 +496,15 @@ impl IsolatedBrowserRun {
 
         // SAFETY: Assign root process to Job Object, apply optional 2-core affinity, close thread handle.
         unsafe {
-            let _ = AssignProcessToJobObject(job_handle, proc_info.hProcess);
+            if AssignProcessToJobObject(job_handle, proc_info.hProcess).is_err()
+                || ResumeThread(proc_info.hThread) == u32::MAX
+            {
+                let _ = TerminateProcess(proc_info.hProcess, 1);
+                let _ = CloseHandle(proc_info.hThread);
+                let _ = CloseHandle(proc_info.hProcess);
+                let _ = CloseHandle(job_handle);
+                return Err("failed to launch isolated browser job".into());
+            }
             if let Some(mask) = affinity_mask {
                 let _ = SetProcessAffinityMask(proc_info.hProcess, mask);
             }
@@ -484,7 +512,6 @@ impl IsolatedBrowserRun {
         }
 
         Ok(Self {
-            kind: install.kind,
             root_pid: proc_info.dwProcessId,
             profile_dir,
             launched_at,
@@ -497,32 +524,12 @@ impl IsolatedBrowserRun {
     /// Collects every live PID strictly belonging to this isolated browser run via:
     /// 1. Job Object PID list
     /// 2. Toolhelp32 PID/PPID descendant walk from `root_pid`
-    /// 3. Newly-spawned WebView2 / browser processes matching the same binary family spawned
-    ///    after launch (strictly excluding `preexisting_pids`).
     #[must_use]
     pub fn collect_pids(&self, affinity_mask: Option<usize>) -> Vec<u32> {
         let job_pids = query_job_pids(self.job_handle);
-        let (children_map, all_entries) = snapshot_process_graph();
-
-        let mut extra_matched = Vec::new();
-        for (pid, exe_name) in &all_entries {
-            if self.preexisting_pids.contains(pid) {
-                continue;
-            }
-            let lower = exe_name.to_ascii_lowercase();
-            let is_family_child = match self.kind {
-                BrowserKind::Velo => lower == "msedgewebview2.exe" || lower == "velo.exe",
-                BrowserKind::Chrome => lower == "chrome.exe",
-                BrowserKind::Brave => lower == "brave.exe",
-                BrowserKind::Zen => lower == "zen.exe" || lower == "plugin-container.exe",
-            };
-            if is_family_child {
-                extra_matched.push(*pid);
-            }
-        }
-
-        let pids =
-            collect_isolated_tree_pids(&children_map, &job_pids, self.root_pid, &extra_matched);
+        let (children_map, _) = snapshot_process_graph();
+        let mut pids = collect_isolated_tree_pids(&children_map, &job_pids, self.root_pid);
+        pids.retain(|pid| !self.preexisting_pids.contains(pid));
 
         if let Some(mask) = affinity_mask {
             for &pid in &pids {
@@ -547,7 +554,7 @@ impl IsolatedBrowserRun {
         None
     }
 
-    /// Terminates every process in the Job Object and any breakaway children, then removes
+    /// Terminates every process in the Job Object, then removes
     /// the temporary profile directory.
     pub fn terminate_and_cleanup(mut self) {
         self.terminate_inner();
@@ -555,16 +562,9 @@ impl IsolatedBrowserRun {
     }
 
     fn terminate_inner(&mut self) {
-        let extra_pids = self.collect_pids(None);
         // SAFETY: Terminating handles owned by this run.
         unsafe {
             let _ = TerminateJobObject(self.job_handle, 0);
-            for pid in extra_pids {
-                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                    let _ = TerminateProcess(h, 0);
-                    let _ = CloseHandle(h);
-                }
-            }
             if !self.process_handle.is_invalid() {
                 let _ = CloseHandle(self.process_handle);
                 self.process_handle = HANDLE::default();
@@ -597,11 +597,19 @@ fn build_command_line(
     let prof_str = profile_dir.display().to_string();
     let mut parts = vec![exe_q];
     match kind {
-        BrowserKind::Velo => {
+        BrowserKind::Velo | BrowserKind::WebView2 => {
             parts.push(format!("--user-data-dir={}", quote_arg(&prof_str)));
             parts.push(String::from("--fresh"));
+            parts.push(
+                if kind == BrowserKind::Velo {
+                    "--engine=velo-native"
+                } else {
+                    "--engine=webview2"
+                }
+                .into(),
+            );
         }
-        BrowserKind::Chrome | BrowserKind::Brave => {
+        BrowserKind::Edge | BrowserKind::Chrome | BrowserKind::Brave => {
             parts.push(format!("--user-data-dir={}", quote_arg(&prof_str)));
             parts.push(String::from("--no-first-run"));
             parts.push(String::from("--no-default-browser-check"));
@@ -727,16 +735,12 @@ pub fn collect_isolated_tree_pids(
     children_map: &HashMap<u32, Vec<u32>>,
     job_pids: &[u32],
     root_pid: u32,
-    extra_matched_pids: &[u32],
 ) -> Vec<u32> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     let mut result = Vec::new();
 
-    for &seed in std::iter::once(&root_pid)
-        .chain(job_pids.iter())
-        .chain(extra_matched_pids.iter())
-    {
+    for &seed in std::iter::once(&root_pid).chain(job_pids.iter()) {
         if seed != 0 && visited.insert(seed) {
             queue.push_back(seed);
         }
@@ -829,15 +833,13 @@ mod tests {
         let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
         map.insert(1000, vec![1001, 1002]); // root -> children
         map.insert(1002, vec![1003]); // nested child
-        map.insert(2000, vec![2001, 2002]); // breakaway WebView2 host matched by temp profile
+        map.insert(2000, vec![2001, 2002]); // unrelated new browser process
         map.insert(9000, vec![9001, 9002]); // user's own already-open Chrome (excluded!)
 
-        let collected = collect_isolated_tree_pids(&map, &[1000, 1004], 1000, &[2000]);
+        let collected = collect_isolated_tree_pids(&map, &[1000, 1004], 1000);
         let set: HashSet<u32> = collected.into_iter().collect();
-        assert_eq!(
-            set,
-            HashSet::from([1000, 1001, 1002, 1003, 1004, 2000, 2001, 2002])
-        );
+        assert_eq!(set, HashSet::from([1000, 1001, 1002, 1003, 1004]));
+        assert!(!set.contains(&2000));
         assert!(!set.contains(&9000));
         assert!(!set.contains(&9001));
     }

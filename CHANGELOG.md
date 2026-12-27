@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-27
+
+### Windows x64
+
+Velo now starts with the experimental Rust **velo-web** engine. Use **--engine=webview2** for the previous desktop UI or **--engine=velo-native** to explicitly select the Win32 shell. Set a persistent preference in the native Menu or WebView2 General settings. The two shells have different feature coverage.
+
+### Engine milestones
+
+- **M0** separated input, navigation and tab snapshots from backend-specific errors.
+- **M1** added the DOM and network stack, including HTTP/1.1, HTTP/2, TLS, cookies and cache validation.
+- **M2** connected CSS cascade, Flexbox, Grid, text layout, hit testing and software painting.
+- **M3** added the JavaScript VM, WebAssembly, Shadow DOM, custom elements, storage and browser APIs.
+- **M4** added media playback, MSE, canvas, graphics and audio APIs.
+- **M5** added isolation primitives, IPC, selected ECMAScript tests, pixel comparisons, SPA profiles and zstd decoding.
+- **M6** connected Win32 and Direct2D to the native runtime. Same-host HTTPS Alt-Svc can upgrade safe reads to HTTP/3 using quinn and h3. The WPT runner includes eight local cases and a scanner for compatible external tests.
+
+### Memory and DRM
+
+Idle windows wait for messages. Low-memory background tabs collect garbage and shrink image and GOP buffers. Critical pressure can discard inactive renderers and restore eligible form values, scroll, history and playback time on selection. Active and playing tabs stay resident.
+
+Widevine and PlayReady requests activate WebView2 for the affected tab and show a DRM badge. Zero-residue DRM fallback releases the environment when the last such tab leaves. A Windows integration test checks process and memory counters after teardown. Commercial playback remains unverified. Install WebView2 Runtime for fallback.
+
+### Measurement and compatibility
+
+The v2.5.0 Windows release candidate ran during compilation. Native and WebView2 respectively measured 120 and 1,829 ms to the first-paint beacon, 2.1 and 15.4 MB of idle private working set on a new tab, 35.5 and 260.7 MB at five tabs, and 89.1 and 86.8 MB at the end of the 90-second 15-tab trace. Idle CPU was 0.12% and 0.02%. The native ad fixture returned no report. Raw results are in benchmarks/results.json. The run covers Velo native, Velo WebView2, Edge, Chrome, Brave and Zen on a single Windows host. One measured run and 13.6% pre-run background CPU limit the conclusions. The native engine uses a single-process renderer and implements a subset of the web platform. The bundled tests do not certify compatibility with arbitrary sites.
+
+### Verify the download
+
+Download **SHA256SUMS.txt** alongside your ZIP or installer. Run **Get-FileHash -Algorithm SHA256 .\Velo-2.5.0-windows-x64-portable.zip** in PowerShell and compare the entire hash with the matching filename in SHA256SUMS.txt. For the installer, use **Velo-2.5.0-Setup.exe** instead. Extract the complete portable ZIP before starting velo.exe.
+
 ## [2.0.0] - 2026-12-27
 
 ### Performance

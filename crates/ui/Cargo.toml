@@ -12,6 +12,10 @@ name = "velo"
 path = "src/main.rs"
 
 [dependencies]
+velo-runtime = { path = "../velo_web/velo_runtime" }
+velo-paint = { path = "../velo_web/velo_paint" }
+velo-net = { path = "../velo_web/velo_net" }
+windows-core.workspace = true
 iced.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

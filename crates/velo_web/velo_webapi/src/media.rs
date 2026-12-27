@@ -117,6 +117,40 @@ pub struct MediaHostHub {
 }
 
 impl MediaHostHub {
+    pub fn playback_time(&self) -> Option<f64> {
+        self.elements
+            .values()
+            .map(|bound| bound.element.current_time)
+            .max_by(f64::total_cmp)
+    }
+    #[must_use]
+    pub fn playing(&self) -> bool {
+        self.elements
+            .values()
+            .any(|b| !b.element.paused && !b.element.ended)
+    }
+    pub fn set_low_memory(&self, low: bool) {
+        for (id, (_, rc)) in &self.media_sources {
+            let current = self
+                .elements
+                .values()
+                .find(|b| b.media_source_id == Some(*id))
+                .map_or(0.0, |b| b.element.current_time);
+            let mut source = rc.borrow_mut();
+            let budget = if low {
+                4 * 1024 * 1024
+            } else {
+                velo_media::mse::DEFAULT_SOURCE_BUFFER_BUDGET_BYTES
+            };
+            source.default_budget_bytes = budget;
+            for buffer in &mut source.source_buffers {
+                buffer.memory_budget_bytes = budget;
+                if low {
+                    buffer.evict_to_budget(current);
+                }
+            }
+        }
+    }
     #[must_use]
     pub fn new(prefer_hardware: bool) -> Self {
         Self {

@@ -33,6 +33,14 @@ pub struct TransferredCookie {
     pub secure: bool,
     pub http_only: bool,
     pub expires_unix: Option<i64>,
+    pub same_site: CookiePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookiePolicy {
+    Strict,
+    Lax,
+    None,
 }
 
 /// Persistent / in-memory cache of origins known to require proprietary DRM (Widevine / PlayReady)
@@ -155,11 +163,10 @@ impl DrmEnvironmentBackend for WebView2PoolDrmAdapter<'_> {
         &mut self,
         tab_id: TabId,
         url: &str,
-        _cookies: &[TransferredCookie],
+        cookies: &[TransferredCookie],
     ) -> EngineResult<()> {
-        let _ = self
-            .pool
-            .ensure_tab(tab_id, url, self.bounds, self.color_scheme, true)?;
+        self.pool
+            .open_with_cookies(tab_id, url, self.bounds, self.color_scheme, cookies)?;
         let _ = self.pool.show_only(Some(tab_id), self.bounds);
         Ok(())
     }
@@ -240,6 +247,10 @@ impl<B: DrmEnvironmentBackend> ZeroResidueDrmManager<B> {
         &self.backend
     }
 
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
     #[must_use]
     pub const fn total_fallback_handoffs(&self) -> u64 {
         self.total_fallback_handoffs
@@ -267,8 +278,11 @@ impl<B: DrmEnvironmentBackend> ZeroResidueDrmManager<B> {
         key_system: &str,
         cookies: Vec<TransferredCookie>,
     ) -> EngineResult<()> {
+        if let Err(err) = self.backend.open_drm_tab(tab_id, url, &cookies) {
+            self.release_env_if_no_drm_tabs();
+            return Err(err);
+        }
         self.cache.record(origin, key_system);
-        self.backend.open_drm_tab(tab_id, url, &cookies)?;
         self.active_drm_tabs.insert(tab_id);
         self.transferred_cookies.insert(tab_id, cookies);
         self.total_fallback_handoffs += 1;
@@ -424,6 +438,7 @@ mod tests {
             secure: true,
             http_only: true,
             expires_unix: None,
+            same_site: CookiePolicy::Lax,
         };
         mgr.on_drm_fallback_requested(
             tab1,

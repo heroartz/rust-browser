@@ -130,22 +130,22 @@ pub fn build_readme_benchmark_block(report: &BenchmarkReport) -> String {
         (
             "hero-scorecard",
             "Velo Browser Technical Benchmark Overview Scorecard",
-            "At-a-glance median (`p50`) comparison across cold start, idle RAM, 15-tab post-discard memory, GPU VRAM, and zero closed background daemons.",
+            "At-a-glance median (`p50`) comparison across cold start, idle RAM, 15-tab end-of-run memory, GPU VRAM, and background services.",
         ),
         (
             "memory-lifecycle",
             "Browser Memory Lifecycle — Private Working Set and Commit Charge",
-            "Full process-tree `PrivateWorkingSetSize` (`p50 ± IQR`) and Commit Charge across Idle, 5-Tab Heavy Load, 15-Tab Peak, and 15-Tab Post-Discard.",
+            "Full process-tree `PrivateWorkingSetSize` (`p50 ± IQR`) and Commit Charge across Idle, 5-Tab Heavy Load, 15-Tab Peak, and 15-Tab End.",
         ),
         (
             "s4-memory-timeline",
             "S4 15-Tab Memory Timeline and Automatic Reclamation Curve",
-            "1-second resolution memory curve showing peak load (`t=20s`), Eco `TrySuspend` (`t=75s`), and automatic Hard Discard (`t=180s`).",
+            "One sample per second across 15 tabs. The trace ends at the configured duration.",
         ),
         (
             "cold-start-and-gpu",
             "Cold Start Phases and 5-Tab GPU / VRAM Usage",
-            "Stacked cold-start timing (`HWND` → `First Paint` → `Full Load`) alongside PDH Dedicated + Shared GPU memory illustrating Velo's single-GPU `tiny-skia` UI separation.",
+            "Stacked cold-start timing (`HWND` → `First Paint` → `Full Load`) alongside PDH Dedicated + Shared GPU memory for the five-tab workload.",
         ),
         (
             "low-spec-2core",
@@ -160,6 +160,9 @@ pub fn build_readme_benchmark_block(report: &BenchmarkReport) -> String {
     ];
 
     for (slug, alt, caption) in chart_entries {
+        if slug == "low-spec-2core" && !report.low_spec_simulated {
+            continue;
+        }
         let _ = writeln!(md, "<picture>");
         let _ = writeln!(
             md,
@@ -191,7 +194,11 @@ pub fn build_readme_benchmark_block(report: &BenchmarkReport) -> String {
 
 fn build_results_markdown(report: &BenchmarkReport) -> String {
     let mut md = String::from("# Velo Browser — Raw Benchmark Results\n\n");
-    md.push_str(&build_readme_benchmark_block(report));
+    md.push_str(
+        &build_readme_benchmark_block(report)
+            .replace("benchmarks/charts/", "charts/")
+            .replace("](benchmarks/", "]("),
+    );
     md
 }
 
@@ -203,7 +210,7 @@ fn build_summary_tables(report: &BenchmarkReport) -> String {
         .find(|b| b.browser == BrowserKind::Velo && b.installed);
 
     md.push_str("### Core Performance & Memory Table (`p50 ± IQR` · `p95` · `Δ% vs Velo`)\n\n");
-    md.push_str("| Browser | Version | S1 Cold Start Paint | S2 Idle Private WS | S3 5-Tab Private WS | S4 15-Tab Peak (`t=20s`) | S4 15-Tab End | S3 GPU Mem | S5 Adblock | S8 Disk / Daemons |\n");
+    md.push_str("| Browser | Version | S1 Cold Start Paint | S2 Idle Private WS | S3 5-Tab Private WS | S4 15-Tab Sample (`t=20s`) | S4 15-Tab End | S3 GPU Mem | S5 Adblock | S8 Disk / Daemons |\n");
     md.push_str("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
 
     for b in &report.browsers {
@@ -217,7 +224,12 @@ fn build_summary_tables(report: &BenchmarkReport) -> String {
         }
         let s1 = fmt_stat_vs(
             b.s1_cold_start.as_ref().map(|s| &s.first_paint_ms),
-            velo.and_then(|v| v.s1_cold_start.as_ref().map(|s| s.first_paint_ms.p50)),
+            velo.and_then(|v| {
+                v.s1_cold_start
+                    .as_ref()
+                    .filter(|s| !s.first_paint_ms.is_empty())
+                    .map(|s| s.first_paint_ms.p50)
+            }),
             b.browser == BrowserKind::Velo,
             "ms",
         );
@@ -266,8 +278,8 @@ fn build_summary_tables(report: &BenchmarkReport) -> String {
             |s| format!("{:.1}% ({:.0} KB)", s.blocked_percent, s.saved_kb.p50),
         );
         let footprint = format!(
-            "{:.1} MB / {} bg",
-            b.s8_footprint.installed_disk_mb.unwrap_or(0.0),
+            "{} / {} bg",
+            opt_mb(b.s8_footprint.installed_disk_mb),
             b.s8_footprint.total_background_items
         );
         let _ = writeln!(
@@ -277,9 +289,9 @@ fn build_summary_tables(report: &BenchmarkReport) -> String {
         );
     }
 
-    // Secondary table: Commit Charge, CPU, Restore Latency & S7 2-Core
-    md.push_str("\n### Commit Charge, Idle CPU, Restore Latency & 2-Core Simulation (`S2` / `S6` / `S7`)\n\n");
-    md.push_str("| Browser | S2 Idle Commit | S2 Idle CPU (`ms/min`) | S3 5-Tab Commit | S6 Restore Latency (`p50` / `p95`) | S7 2-Core Cold Start | S7 2-Core 15-Tab Commit |\n");
+    // Secondary table: Commit Charge, CPU, Fresh Launch Latency & S7 2-Core
+    md.push_str("\n### Commit Charge, Idle CPU, Fresh Launch Latency & 2-Core Simulation (`S2` / `S6` / `S7`)\n\n");
+    md.push_str("| Browser | S2 Idle Commit | S2 Idle CPU (`ms/min`) | S3 5-Tab Commit | S6 Fresh Launch Latency (`p50` / `p95`) | S7 2-Core Cold Start | S7 2-Core 15-Tab Commit |\n");
     md.push_str("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for b in &report.browsers {
         if !b.installed {
@@ -301,15 +313,19 @@ fn build_summary_tables(report: &BenchmarkReport) -> String {
             },
         );
         let s3_commit = opt_mb(b.s3_five_tabs.as_ref().map(|s| s.commit_mb.p50));
-        let s6 = b.s6_discard_restore.as_ref().map_or_else(
-            || String::from("N/A"),
-            |s| {
-                format!(
-                    "{:.0} / {:.0} ms",
-                    s.restore_latency_ms.p50, s.restore_latency_ms.p95
-                )
-            },
-        );
+        let s6 = b
+            .s6_discard_restore
+            .as_ref()
+            .filter(|s| s.restore_latency_ms.n > 0)
+            .map_or_else(
+                || String::from("N/A"),
+                |s| {
+                    format!(
+                        "{:.0} / {:.0} ms",
+                        s.restore_latency_ms.p50, s.restore_latency_ms.p95
+                    )
+                },
+            );
         let s7_cs = b.s7_low_spec_2core.as_ref().map_or_else(
             || String::from("Not run"),
             |s| format!("{:.0} ms", s.cold_start_first_paint_ms.p50),
@@ -360,10 +376,12 @@ fn opt_mb(v: Option<f64>) -> String {
 fn methodology_markdown() -> &'static str {
     r"# Velo Browser — Benchmark Methodology
 
-All measurements are collected by the zero-dependency native Rust harness (`tools/velo-bench`) directly via Win32 and Windows PDH APIs—never via high-overhead PowerShell/WMI polling loops.
+All measurements are collected by the native Rust harness (`tools/velo-bench`) directly via Win32 and Windows PDH APIs—never via high-overhead PowerShell/WMI polling loops.
+
+A missing beacon is reported as N/A. S2 opens the default new tab in both Velo modes and the local cold-start page in other browsers. S4 measures memory at the end of the trace without checking for discard. S6 measures a fresh launch. A single run cannot estimate variability. Different engines may execute different amounts of fixture work.
 
 ## 1. Strict Process Isolation & Attribution
-- Every browser run launches into a brand-new temporary profile directory (`--user-data-dir=<tmp>` for Velo, Chrome, and Brave; `-profile <tmp> -no-remote` for Zen Browser) and is cleaned up immediately after each run.
+- Every browser run launches into a brand-new temporary profile directory (`--user-data-dir=<tmp>` for Velo, Edge, Chrome, and Brave; `-profile <tmp> -no-remote` for Zen Browser) and is cleaned up immediately after each run.
 - **Dual-Layer Attribution:**
   1. The root process is assigned to a Windows **Job Object** (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
   2. `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` walks the full PID/PPID tree and joins newly spawned helper processes (Browser, Renderer, GPU, Network, Storage, Utility, Extension, Crashpad) while strictly excluding all PIDs that existed before the run started.
@@ -381,7 +399,7 @@ All measurements are collected by the zero-dependency native Rust harness (`tool
 - **CPU & I/O:** `GetProcessTimes`, `PageFaultCount/s`, `GetProcessIoCounters`, `GetProcessHandleCount`, and `GetGuiResources` (GDI/USER).
 
 ## 4. Scenarios (S1–S8) & Statistical Reporting
-- Each scenario executes **1 warmup + N measured runs** (`p50`, `p95`, `min`, `max`, `stddev`, `IQR`, and `Δ% vs Velo`).
+- Cold start uses **1 warmup + N measured runs**. The 15-tab trace is a single run (`p50`, `p95`, `min`, `max`, `stddev`, `IQR`, and `Δ% vs Velo`).
 - Pre-run 3-second host background CPU noise is checked via `GetSystemTimes` (flagged `noisy_host: true` if > 8%).
 - Uninstalled browsers are never fabricated or plotted as `0`; they are explicitly marked `N/A (not installed on host)`.
 "
@@ -422,7 +440,7 @@ mod tests {
                 browsers: vec![BrowserVersionRecord {
                     browser: String::from("Velo"),
                     installed: true,
-                    version: String::from("v2.0.0"),
+                    version: format!("v{}", env!("CARGO_PKG_VERSION")),
                 }],
             },
             browsers: vec![
@@ -430,7 +448,7 @@ mod tests {
                     browser: BrowserKind::Velo,
                     display_name: String::from("Velo"),
                     installed: true,
-                    version: String::from("v2.0.0"),
+                    version: format!("v{}", env!("CARGO_PKG_VERSION")),
                     s1_cold_start: Some(S1ColdStartResult {
                         first_hwnd_ms: s(110.0),
                         first_paint_ms: s(280.0),

@@ -8,6 +8,7 @@ mod classic_bar;
 mod downloads;
 mod icons;
 mod menu;
+mod native;
 mod overlays;
 mod pages;
 mod palette;
@@ -77,6 +78,12 @@ fn main() -> iced::Result {
 
     let launch_opts = parse_launch_options();
 
+    if native::selected(&launch_opts) {
+        if let Err(error) = native::run(&launch_opts) {
+            tracing::error!(%error,"native shell");
+        }
+        return Ok(());
+    }
     // 1. Verify Microsoft Edge WebView2 Runtime before opening a blank browser window.
     if !is_webview2_runtime_installed() {
         show_webview2_missing_dialog();

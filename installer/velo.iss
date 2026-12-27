@@ -2,7 +2,7 @@
 ; Synchronized with workspace Cargo.toml version via `/DAppVersion=X.Y.Z` (or fallback below).
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.5.0"
 #endif
 
 #ifndef BinaryPath
@@ -37,7 +37,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDirPath}
-OutputBaseFilename=velo-v{#AppVersion}-windows-x64-setup
+OutputBaseFilename=Velo-{#AppVersion}-Setup
 SetupIconFile=..\assets\velo.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
@@ -58,7 +58,8 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Explicitly package ONLY the compiled binary — never bundle local profile or DB files.
+Source: "..\target\release\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; Explicitly package the browser and its runtime loader — never bundle local profile or DB files.
 Source: "{#BinaryPath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -70,7 +71,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename:
 ; Register Velo in Windows "Default Apps" for http, https, .html, and .htm (per-user safe via HKA).
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo"; ValueType: string; ValueName: ""; ValueData: "{#AppName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#AppName}"
-Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Windows-native Rust + WebView2 minimal desktop browser"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Rust browser with native velo-web and optional WebView2"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#AppExeName},0"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "VeloHTML"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\Velo\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "VeloHTML"

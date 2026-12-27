@@ -5,7 +5,7 @@
     creates tag vX.Y.Z, and pushes main + tag to GitHub to trigger the automated Release workflow.
 
 .EXAMPLE
-    .\scripts\release.ps1 -Version 1.0.0
+    .\scripts\release.ps1 -Version 2.5.0
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -103,6 +103,10 @@ try {
             throw "cargo test failed with exit code $LASTEXITCODE"
         }
     }
+
+    cargo build --release
+    if ($LASTEXITCODE) { throw "Release build failed" }
+    & "$PSScriptRoot/package.ps1" -Version $Version
 
     # 7. Commit any pending release/version changes, tag, and push main + tag.
     git add -A

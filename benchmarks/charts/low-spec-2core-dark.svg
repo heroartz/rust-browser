@@ -1,54 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
-<rect width="800" height="420" rx="10" fill="#09090B" stroke="#27272A" stroke-width="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="558" viewBox="0 0 800 558">
+<rect width="800" height="558" rx="10" fill="#09090B" stroke="#27272A" stroke-width="1"/>
 <text x="28" y="34" fill="#FAFAFA" font-family="Segoe UI" font-size="16" font-weight="600">S7 — Constrained 2-Core CPU Simulation (Affinity Mask 0x03)</text>
 <text x="28" y="53" fill="#A1A1AA" font-family="Segoe UI" font-size="11">Entire browser process tree pinned to 2 logical cores: Cold Start First Paint, 5-Tab CPU %, and 15-Tab Commit RAM</text>
 <rect x="28.0" y="68.0" width="9" height="9" rx="2" fill="#3B82F6"/>
-<text x="41.0" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Velo</text>
-<rect x="81.6" y="68.0" width="9" height="9" rx="2" fill="#A1A1AA"/>
-<text x="94.6" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Google Chrome</text>
-<rect x="192.8" y="68.0" width="9" height="9" rx="2" fill="none" stroke="#71717A" stroke-dasharray="2,2"/>
-<text x="205.8" y="76.0" fill="#71717A" font-family="Segoe UI" font-size="10">Brave (N/A)</text>
-<rect x="282.6" y="68.0" width="9" height="9" rx="2" fill="#52525B"/>
-<text x="295.6" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Zen Browser</text>
-<rect x="28" y="96" width="240" height="280" rx="8" fill="#111113" stroke="#27272A" stroke-width="1"/>
-<text x="42" y="120" fill="#FAFAFA" font-family="Segoe UI" font-size="12" font-weight="600">Cold Start (ms)</text>
-<text x="42" y="146" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Velo</text>
-<rect x="42" y="153" width="14.7" height="16" rx="3" fill="#3B82F6"/>
-<text x="62.7" y="165" fill="#FAFAFA" font-family="Consolas" font-size="9.5">1509 ms</text>
-<text x="42" y="202" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Google Chrome</text>
-<rect x="42" y="209" width="3.0" height="16" rx="3" fill="#A1A1AA"/>
-<text x="51.0" y="221" fill="#FAFAFA" font-family="Consolas" font-size="9.5">0 ms</text>
-<text x="42" y="258" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Brave</text>
-<text x="42" y="276" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed)</text>
-<text x="42" y="314" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Zen Browser</text>
-<rect x="42" y="321" width="85.2" height="16" rx="3" fill="#52525B"/>
-<text x="133.2" y="333" fill="#FAFAFA" font-family="Consolas" font-size="9.5">8754 ms</text>
-<rect x="280" y="96" width="240" height="280" rx="8" fill="#111113" stroke="#27272A" stroke-width="1"/>
-<text x="294" y="120" fill="#FAFAFA" font-family="Segoe UI" font-size="12" font-weight="600">5-Tab CPU Load (%)</text>
-<text x="294" y="146" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Velo</text>
-<rect x="294" y="153" width="5.9" height="16" rx="3" fill="#3B82F6"/>
-<text x="305.9" y="165" fill="#FAFAFA" font-family="Consolas" font-size="9.5">1 %</text>
-<text x="294" y="202" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Google Chrome</text>
-<rect x="294" y="209" width="118.9" height="16" rx="3" fill="#A1A1AA"/>
-<text x="418.9" y="221" fill="#FAFAFA" font-family="Consolas" font-size="9.5">12 %</text>
-<text x="294" y="258" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Brave</text>
-<text x="294" y="276" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed)</text>
-<text x="294" y="314" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Zen Browser</text>
-<rect x="294" y="321" width="90.3" height="16" rx="3" fill="#52525B"/>
-<text x="390.3" y="333" fill="#FAFAFA" font-family="Consolas" font-size="9.5">9 %</text>
-<rect x="532" y="96" width="240" height="280" rx="8" fill="#111113" stroke="#27272A" stroke-width="1"/>
-<text x="546" y="120" fill="#FAFAFA" font-family="Segoe UI" font-size="12" font-weight="600">15-Tab Commit RAM (MB)</text>
-<text x="546" y="146" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Velo</text>
-<rect x="546" y="153" width="15.5" height="16" rx="3" fill="#3B82F6"/>
-<text x="567.5" y="165" fill="#FAFAFA" font-family="Consolas" font-size="9.5">318 MB</text>
-<text x="546" y="202" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Google Chrome</text>
-<rect x="546" y="209" width="24.6" height="16" rx="3" fill="#A1A1AA"/>
-<text x="576.6" y="221" fill="#FAFAFA" font-family="Consolas" font-size="9.5">506 MB</text>
-<text x="546" y="258" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Brave</text>
-<text x="546" y="276" fill="#71717A" font-family="Consolas" font-size="9.5">N/A (not installed)</text>
-<text x="546" y="314" fill="#A1A1AA" font-family="Segoe UI" font-size="10.5">Zen Browser</text>
-<rect x="546" y="321" width="103.5" height="16" rx="3" fill="#52525B"/>
-<text x="655.5" y="333" fill="#FAFAFA" font-family="Consolas" font-size="9.5">2126 MB</text>
-<line x1="28" y1="388" x2="772" y2="388" stroke="#27272A" stroke-width="1"/>
-<text x="28" y="407" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=3 p50 · 2026-12-26 · N/A: Brave</text>
+<text x="41.0" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Velo native</text>
+<rect x="126.4" y="68.0" width="9" height="9" rx="2" fill="#a17ee8"/>
+<text x="139.4" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Velo WebView2</text>
+<rect x="237.6" y="68.0" width="9" height="9" rx="2" fill="#1c99af"/>
+<text x="250.6" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Edge</text>
+<rect x="291.2" y="68.0" width="9" height="9" rx="2" fill="#A1A1AA"/>
+<text x="304.2" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Google Chrome</text>
+<rect x="402.4" y="68.0" width="9" height="9" rx="2" fill="#71717A"/>
+<text x="415.4" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Brave</text>
+<rect x="462.4" y="68.0" width="9" height="9" rx="2" fill="#52525B"/>
+<text x="475.4" y="76.0" fill="#FAFAFA" font-family="Segoe UI" font-size="10.5">Zen Browser</text>
+<rect x="28" y="104" width="744" height="256" rx="8" fill="#111113" stroke="#27272A" stroke-dasharray="5,4"/>
+<text x="400" y="222" text-anchor="middle" fill="#FAFAFA" font-family="Segoe UI" font-size="14" font-weight="600">2-Core Affinity Benchmark (S7) Not Run in This Pass</text>
+<text x="400" y="246" text-anchor="middle" fill="#A1A1AA" font-family="Consolas" font-size="11">Run: pwsh -File scripts/benchmark.ps1 -Runs 5 -SimulateLowSpec</text>
+<line x1="28" y1="526" x2="772" y2="526" stroke="#27272A" stroke-width="1"/>
+<text x="28" y="545" fill="#71717A" font-family="Consolas" font-size="8.5">12th Gen Intel(R) Core(T (16T, 16GB) · Intel(R) Iris(R) Xe Gr · WV2 159.0.4402.78 · N=1 p50 · 2026-12-27</text>
 </svg>

@@ -165,7 +165,7 @@ fn print_help() {
            --s4-secs <S>          S4 15-tab timeline duration in seconds (default: 190)\n\
            --simulate-low-spec    Run S7 with 2-core affinity mask (0x03)\n\
            --include-live-web     Include optional live-web sanity category\n\
-           --browsers <LIST>      Comma-separated subset: velo,chrome,brave,zen\n\
+           --browsers <LIST>      Comma-separated subset: velo,webview2,edge,chrome,brave,zen\n\
            --velo-bin <PATH>      Override path to velo.exe\n\
            --render-only          Re-render SVG/@2x PNG charts & README from benchmarks/results.json\n\
            --sync-readme          Update <!-- BENCHMARK:START --> .. <!-- BENCHMARK:END --> in README.md"

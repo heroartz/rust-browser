@@ -7,7 +7,7 @@
 
 use crate::ConformanceSummary;
 use std::path::{Path, PathBuf};
-use velo_js::JsRuntime;
+use velo_js::{JsRuntime, VmError};
 
 /// Minimal Test262 harness prelude compatible with official Test262 tests.
 const TEST262_HARNESS: &str = r#"
@@ -20,13 +20,13 @@ function assert(mustBeTrue, message) {
     throw new Test262Error(message || "Expected true but got " + mustBeTrue);
 }
 assert.sameValue = function(actual, expected, message) {
-    let same = (actual === expected) || (Number.isNaN(actual) && Number.isNaN(expected));
+    let same = actual === expected ? (actual !== 0 || 1 / actual === 1 / expected) : (actual !== actual && expected !== expected);
     if (!same) {
         throw new Test262Error(message || ("Expected " + expected + " but got " + actual));
     }
 };
 assert.notSameValue = function(actual, unexpected, message) {
-    let same = (actual === unexpected) || (Number.isNaN(actual) && Number.isNaN(unexpected));
+    let same = actual === unexpected ? (actual !== 0 || 1 / actual === 1 / unexpected) : (actual !== actual && unexpected !== unexpected);
     if (same) {
         throw new Test262Error(message || ("Expected value not equal to " + unexpected));
     }
@@ -36,6 +36,7 @@ assert.throws = function(expectedErrorCtor, func, message) {
     try {
         func();
     } catch (e) {
+        if (e == null || e.constructor !== expectedErrorCtor) throw new Test262Error("Wrong exception type");
         threw = true;
     }
     if (!threw) {
@@ -60,6 +61,7 @@ pub struct Test262Metadata {
     pub is_async: bool,
     pub is_module: bool,
     pub only_strict: bool,
+    pub includes: Vec<String>,
 }
 
 /// Parses Test262 `/*--- ... ---*/` frontmatter headers without external YAML crate bloat.
@@ -91,6 +93,16 @@ pub fn parse_test262_frontmatter(source: &str) -> Test262Metadata {
                 meta.negative_type = Some(val.trim().to_owned());
             }
         }
+        if let Some(list) = trimmed.strip_prefix("includes:") {
+            meta.includes.extend(
+                list.trim()
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .map(|item| item.trim().trim_matches(['\'', '"']))
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned),
+            );
+        }
         if let Some(flags_str) = trimmed.strip_prefix("flags:") {
             let lower = flags_str.to_ascii_lowercase();
             if lower.contains("async") {
@@ -118,6 +130,10 @@ pub enum Test262CaseResult {
 /// Executes a single Test262 source file in a fresh `velo-js` `JsRuntime`.
 #[must_use]
 pub fn run_test262_case(source: &str) -> Test262CaseResult {
+    run_case(source, None)
+}
+
+fn run_case(source: &str, harness: Option<&Path>) -> Test262CaseResult {
     let meta = parse_test262_frontmatter(source);
     if meta.is_module {
         return Test262CaseResult::Pending(String::from(
@@ -130,6 +146,20 @@ pub fn run_test262_case(source: &str) -> Test262CaseResult {
         return Test262CaseResult::Failed(format!("harness init failed: {err}"));
     }
 
+    for name in &meta.includes {
+        let Some(dir) = harness else {
+            return Test262CaseResult::Pending(format!("missing harness for {name}"));
+        };
+        if Path::new(name).file_name() != Some(name.as_ref()) {
+            return Test262CaseResult::Failed(format!("invalid include {name}"));
+        }
+        let Ok(helper) = std::fs::read_to_string(dir.join(name)) else {
+            return Test262CaseResult::Pending(format!("missing include {name}"));
+        };
+        if let Err(err) = js.eval_script(&helper) {
+            return Test262CaseResult::Failed(format!("{name}: {err}"));
+        }
+    }
     let body = if meta.only_strict {
         format!("\"use strict\";\n{source}")
     } else {
@@ -142,7 +172,26 @@ pub fn run_test262_case(source: &str) -> Test262CaseResult {
     });
 
     match (meta.negative_phase.as_deref(), exec_res) {
-        (Some(_phase), Err(_err)) => Test262CaseResult::Passed,
+        (Some(phase), Err(err)) => {
+            let (actual_phase, kind) = match &err {
+                VmError::Parse(_) | VmError::Compile(_) => ("parse", "SyntaxError"),
+                VmError::TypeError(_) => ("runtime", "TypeError"),
+                VmError::ReferenceError(_) => ("runtime", "ReferenceError"),
+                VmError::RangeError(_) => ("runtime", "RangeError"),
+                VmError::SyntaxError(_) => ("runtime", "SyntaxError"),
+                _ => ("unknown", "unknown"),
+            };
+            if (phase == actual_phase || (phase == "early" && actual_phase == "parse"))
+                && meta.negative_type.as_deref() == Some(kind)
+            {
+                Test262CaseResult::Passed
+            } else {
+                Test262CaseResult::Failed(format!(
+                    "expected {phase} {:?}, got {err}",
+                    meta.negative_type
+                ))
+            }
+        }
         (Some(phase), Ok(())) => {
             Test262CaseResult::Failed(format!("expected negative `{phase}` error, but passed"))
         }
@@ -177,26 +226,36 @@ pub fn run_test262_case(source: &str) -> Test262CaseResult {
 #[must_use]
 pub fn run_external_test262_dir(root: &Path, max_cases: Option<usize>) -> ConformanceSummary {
     let mut files = Vec::new();
-    collect_js_files(root, &mut files);
+    let mut failures = Vec::new();
+    let harness = root
+        .ancestors()
+        .map(|p| p.join("harness"))
+        .find(|p| p.is_dir());
+    let test = root.join("test");
+    collect_js_files(
+        if test.is_dir() { &test } else { root },
+        &mut files,
+        &mut failures,
+    );
     files.sort();
     if let Some(limit) = max_cases {
         files.truncate(limit);
     }
 
     let mut passed = 0usize;
-    let mut failed = 0usize;
     let mut pending = 0usize;
-    let mut failures = Vec::new();
-
     for path in files {
-        let Ok(src) = std::fs::read_to_string(&path) else {
-            continue;
+        let src = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{}: {e}", path.display()));
+                continue;
+            }
         };
-        match run_test262_case(&src) {
+        match run_case(&src, harness.as_deref()) {
             Test262CaseResult::Passed => passed += 1,
             Test262CaseResult::Pending(_) => pending += 1,
             Test262CaseResult::Failed(msg) => {
-                failed += 1;
                 failures.push(format!("{}: {msg}", path.display()));
             }
         }
@@ -205,21 +264,32 @@ pub fn run_external_test262_dir(root: &Path, max_cases: Option<usize>) -> Confor
     ConformanceSummary {
         suite: format!("test262-external({})", root.display()),
         passed,
-        failed,
+        failed: failures.len(),
         pending,
         failures,
     }
 }
 
-fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>, failures: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            failures.push(format!("{}: {e}", dir.display()));
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_js_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("js")
+    for result in entries {
+        let (path, kind) = match result.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
+            Ok(pair) => pair,
+            Err(e) => {
+                failures.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        if kind.is_dir() {
+            collect_js_files(&path, out, failures);
+        } else if kind.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("js")
             && !path
                 .file_name()
                 .and_then(|n| n.to_str())

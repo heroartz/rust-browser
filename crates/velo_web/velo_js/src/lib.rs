@@ -205,9 +205,9 @@ impl JsRuntime {
         &self.vm.console_output
     }
 
-    /// x86_64 baseline JIT compiler hook (scheduled for M4 after conformance verification).
+    /// Enable the baseline compiler on supported hosts.
     pub fn enable_baseline_jit(&mut self) {
-        todo!("velo-web::velo_js::x86_64_baseline_jit")
+        self.set_jit_enabled(true);
     }
 }
 
@@ -215,6 +215,14 @@ impl JsRuntime {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_derived_constructor_forwards_arguments() -> Result<(), VmError> {
+        let mut js = JsRuntime::new();
+        let result = js.eval_script("class Base { constructor(a,b){ this.sum = a+b; } } class Mid extends Base {} class Child extends Mid { read(){ return this.sum; } } 1 + new Child(20,21).read();")?;
+        assert_eq!(js.format_val(result), "42");
+        Ok(())
+    }
 
     #[test]
     fn arithmetic_precedence_optional_chaining_nullish_and_templates() {
@@ -1208,7 +1216,8 @@ mod tests {
 
         // Run with Windows x86_64 Baseline JIT enabled
         let mut jitted = JsRuntime::new();
-        jitted.set_jit_enabled(true);
+        jitted.set_jit_enabled(false);
+        jitted.enable_baseline_jit();
         let actual_val = jitted.eval_script(program).expect("jit eval");
         let actual_str = jitted.format_val(actual_val);
 

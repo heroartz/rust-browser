@@ -1358,7 +1358,24 @@ impl Vm {
 
     pub fn vm_error_to_js_val(&mut self, err: &VmError) -> JsVal {
         let msg = err.to_string();
-        let obj = self.heap.alloc_plain(Some(self.object_proto));
+        let kind = match err {
+            VmError::TypeError(_) => "TypeError",
+            VmError::RangeError(_) | VmError::StackOverflow => "RangeError",
+            VmError::ReferenceError(_) => "ReferenceError",
+            VmError::SyntaxError(_) | VmError::Parse(_) | VmError::Compile(_) => "SyntaxError",
+            _ => "Error",
+        };
+        let key = self.heap.strings.intern(kind);
+        let proto_key = self.heap.strings.intern("prototype");
+        let proto = self
+            .heap
+            .get_own(self.global, key)
+            .and_then(JsVal::as_obj)
+            .and_then(|ctor| self.heap.get_own(ctor, proto_key))
+            .and_then(JsVal::as_obj);
+        let obj = self
+            .heap
+            .alloc_plain(Some(proto.unwrap_or(self.object_proto)));
         let k_msg = self.heap.strings.intern("message");
         let v_msg = self.heap.strings.intern(&msg);
         self.heap
@@ -1812,7 +1829,7 @@ impl Vm {
                 self.stack.push(inst);
             }
             Op::BuildClass {
-                name,
+                name: _,
                 has_super,
                 ctor_chunk,
                 methods,
@@ -1831,17 +1848,19 @@ impl Vm {
                 let ctor_obj = if let Some(cidx) = ctor_chunk {
                     self.make_closure_from_current(cidx, super_proto)
                 } else {
-                    // Default constructor forwarding to `super` if extending a base class
-                    let default_chunk =
-                        Rc::new(Chunk::new(self.heap.strings.get(name), false, false));
-                    self.heap.alloc(
+                    // Capture the base itself. Its prototype.constructor is writable.
+                    self.heap.alloc_host_closure(
                         Some(self.function_proto),
-                        ObjectPayload::Function(Callable::Closure {
-                            chunk: default_chunk,
-                            upvalues: Vec::new(),
-                            super_proto,
-                            is_arrow: false,
-                            bound_this: None,
+                        "default constructor",
+                        super_ctor.and_then(JsVal::as_obj).into_iter().collect(),
+                        Rc::new(move |vm, receiver, args| {
+                            if let Some(base) = super_ctor {
+                                let result = vm.call_value(base, receiver, args)?;
+                                if result.as_obj().is_some() {
+                                    return Ok(result);
+                                }
+                            }
+                            Ok(receiver)
                         }),
                     )
                 };

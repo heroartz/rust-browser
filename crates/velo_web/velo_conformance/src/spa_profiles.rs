@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener as AsyncTcpListener;
 use velo_dom::parse_html;
-use velo_engine::{RenderEngine, ViewportBounds};
+use velo_engine::{EngineStateSnapshot, RenderEngine, ViewportBounds};
 use velo_js::JsRuntime;
 use velo_layout::Rect;
 use velo_net::ws::{accept_plain_handshake, encode_server_frame, read_single_frame};
@@ -337,10 +337,54 @@ pub fn run_video_spa_profile() -> SpaProfileReport {
             ));
         }
         checks.push(String::from("seek-frame2-and-events"));
+        let snapshot = engine.capture_snapshot().map_err(|e| e.to_string())?;
+        if snapshot
+            .media_time_secs
+            .is_none_or(|t| (t - 2.1).abs() > 1e-6)
+        {
+            return Err("missing media position in snapshot".into());
+        }
+        let restored = VeloNativeEngine::new(ViewportBounds::new(0, 0, 120, 80), None)
+            .with_deterministic_text();
+        restored
+            .restore_snapshot(&snapshot)
+            .map_err(|e| e.to_string())?;
+        for _ in 0..200 {
+            restored.tick_event_loop(16).map_err(|e| e.to_string())?;
+            if restored
+                .eval_script("spaState.ready")
+                .map_err(|e| e.to_string())?
+                == "true"
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let position = restored
+            .eval_script("document.getElementById('stream').currentTime")
+            .map_err(|e| e.to_string())?;
+        if position != "2.1"
+            || restored
+                .eval_script("spaState.ready")
+                .map_err(|e| e.to_string())?
+                != "true"
+        {
+            return Err(format!("media position after reload: {position}"));
+        }
+        checks.push(String::from("media-position-restored"));
         Ok(())
     })();
 
-    let _ = engine.navigate(&format!("{base}/quit"));
+    if let Ok(mut stream) = std::net::TcpStream::connect(local_addr) {
+        let _ = stream.write_all(b"GET /quit HTTP/1.0\r\n\r\n");
+    } else {
+        return SpaProfileReport {
+            profile: "video-spa",
+            passed: false,
+            checks,
+            error: Some("relay shutdown failed".into()),
+        };
+    }
     let _ = server.join();
 
     match run_res {
@@ -385,7 +429,7 @@ fn build_wasm_checksum_module() -> Vec<u8> {
         // Export section (id=7): "memory" (mem 0), "checksum" (func 0)
         0x07, 0x15, 0x02, 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 0x08, b'c', b'h',
         b'e', b'c', b'k', b's', b'u', b'm', 0x00, 0x00, // Code section (id=10)
-        0x0a, 0x24, 0x01, 0x22, // 1 body, 34 bytes
+        0x0a, 0x28, 0x01, 0x26, // 1 body, 38 bytes
         0x01, 0x02, 0x7f, // 2 i32 locals (idx 1=i, idx 2=acc)
         0x02, 0x40, // block
         0x03, 0x40, //   loop
@@ -452,7 +496,7 @@ pub fn run_e2ee_messaging_spa_profile() -> SpaProfileReport {
 
     let mut js = JsRuntime::new();
     let doc = parse_html(
-        r#"<div id="composer" contenteditable="true"></div><canvas id="qr" width="16" height="16"></canvas>"#,
+        r#"<div id="composer" contenteditable="true"></div><canvas id="qr" width="29" height="29"></canvas>"#,
     )
     .document;
     js.attach_dom(doc);
@@ -471,31 +515,47 @@ pub fn run_e2ee_messaging_spa_profile() -> SpaProfileReport {
         .collect::<Vec<_>>()
         .join(",");
 
-    let script = format!(
-        r##"
-        var e2eeDone = false;
+    let setup = r#"
+        var e2eeDone = false; var failure = "";
         var decryptedMsg = "";
         var idbStoredMsg = "";
         var wasmSum = 0;
-        var qrPixel = "";
+        var qrPixel = false;
         var qrDataUrl = "";
         var inputFired = false;
 
         // 1. contenteditable composer input
         const composer = document.getElementById("composer");
-        composer.addEventListener("input", () => {{ inputFired = true; }});
-        composer.execCommand("insertText", "hello-e2ee");
+        composer.addEventListener("input", () => { inputFired = true; });
+        window.getSelection().collapse(composer, 0);
+        "#;
+    let send = format!(
+        r##"
         const composed = composer.textContent;
 
         // 2. Canvas 2D pairing QR matrix
         const qrCanvas = document.getElementById("qr");
         const qctx = qrCanvas.getContext("2d");
         qctx.fillStyle = "#ffffff";
-        qctx.fillRect(0, 0, 16, 16);
+        qctx.fillRect(0, 0, 29, 29);
         qctx.fillStyle = "#000000";
-        qctx.fillRect(2, 2, 4, 4);
-        const qd = qctx.getImageData(3, 3, 1, 1).data;
-        qrPixel = qd[0] + "," + qd[1] + "," + qd[2];
+        // Version 1-L QR encoding "velo-pair", with a four-module quiet zone.
+        const modules = "111111101011101111111100000100011001000001101110101101001011101101110101100101011101101110101001001011101100000100111101000001111111101010101111111000000000001100000000111100101111110011101111100011001101111101110001110001011100011011011001111000111011111111101000111100010000000001011001010110111111100101111110000100000100000000101110101110100000101001100101110101011001101110101110101100101001000100000101000010101001111111101110010100100";
+        for (let y = 0; y < 21; y++) {{
+            for (let x = 0; x < 21; x++) {{
+                if (modules[y*21+x] === "1") qctx.fillRect(x+4, y+4, 1, 1);
+            }}
+        }}
+        const qd = qctx.getImageData(0, 0, 29, 29).data;
+        qrPixel = true;
+        for (let row = 0; row < 29; row++) {{
+            for (let col = 0; col < 29; col++) {{
+                const inside = row >= 4 && row < 25 && col >= 4 && col < 25;
+                const shade = inside && modules[(row-4)*21+col-4] === "1" ? 0 : 255;
+                const i = (row*29+col)*4;
+                if (qd[i] !== shade || qd[i+1] !== shade || qd[i+2] !== shade || qd[i+3] !== 255) qrPixel = false;
+            }}
+        }}
         qrDataUrl = qrCanvas.toDataURL("image/png");
 
         // 3. WebAssembly checksum + WebCrypto ECDH/HKDF/AES-GCM + WebSocket + IndexedDB
@@ -528,6 +588,7 @@ pub fn run_e2ee_messaging_spa_profile() -> SpaProfileReport {
             const ct = await crypto.subtle.encrypt({{ name: "AES-GCM", iv: iv }}, keyA, plainBytes);
 
             const ws = new WebSocket("ws://{ws_addr}/relay");
+            ws.binaryType = "arraybuffer";
             ws.onopen = function() {{
                 ws.send(ct);
             }};
@@ -551,11 +612,15 @@ pub fn run_e2ee_messaging_spa_profile() -> SpaProfileReport {
                     }};
                 }};
             }};
-        }})();
+        }})().catch(e => {{ failure = String(e); e2eeDone = true; }});
         "##
     );
 
-    if let Err(err) = js.eval_script(&script) {
+    if let Err(err) = js
+        .eval_script(setup)
+        .and_then(|_| js.edit_insert_text("hello-e2ee"))
+        .and_then(|_| js.eval_script(&send))
+    {
         return SpaProfileReport {
             profile: "e2ee-messaging-spa",
             passed: false,
@@ -570,12 +635,20 @@ pub fn run_e2ee_messaging_spa_profile() -> SpaProfileReport {
         })
         .unwrap_or(false);
 
-    if !settled {
+    let detail = js
+        .eval_script("failure")
+        .map(|v| js.format_val(v))
+        .unwrap_or_default();
+    if !settled || !detail.is_empty() {
         return SpaProfileReport {
             profile: "e2ee-messaging-spa",
             passed: false,
             checks,
-            error: Some(String::from("E2EE SPA pipeline timed out")),
+            error: Some(if settled {
+                format!("E2EE SPA failed: {detail}")
+            } else {
+                "E2EE SPA timed out".into()
+            }),
         };
     }
 
@@ -596,7 +669,7 @@ pub fn run_e2ee_messaging_spa_profile() -> SpaProfileReport {
     }
     checks.push(String::from("contenteditable-composer"));
 
-    if eval_s(&mut js, "qrPixel") != "0,0,0"
+    if eval_s(&mut js, "qrPixel") != "true"
         || !eval_s(&mut js, "qrDataUrl").starts_with("data:image/png;base64,")
     {
         return SpaProfileReport {

@@ -12,6 +12,7 @@ use crate::encoding::{EncodingError, decode_body};
 use crate::tls::build_tls_client_config;
 use crate::url::{Origin, ParsedUrl, Scheme, UrlError};
 use bytes::Bytes;
+mod http3;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -156,6 +157,7 @@ pub enum NetError {
 
 /// Pure-Rust HTTP/1.1 + HTTP/2 client with Cookies, CORS, Cache, TLS 1.3, and Adblock hook.
 pub struct HttpClient {
+    alternatives: http3::Alternatives,
     tls_config: Arc<rustls::ClientConfig>,
     cookies: Arc<CookieJar>,
     cache: Arc<HttpCache>,
@@ -172,6 +174,7 @@ impl HttpClient {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            alternatives: http3::Alternatives::default(),
             tls_config: build_tls_client_config(&[], &[b"h2", b"http/1.1"]),
             cookies: Arc::new(CookieJar::in_memory()),
             cache: Arc::new(HttpCache::default()),
@@ -215,7 +218,14 @@ impl HttpClient {
 
     /// Executes an HTTP/1.1 or HTTP/2 request with full redirect, cookie, cache, CORS,
     /// Range/206, gzip/deflate/br decoding, and Adblock enforcement.
-    pub async fn fetch(&self, mut req: HttpRequest) -> Result<HttpResponse, NetError> {
+    pub async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, NetError> {
+        self.fetch_inner(req, false).await
+    }
+    async fn fetch_inner(
+        &self,
+        mut req: HttpRequest,
+        prefer_h3: bool,
+    ) -> Result<HttpResponse, NetError> {
         let mut visited_urls: HashSet<String> = HashSet::new();
         let mut redirect_count = 0_usize;
 
@@ -347,7 +357,9 @@ impl HttpClient {
             // Send single wire request (TLS ALPN h2 / HTTP/1.1 / h2c)
             let raw = tokio::time::timeout(
                 req.timeout,
-                self.send_wire(
+                self.negotiated_wire(
+                    prefer_h3,
+                    req.timeout,
                     &req.method,
                     &req.url,
                     &wire_headers,
@@ -540,9 +552,9 @@ impl HttpClient {
         }
     }
 
-    /// HTTP/3 over QUIC (RFC 9114) — scheduled for Phase 6.
-    pub async fn fetch_http3(&self, _req: HttpRequest) -> Result<HttpResponse, NetError> {
-        todo!("velo-web::velo_net::http3_quic")
+    /// Prefer QUIC on secure, replay-safe requests, retaining the normal policy pipeline.
+    pub async fn fetch_http3(&self, req: HttpRequest) -> Result<HttpResponse, NetError> {
+        self.fetch_inner(req, true).await
     }
 }
 

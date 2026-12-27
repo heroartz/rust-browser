@@ -47,6 +47,31 @@ pub struct WebView2Pool {
 }
 
 impl WebView2Pool {
+    pub fn open_with_cookies(
+        &mut self,
+        id: TabId,
+        url: &str,
+        bounds: ViewportBounds,
+        scheme: WebColorScheme,
+        cookies: &[crate::TransferredCookie],
+    ) -> EngineResult<()> {
+        let new_tab = self.ensure_tab(id, "about:blank", bounds, scheme, false)?;
+        let result = self
+            .get(id)
+            .ok_or(crate::EngineError::InvalidParentHwnd)
+            .and_then(|engine| {
+                engine
+                    .import_cookies(cookies)
+                    .map_err(|e| crate::EngineError::backend("import DRM cookies", e))?;
+                engine.navigate(url)
+            });
+        if result.is_err() && new_tab {
+            self.discard(id);
+            self.release_environment_if_idle();
+        }
+        result
+    }
+
     #[must_use]
     pub fn new(
         parent_hwnd: HWND,

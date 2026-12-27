@@ -5,6 +5,8 @@
 pub mod pixel_diff;
 pub mod spa_profiles;
 pub mod test262;
+pub mod wpt;
+pub use wpt::{run_external_wpt_dir, run_wpt_suite};
 
 pub use pixel_diff::{
     PixelDiffResult, compare_framebuffers, render_html_to_framebuffer, run_pixel_diff_suite,
@@ -34,6 +36,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_wrong_error_type_phase_and_signed_zero() {
+        assert_eq!(
+            run_test262_case(
+                "assert.throws(TypeError, function(){ null.foo; }); assert.throws(RangeError, function(){ throw new RangeError(); });"
+            ),
+            Test262CaseResult::Passed
+        );
+        for source in [
+            "/*---\nnegative:\n  phase: runtime\n  type: RangeError\n---*/ null.foo;",
+            "/*---\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/ null.foo;",
+            "assert.sameValue(0, -0);",
+            "assert.throws(TypeError, function(){ throw 42; });",
+        ] {
+            assert!(
+                matches!(run_test262_case(source), Test262CaseResult::Failed(_)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_tolerance_includes_alpha_and_counts_pixels_once() {
+        let fb = render_html_to_framebuffer("<div></div>", "", 2, 1);
+        let mut expected = fb.pixels.clone();
+        expected[3] ^= 3;
+        expected[4] ^= 5;
+        expected[5] ^= 5;
+        let result = compare_framebuffers("rgba", &fb, &expected, 3, 1);
+        assert!(result.passed);
+        assert_eq!((result.mismatched_pixels, result.max_channel_delta), (1, 5));
+        assert!(!compare_framebuffers("rgba", &fb, &expected, 2, 1).passed);
+        assert!(!compare_framebuffers("short", &fb, &expected[..4], 255, 2).passed);
+    }
+
+    #[test]
     fn test262_core_subset_and_external_directory_scanner_pass() {
         let summary = run_test262_subset();
         assert_eq!(
@@ -46,22 +83,23 @@ mod tests {
         // Verify external directory scanner against a temporary Test262-format fixture tree
         let tmp_dir = std::env::temp_dir().join(format!("velo_test262_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let test = tmp_dir.join("test/language");
+        let harness = tmp_dir.join("harness");
+        std::fs::create_dir_all(&test).expect("mkdir");
+        std::fs::create_dir_all(&harness).expect("mkdir");
+        std::fs::write(harness.join("helper.js"), "function answer(){return 42;}").expect("helper");
         std::fs::write(
-            tmp_dir.join("pass_case.js"),
-            "/*---\ndescription: external fixture\n---*/\nassert.sameValue(6 * 7, 42);\n",
+            test.join("pass_case.js"),
+            "/*---\nincludes: [helper.js]\n---*/\nassert.sameValue(6 * 7, answer());\n",
         )
         .expect("write pass");
         std::fs::write(
-            tmp_dir.join("neg_case.js"),
+            test.join("neg_case.js"),
             "/*---\ndescription: negative runtime\nnegative:\n  phase: runtime\n  type: TypeError\n---*/\nnull.foo;\n",
         )
         .expect("write neg");
-        std::fs::write(
-            tmp_dir.join("helper_FIXTURE.js"),
-            "throw new Error('skip');",
-        )
-        .expect("write fixture");
+        std::fs::write(test.join("helper_FIXTURE.js"), "throw new Error('skip');")
+            .expect("write fixture");
 
         let ext = run_external_test262_dir(&tmp_dir, None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -88,7 +126,7 @@ mod tests {
             "Video SPA profile failed: {:?} (passed checks: {:?})",
             report.error, report.checks
         );
-        assert_eq!(report.checks.len(), 5);
+        assert_eq!(report.checks.len(), 6);
     }
 
     #[test]

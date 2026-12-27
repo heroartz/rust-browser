@@ -266,6 +266,12 @@ fn general_panel<'a>(
                 .color(palette.text_primary)
                 .width(Length::Fill),
                 option_pill(
+                    "Use velo-native on restart",
+                    false,
+                    Message::SelectNativeEngine,
+                    palette
+                ),
+                option_pill(
                     "Import from Chrome",
                     true,
                     Message::SelectSettingsSection(SettingsSection::Import),

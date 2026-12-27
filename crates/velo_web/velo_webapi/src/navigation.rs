@@ -43,6 +43,19 @@ pub fn install_navigation_and_timing(
 ) {
     // Ensure `window` and `self` alias global, and global has EventTarget methods for `popstate`.
     let g = vm.global;
+    def_native(vm, g, "encodeURIComponent", |vm, _, args| {
+        use std::fmt::Write as _;
+        let text = vm.to_string(args.first().copied().unwrap_or(JsVal::UNDEFINED));
+        let mut encoded = String::new();
+        for b in text.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                encoded.push(char::from(b));
+            } else {
+                let _ = write!(encoded, "%{b:02X}");
+            }
+        }
+        Ok(JsVal::from_str(vm.heap.strings.intern(&encoded)))
+    });
     set_prop_val(vm, g, "window", JsVal::from_obj(g));
     set_prop_val(vm, g, "self", JsVal::from_obj(g));
     if crate::helpers::get_prop_val(vm, g, "addEventListener").is_none() {

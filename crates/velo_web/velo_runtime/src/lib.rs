@@ -122,6 +122,24 @@ impl Default for VeloNativeEngine {
 }
 
 impl VeloNativeEngine {
+    #[must_use]
+    pub fn needs_tick(&self) -> bool {
+        self.state.borrow().page.as_ref().is_some_and(|p| {
+            p.webapi.has_active_io()
+                || p.webapi.playing()
+                || p.js.vm().event_loop.has_pending_work()
+        })
+    }
+
+    #[must_use]
+    pub fn playing(&self) -> bool {
+        self.state
+            .borrow()
+            .page
+            .as_ref()
+            .is_some_and(|p| p.webapi.playing())
+    }
+
     /// Creates a new `VeloNativeEngine` bound to `bounds` with an optional event callback.
     #[must_use]
     pub fn new(bounds: ViewportBounds, on_event: Option<EngineEventCallback>) -> Self {
@@ -573,6 +591,23 @@ impl VeloNativeEngine {
                 script_errors.push(err.to_string());
             }
         }
+        let vm = js.vm_mut();
+        let event = vm.heap.alloc_plain(Some(vm.object_proto));
+        velo_webapi::helpers::set_prop_str(vm, event, "type", "load");
+        velo_webapi::helpers::set_prop_val(
+            vm,
+            event,
+            "target",
+            velo_js::JsVal::from_obj(vm.global),
+        );
+        if let Err(err) = velo_webapi::helpers::fire_target_event(
+            vm,
+            vm.global,
+            "load",
+            velo_js::JsVal::from_obj(event),
+        ) {
+            script_errors.push(err.to_string());
+        }
         js.clear_dom_dirty();
 
         let title = js.dom_document().and_then(|d| {
@@ -841,7 +876,14 @@ impl RenderEngine for VeloNativeEngine {
         } else {
             DEFAULT_IMAGE_CACHE_BYTES
         };
-        self.state.borrow_mut().image_cache.set_budget(budget);
+        let mut st = self.state.borrow_mut();
+        st.image_cache.set_budget(budget);
+        if let Some(page) = &mut st.page {
+            page.webapi.set_low_memory(low_memory);
+            if low_memory {
+                let _ = page.js.collect_garbage();
+            }
+        }
         Ok(())
     }
 
@@ -974,11 +1016,39 @@ impl EngineStateSnapshot for VeloNativeEngine {
             .as_ref()
             .map(|p| p.url.to_string())
             .unwrap_or_default();
+        let mut controls = Vec::new();
+        if let Some(doc) = st.page.as_ref().and_then(|p| p.js.dom_document()) {
+            for tag in ["input", "textarea", "select"] {
+                for (index, node) in doc.find_all_tags(doc.root, tag).into_iter().enumerate() {
+                    let Some(state) = doc.form_states.get(&node) else {
+                        continue;
+                    };
+                    let attr = |key| doc.get_attribute(node, key).unwrap_or_default().to_owned();
+                    let kind = attr("type").to_ascii_lowercase();
+                    if matches!(kind.as_str(), "password" | "file" | "hidden")
+                        || attr("autocomplete").eq_ignore_ascii_case("off")
+                    {
+                        continue;
+                    }
+                    controls.push(velo_engine::traits::RestoreControl {
+                        tag: tag.into(),
+                        index,
+                        id: attr("id"),
+                        name: attr("name"),
+                        kind,
+                        value: state.value.clone(),
+                        checked: state.checked,
+                        selected: state.selected_index,
+                    });
+                }
+            }
+        }
         Ok(TabRestoreSnapshot {
+            controls,
             url,
             scroll_x: st.scroll_x,
             scroll_y: st.scroll_y,
-            media_time_secs: None,
+            media_time_secs: st.page.as_ref().and_then(|p| p.webapi.playback_time()),
             history_urls: st.history.clone(),
             history_index: st.history_index,
         })
@@ -995,6 +1065,40 @@ impl EngineStateSnapshot for VeloNativeEngine {
         }
         {
             let mut st = self.state.borrow_mut();
+            if let Some(page) = &mut st.page {
+                if page.url.to_string() != snapshot.url {
+                    return Ok(());
+                }
+                if let Some(dom) = &mut page.js.vm_mut().dom {
+                    let doc = &mut dom.doc;
+                    for c in &snapshot.controls {
+                        let Some(&node) = doc.find_all_tags(doc.root, &c.tag).get(c.index) else {
+                            continue;
+                        };
+                        if doc.get_attribute(node, "id").unwrap_or_default() != c.id
+                            || doc.get_attribute(node, "name").unwrap_or_default() != c.name
+                            || !doc
+                                .get_attribute(node, "type")
+                                .unwrap_or_default()
+                                .eq_ignore_ascii_case(&c.kind)
+                        {
+                            continue;
+                        }
+                        if let Some(v) = &c.value {
+                            doc.set_control_value(node, v.clone());
+                        }
+                        if let Some(v) = c.checked {
+                            doc.set_control_checked(node, v);
+                        }
+                        if let Some(v) = c.selected {
+                            doc.set_select_selected_index(node, v);
+                        }
+                    }
+                }
+                if let Some(time) = snapshot.media_time_secs.filter(|t| t.is_finite()) {
+                    page.js.eval_script(&format!("(function(){{ const el=document.querySelector('video') || document.querySelector('audio'); if(el) el.currentTime={time}; }})();")).map_err(|e|EngineError::Render(e.to_string()))?;
+                }
+            }
             st.scroll_x = snapshot.scroll_x;
             st.scroll_y = snapshot.scroll_y;
         }
@@ -1065,7 +1169,7 @@ mod tests {
 <html>
 <head><title>Velo Page 2</title></head>
 <body style="margin: 0px;">
-  <div id="banner" style="width: 320px; height: 140px; background-color: #00cc44;">Page 2</div>
+  <div id="banner" style="width: 320px; height: 140px; background-color: #00cc44;">Page 2</div><script>var loaded = ""; window.addEventListener("load", () => { loaded = encodeURIComponent("a/b"); });</script><input id="draft"><input type="password" id="secret">
 </body>
 </html>"#;
 
@@ -1156,6 +1260,7 @@ mod tests {
             Some(format!("{base}/page2").as_str())
         );
 
+        assert_eq!(engine.eval_script("loaded").expect("window load"), "a%2Fb");
         let fb2 = engine.framebuffer().expect("page2 framebuffer");
         assert_eq!(fb2.pixel(200, 70), [0, 204, 68, 255]);
 
@@ -1172,12 +1277,21 @@ mod tests {
         );
 
         // 4. Snapshot & restore (hard-discard contract)
+        engine.eval_script("document.getElementById('draft').value='hello';document.getElementById('secret').value='private';").expect("input");
+        engine.set_low_memory_mode(true).expect("trim");
         let snap = engine.capture_snapshot().expect("capture snapshot");
+        assert_eq!(snap.controls.len(), 1);
         assert_eq!(snap.history_urls.len(), 2);
         engine.try_suspend().expect("suspend");
         engine.resume().expect("resume");
         engine.restore_snapshot(&snap).expect("restore snapshot");
         assert_eq!(engine.current_url().as_deref(), Some(snap.url.as_str()));
+        assert_eq!(
+            engine
+                .eval_script("document.getElementById('draft').value")
+                .expect("read"),
+            "hello"
+        );
 
         // Shut down local server cleanly
         let _ = engine.navigate(&format!("{base}/quit"));

@@ -205,9 +205,22 @@ pub struct TabRestoreSnapshot {
     pub url: String,
     pub scroll_x: f32,
     pub scroll_y: f32,
+    pub controls: Vec<RestoreControl>,
     pub media_time_secs: Option<f64>,
     pub history_urls: Vec<String>,
     pub history_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoreControl {
+    pub tag: String,
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+    pub selected: Option<usize>,
 }
 
 /// Optional state-preservation contract for hard-discard and lazy-restore cycles.
