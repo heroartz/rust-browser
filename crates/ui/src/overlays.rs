@@ -33,6 +33,19 @@ pub const UPDATE_BANNER_HEIGHT: i32 = 34;
 pub const EXT_POPUP_BAR_HEIGHT: i32 = 34;
 pub const FIND_INPUT_ID: &str = "velo_find_input";
 
+/// Address bar badge for a site that runs in WebView2 because it needs Widevine/PlayReady.
+pub fn drm_badge(palette: GeistPalette) -> Element<'static, Message> {
+    container(
+        text("DRM")
+            .size(9.5)
+            .font(FONT_MONO)
+            .color(palette.accent_blue),
+    )
+    .padding([2, 6])
+    .style(move |_| box_style(Color::TRANSPARENT, palette.accent_blue, 1.0, 4.0))
+    .into()
+}
+
 /// Renders the slim header strip above the pooled Chrome Extension popup WebView2 panel.
 #[must_use]
 pub fn extension_popup_header(

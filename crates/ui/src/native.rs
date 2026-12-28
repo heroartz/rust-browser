@@ -1,7 +1,8 @@
-//! Win32 shell. All renderer and COM objects stay on the UI apartment.
+//! Bare Win32 shell for benchmarks (`--minimal-shell`). A normal start opens `app.rs`.
+//! All renderer and COM objects stay on the UI apartment.
 use crate::app::LaunchOptions;
+use crate::web::{profile_root as profile, save_engine};
 use std::{
-    path::PathBuf,
     sync::{Arc, mpsc},
     time::Instant,
 };
@@ -33,30 +34,6 @@ use windows::Win32::{
     },
 };
 use windows_core::{HSTRING, PCWSTR, w};
-
-fn profile(opts: &LaunchOptions) -> Option<PathBuf> {
-    opts.user_data_dir.clone().or_else(|| {
-        velo_storage::StoragePaths::initialize_with_options(opts.portable, false)
-            .ok()
-            .map(|p| p.root)
-    })
-}
-pub fn save_engine(opts: &LaunchOptions, name: &str) {
-    if !opts.in_private
-        && let Some(root) = profile(opts)
-        && let Err(e) = std::fs::create_dir_all(&root)
-            .and_then(|()| std::fs::write(root.join("engine.txt"), name))
-    {
-        tracing::error!(%e,"save engine setting");
-    }
-}
-pub fn selected(opts: &LaunchOptions) -> bool {
-    let cli = std::env::args()
-        .rev()
-        .find_map(|s| s.strip_prefix("--engine=").map(str::to_owned));
-    cli.or_else(|| std::fs::read_to_string(profile(opts)?.join("engine.txt")).ok())
-        .is_none_or(|v| v.trim() != "webview2")
-}
 
 struct Backend {
     pool: WebView2Pool,
@@ -521,9 +498,9 @@ impl Shell {
                     save_engine(
                         opts,
                         if result == IDYES {
-                            "velo-native"
+                            EngineBackendKind::VeloNative
                         } else {
-                            "webview2"
+                            EngineBackendKind::WebView2DrmFallback
                         },
                     );
                 }

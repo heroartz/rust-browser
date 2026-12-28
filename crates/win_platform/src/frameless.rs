@@ -29,10 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SC_MAXIMIZE, SC_RESTORE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    ShowWindow, WINDOWPLACEMENT, WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const SUBCLASS_ID: usize = 0x5645_4C4F; // "VELO"
@@ -149,7 +149,8 @@ struct SubclassState {
     tracking_mouse_leave: bool,
     edge_revealed: bool,
     saved_before_fullscreen: Option<SavedFullscreenState>,
-    last_viewport_rect: Option<RECT>,
+    /// Between `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE`, while the user drags an edge.
+    in_size_move: bool,
     last_resize_dispatch: Option<Instant>,
     last_move_dispatch: Option<Instant>,
 }
@@ -431,7 +432,7 @@ pub fn install_frameless_subclass(
         tracking_mouse_leave: false,
         edge_revealed: false,
         saved_before_fullscreen: None,
-        last_viewport_rect: None,
+        in_size_move: false,
         last_resize_dispatch: None,
         last_move_dispatch: None,
     });
@@ -709,25 +710,34 @@ unsafe extern "system" fn frameless_wnd_proc(
                 // SAFETY: `state_ptr` is alive until `WM_NCDESTROY`.
                 unsafe {
                     let state = &mut *state_ptr;
-                    if let (Some(cb), Ok(geom)) =
-                        (&state.on_resize, client_geometry(hwnd, state.metrics))
+                    let now = Instant::now();
+                    // Only a live drag may skip a size, because `WM_EXITSIZEMOVE` follows it.
+                    // Maximize, restore and fullscreen send their final size just once.
+                    let due = msg == WM_DPICHANGED
+                        || !state.in_size_move
+                        || state.last_resize_dispatch.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= DRAG_COALESCE_INTERVAL
+                        });
+                    if due
+                        && !IsIconic(hwnd).as_bool()
+                        && let (Some(cb), Ok(geom)) =
+                            (&state.on_resize, client_geometry(hwnd, state.metrics))
                     {
-                        let rect = geom.viewport_rect();
-                        let changed = state.last_viewport_rect != Some(rect);
-                        let now = Instant::now();
-                        let due = msg == WM_DPICHANGED
-                            || state.last_resize_dispatch.is_none_or(|t| {
-                                now.saturating_duration_since(t) >= DRAG_COALESCE_INTERVAL
-                            });
-                        if changed && due {
-                            state.last_viewport_rect = Some(rect);
-                            state.last_resize_dispatch = Some(now);
-                            cb(geom);
-                        }
+                        state.last_resize_dispatch = Some(now);
+                        cb(geom);
                     }
                 }
             }
             return res;
+        }
+
+        WM_ENTERSIZEMOVE => {
+            if !state_ptr.is_null() {
+                // SAFETY: `state_ptr` is alive until `WM_NCDESTROY`.
+                unsafe {
+                    (*state_ptr).in_size_move = true;
+                }
+            }
         }
 
         WM_EXITSIZEMOVE => {
@@ -736,10 +746,10 @@ unsafe extern "system" fn frameless_wnd_proc(
                 // SAFETY: Final exact flush after interactive window move/resize finishes.
                 unsafe {
                     let state = &mut *state_ptr;
+                    state.in_size_move = false;
                     if let (Some(cb), Ok(geom)) =
                         (&state.on_resize, client_geometry(hwnd, state.metrics))
                     {
-                        state.last_viewport_rect = Some(geom.viewport_rect());
                         state.last_resize_dispatch = Some(Instant::now());
                         cb(geom);
                     }
@@ -859,4 +869,81 @@ unsafe fn hit_test_frameless(
     }
 
     Some(HTCLIENT)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+    };
+    use windows_core::w;
+
+    /// Maximize, restore and fullscreen change the size once, often within a few
+    /// milliseconds. Dropping the last one left a strip of the window without content.
+    #[test]
+    fn every_size_change_outside_a_drag_reaches_the_viewport() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        let metrics = TitlebarMetrics {
+            titlebar_height_logical: 0,
+            viewport_top_logical: 0,
+            sidebar_width_logical: 0,
+            frame_padding_logical: 0,
+            resize_border_logical: 6,
+            control_button_width_logical: 0,
+            control_button_count: 0,
+            interactive_left_width_logical: 0,
+            interactive_right_extra_logical: 0,
+            panel_right_inset_logical: 0,
+            panel_left_inset_logical: 0,
+            status_bar_height_logical: 0,
+            fullscreen: false,
+        };
+        // SAFETY: a hidden system-class window created, used and destroyed on this thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("window");
+            install_frameless_subclass(
+                hwnd,
+                metrics,
+                Some(Box::new(move |geom| sink.borrow_mut().push(geom))),
+            )
+            .expect("subclass");
+
+            for (width, height) in [(1400, 900), (800, 600), (1233, 777)] {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .expect("resize");
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &raw mut client).expect("client size");
+                let last = *seen.borrow().last().expect("resize callback");
+                assert_eq!(last.viewport_rect(), client);
+            }
+            DestroyWindow(hwnd).expect("destroy");
+        }
+    }
 }

@@ -2,9 +2,10 @@
 //! and CPU fallback compositing.
 
 use crate::display_list::{DisplayList, PaintCommand};
+use crate::glyph::{PAD, glyph_mask};
 use crate::images::{DecodedImage, ImageCache};
 use crate::video::{VideoFrameSurface, VideoSurfaceRegistry};
-use velo_layout::Rect;
+use velo_layout::{FontSpec, Rect};
 use velo_style::Rgba;
 
 /// 8-bit sRGBA pixel surface produced by the software rasterizer.
@@ -278,13 +279,22 @@ fn execute_commands(
             PaintCommand::DrawText {
                 x,
                 y,
+                height,
                 text,
-                font_size,
+                font,
                 color,
                 ..
             } => {
                 if let Some(clip) = active_clip {
-                    draw_software_text(fb, *x, *y, text, *font_size, *color, clip, active_opacity);
+                    draw_text(
+                        fb,
+                        (*x, *y, *height),
+                        text,
+                        *font,
+                        *color,
+                        clip,
+                        active_opacity,
+                    );
                 }
             }
         }
@@ -299,6 +309,17 @@ fn fill_rect_clipped(fb: &mut Framebuffer, rect: Rect, color: Rgba, clip: Rect, 
     let y0 = area.y.floor().max(0.0) as i32;
     let x1 = area.right().ceil().min(fb.width as f32) as i32;
     let y1 = area.bottom().ceil().min(fb.height as f32) as i32;
+    if color.a == 255 && opacity >= 0.999 && x0 < x1 {
+        let stride = fb.width as usize * 4;
+        for py in y0..y1 {
+            let row = py as usize * stride;
+            let span = &mut fb.pixels[row + x0 as usize * 4..row + x1 as usize * 4];
+            for px in span.as_chunks_mut::<4>().0 {
+                *px = [color.r, color.g, color.b, 255];
+            }
+        }
+        return;
+    }
     for py in y0..y1 {
         for px in x0..x1 {
             fb.blend_pixel(px, py, color, opacity);
@@ -380,15 +401,13 @@ fn stroke_border(
             if !inside_outer {
                 continue;
             }
-            let inside_inner = if inner.width > 0.0 && inner.height > 0.0 {
-                if inner_r > 0.0 {
+            let inside_inner = inner.width > 0.0
+                && inner.height > 0.0
+                && if inner_r > 0.0 {
                     signed_dist_rounded_rect(fx, fy, inner, inner_r) <= 0.0
                 } else {
                     inner.contains(fx, fy)
-                }
-            } else {
-                false
-            };
+                };
             if !inside_inner {
                 fb.blend_pixel(px, py, color, opacity);
             }
@@ -540,7 +559,46 @@ fn blit_video_surface(
     }
 }
 
-/// Crisp deterministic software glyph rasterizer (renders clean stem blocks per non-space char).
+/// Blends the shaped glyphs of one line, vertically centred in its line box.
+fn draw_text(
+    fb: &mut Framebuffer,
+    (x, y, line_box): (f32, f32, f32),
+    text: &str,
+    font: FontSpec,
+    color: Rgba,
+    clip: Rect,
+    opacity: f32,
+) {
+    // Nothing of this line can be visible: skip shaping it altogether.
+    if y > clip.bottom() || y + line_box < clip.y || x > clip.right() {
+        return;
+    }
+    let Some(mask) = glyph_mask(text, font) else {
+        draw_software_text(fb, x, y, text, font.size, color, clip, opacity);
+        return;
+    };
+    let left = x.round() as i32 - PAD;
+    let top = (y + (line_box - mask.line_height) * 0.5).round() as i32 - PAD;
+    let x0 = left.max(clip.x.floor() as i32).max(0);
+    let y0 = top.max(clip.y.floor() as i32).max(0);
+    let x1 = (left + mask.width)
+        .min(clip.right().ceil() as i32)
+        .min(fb.width as i32);
+    let y1 = (top + mask.height)
+        .min(clip.bottom().ceil() as i32)
+        .min(fb.height as i32);
+    for py in y0..y1 {
+        let row = ((py - top) * mask.width) as usize;
+        for px in x0..x1 {
+            let coverage = mask.coverage[row + (px - left) as usize];
+            if coverage > 0 {
+                fb.blend_pixel(px, py, color, opacity * f32::from(coverage) / 255.0);
+            }
+        }
+    }
+}
+
+/// Fallback for hosts without Direct2D: one solid block per non-space character.
 fn draw_software_text(
     fb: &mut Framebuffer,
     x: f32,

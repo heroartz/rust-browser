@@ -5,7 +5,7 @@
     creates tag vX.Y.Z, and pushes main + tag to GitHub to trigger the automated Release workflow.
 
 .EXAMPLE
-    .\scripts\release.ps1 -Version 2.5.0
+    .\scripts\release.ps1 -Version 2.5.1
 #>
 param(
     [Parameter(Mandatory = $true)]

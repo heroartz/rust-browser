@@ -3,9 +3,10 @@
 
 use crate::box_tree::{
     AlignItems, BoxId, BoxKind, BoxSizing, ClearSide, DisplayMode, FlexDirection, FlexWrap,
-    FloatSide, JustifyContent, LayoutStyle, LayoutTree, OverflowMode, Rect, TrackSize,
+    FloatSide, JustifyContent, LayoutStyle, LayoutTree, OverflowMode, Rect, TextAlign, TrackSize,
 };
-use crate::text::{TextShaper, layout_inline_text};
+use crate::inline::layout_inline_run;
+use crate::text::{TextOverflow, TextShaper, WhiteSpace, layout_inline_text};
 use std::collections::HashMap;
 use velo_style::Position;
 
@@ -16,10 +17,117 @@ pub fn run_layout(tree: &mut LayoutTree, shaper: &dyn TextShaper) {
         return;
     };
     let viewport = tree.viewport;
+    tree.fit_widths.clear();
+    resolve_percent_sizes(tree, root, viewport.width, Some(viewport.height));
     layout_box(tree, root, viewport, viewport, shaper);
 }
 
-fn layout_box(
+/// Turns the percentage sizes of `id` into pixels of its containing block. A percentage
+/// height computes to `auto` while the container height is unknown.
+fn resolve_percent_sizes(tree: &mut LayoutTree, id: BoxId, width: f32, height: Option<f32>) {
+    let style = &mut tree.get_mut(id).style;
+    let p = style.percent;
+    if let Some(v) = p.width {
+        style.width = Some(v * width);
+    }
+    if let Some(v) = p.min_width {
+        style.min_width = Some(v * width);
+    }
+    if let Some(v) = p.max_width {
+        style.max_width = Some(v * width);
+    }
+    if let Some(v) = p.height {
+        style.height = height.map(|h| v * h);
+    }
+}
+
+/// Border-box width `id` needs for its content, at most the available width.
+pub(crate) fn fit_content_width(
+    tree: &mut LayoutTree,
+    id: BoxId,
+    available: Rect,
+    positioned_cb: Rect,
+    shaper: &dyn TextShaper,
+) -> f32 {
+    let key = (id, available.width.to_bits());
+    if let Some(&width) = tree.fit_widths.get(&key) {
+        return width;
+    }
+    layout_box(tree, id, available, positioned_cb, shaper);
+    let b = tree.get(id);
+    let fixed = b.style.width.is_some()
+        || (b.style.height.is_some() && b.style.aspect_ratio.is_some())
+        || matches!(b.kind, BoxKind::Text(_));
+    let width = if fixed {
+        b.border_box.width
+    } else {
+        let edges = b.style.padding.horizontal() + b.style.border.horizontal();
+        let content = clamp_dim(
+            content_extent(tree, id),
+            tree.get(id).style.min_width,
+            tree.get(id).style.max_width,
+        );
+        // Round up so the shrunk box never re-wraps its own last word.
+        (content + edges).ceil().min(tree.get(id).border_box.width)
+    };
+    tree.fit_widths.insert(key, width);
+    width
+}
+
+/// Widest in-flow content of an already laid-out box.
+fn content_extent(tree: &LayoutTree, id: BoxId) -> f32 {
+    let b = tree.get(id);
+    let mut left = b.content_box.x;
+    let mut right = left;
+    let mut leftmost = f32::MAX;
+    for &cid in &b.children {
+        let c = tree.get(cid);
+        if is_out_of_flow(&c.style) {
+            continue;
+        }
+        let fills = !matches!(c.kind, BoxKind::Text(_))
+            && c.style.width.is_none()
+            && c.style.aspect_ratio.is_none()
+            && !is_inline_level(&c.style, &c.kind)
+            && c.style.float == FloatSide::None
+            && !matches!(b.style.display, DisplayMode::Flex | DisplayMode::InlineFlex);
+        let child_right = if fills {
+            c.content_box.x
+                + content_extent(tree, cid)
+                + c.style.padding.right
+                + c.style.border.right
+        } else {
+            c.border_box.right()
+        };
+        leftmost = leftmost.min(c.border_box.x - c.style.margin.left);
+        right = right.max(child_right + c.style.margin.right);
+    }
+    // Centred or right-aligned lines start inside the box; only their own width counts.
+    if b.style.text_align != TextAlign::Start && leftmost < f32::MAX {
+        left = left.max(leftmost);
+    }
+    (right - left).max(0.0)
+}
+
+/// Lays `id` out with an exact border-box width, leaving its declared style untouched.
+pub(crate) fn layout_with_width(
+    tree: &mut LayoutTree,
+    id: BoxId,
+    width: f32,
+    containing: Rect,
+    positioned_cb: Rect,
+    shaper: &dyn TextShaper,
+) {
+    let style = &mut tree.get_mut(id).style;
+    let saved = (style.width, style.box_sizing);
+    style.width = Some(width);
+    style.box_sizing = BoxSizing::BorderBox;
+    layout_box(tree, id, containing, positioned_cb, shaper);
+    let style = &mut tree.get_mut(id).style;
+    (style.width, style.box_sizing) = saved;
+}
+
+pub(crate) fn layout_box(
     tree: &mut LayoutTree,
     id: BoxId,
     containing: Rect,
@@ -60,6 +168,10 @@ fn layout_box(
         let b = tree.get_mut(id);
         b.border_box = border_rect;
         b.content_box = content_rect;
+    }
+
+    for child in tree.get(id).children.clone() {
+        resolve_percent_sizes(tree, child, content_w, initial_content_h);
     }
 
     let next_positioned_cb = if style.position == Position::Static {
@@ -204,8 +316,8 @@ pub fn collapse_margins(a: f32, b: f32) -> f32 {
     }
 }
 
-#[derive(Default)]
-struct FloatTracker {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FloatTracker {
     left: Vec<Rect>,
     right: Vec<Rect>,
 }
@@ -226,7 +338,7 @@ impl FloatTracker {
         y
     }
 
-    fn available_span(&self, y: f32, container: Rect) -> (f32, f32) {
+    pub(crate) fn available_span(&self, y: f32, container: Rect) -> (f32, f32) {
         let mut left_edge = container.x;
         let mut right_edge = container.right();
         for r in &self.left {
@@ -242,6 +354,16 @@ impl FloatTracker {
         (left_edge, (right_edge - left_edge).max(0.0))
     }
 
+    /// Top of the next band below `y` where at least one float has ended.
+    pub(crate) fn next_band(&self, y: f32) -> Option<f32> {
+        self.left
+            .iter()
+            .chain(&self.right)
+            .filter(|r| y >= r.y && y < r.bottom())
+            .map(|r| r.bottom())
+            .reduce(f32::min)
+    }
+
     fn max_bottom(&self) -> f32 {
         self.left
             .iter()
@@ -251,11 +373,29 @@ impl FloatTracker {
     }
 }
 
-fn is_out_of_flow(style: &LayoutStyle) -> bool {
+/// Whether floats inside `id` stay inside it and floats outside cannot reach in.
+fn contains_floats(tree: &LayoutTree, id: BoxId) -> bool {
+    let b = tree.get(id);
+    b.style.overflow != OverflowMode::Visible
+        || b.style.float != FloatSide::None
+        || is_out_of_flow(&b.style)
+        || !matches!(b.style.display, DisplayMode::Block | DisplayMode::Inline)
+        || b.parent.is_none_or(|p| {
+            !matches!(
+                tree.get(p).style.display,
+                DisplayMode::Block
+                    | DisplayMode::Inline
+                    | DisplayMode::InlineBlock
+                    | DisplayMode::TableCell
+            )
+        })
+}
+
+pub(crate) fn is_out_of_flow(style: &LayoutStyle) -> bool {
     matches!(style.position, Position::Absolute | Position::Fixed)
 }
 
-fn is_inline_level(style: &LayoutStyle, kind: &BoxKind) -> bool {
+pub(crate) fn is_inline_level(style: &LayoutStyle, kind: &BoxKind) -> bool {
     matches!(kind, BoxKind::Text(_))
         || matches!(
             style.display,
@@ -276,10 +416,36 @@ fn layout_block_children(
     let children = tree.get(parent_id).children.clone();
     let mut cursor_y = content_rect.y;
     let mut prev_bottom_margin: Option<f32> = None;
-    let mut floats = FloatTracker::default();
-    let mut inline_x = content_rect.x;
-    let mut inline_row_h = 0.0_f32;
-    let mut in_inline_run = false;
+    let outer_floats = contains_floats(tree, parent_id).then(|| std::mem::take(&mut tree.floats));
+    let mut run: Vec<BoxId> = Vec::new();
+    let align = tree.get(parent_id).style.text_align;
+    let ellipsizes = {
+        let s = &tree.get(parent_id).style;
+        s.text_overflow == TextOverflow::Ellipsis
+            && s.white_space == WhiteSpace::NoWrap
+            && s.overflow != OverflowMode::Visible
+    };
+
+    macro_rules! flush_run {
+        () => {
+            if !run.is_empty() {
+                let children = std::mem::take(&mut run);
+                if let Some(pm) = prev_bottom_margin.take() {
+                    cursor_y += pm;
+                }
+                let line = Rect::new(content_rect.x, cursor_y, content_rect.width, 0.0);
+                if let ([only], true) = (children.as_slice(), ellipsizes)
+                    && matches!(tree.get(*only).kind, BoxKind::Text(_))
+                {
+                    layout_box(tree, *only, line, positioned_cb, shaper);
+                    cursor_y = tree.get(*only).border_box.bottom();
+                } else {
+                    cursor_y =
+                        layout_inline_run(tree, &children, line, align, positioned_cb, shaper);
+                }
+            }
+        };
+    }
 
     for child_id in children {
         let child_style = tree.get(child_id).style.clone();
@@ -290,16 +456,20 @@ fn layout_block_children(
 
         // Floated boxes (`float: left | right`)
         if child_style.float != FloatSide::None {
-            if in_inline_run {
-                cursor_y += inline_row_h;
-                inline_x = content_rect.x;
-                inline_row_h = 0.0;
-                in_inline_run = false;
+            flush_run!();
+            let mut fy = tree.floats.clear_y(child_style.clear, cursor_y);
+            let whole = Rect::new(content_rect.x, fy, content_rect.width, content_rect.height);
+            let fit = fit_content_width(tree, child_id, whole, positioned_cb, shaper);
+            let (mut avail_l, mut avail_w) = tree.floats.available_span(fy, content_rect);
+            // A float that does not fit beside the earlier ones moves below them.
+            while fit + child_style.margin.horizontal() > avail_w + 0.5
+                && let Some(next) = tree.floats.next_band(fy)
+            {
+                fy = next;
+                (avail_l, avail_w) = tree.floats.available_span(fy, content_rect);
             }
-            let fy = floats.clear_y(child_style.clear, cursor_y);
-            let (avail_l, avail_w) = floats.available_span(fy, content_rect);
             let probe = Rect::new(avail_l, fy, avail_w, content_rect.height);
-            layout_box(tree, child_id, probe, positioned_cb, shaper);
+            layout_with_width(tree, child_id, fit, probe, positioned_cb, shaper);
             let bw = tree.get(child_id).border_box.width;
             let bh = tree.get(child_id).border_box.height;
             let outer_w = bw + child_style.margin.horizontal();
@@ -314,53 +484,24 @@ fn layout_block_children(
             shift_subtree(tree, child_id, dx, dy);
             let float_rect = Rect::new(target_x - child_style.margin.left, fy, outer_w, outer_h);
             if child_style.float == FloatSide::Left {
-                floats.left.push(float_rect);
+                tree.floats.left.push(float_rect);
             } else {
-                floats.right.push(float_rect);
+                tree.floats.right.push(float_rect);
             }
             continue;
         }
 
         // Inline formatting run (text, inline, inline-block)
         if is_inline_level(&child_style, &child_kind) {
-            if !in_inline_run {
-                if let Some(pm) = prev_bottom_margin.take() {
-                    cursor_y += pm;
-                }
-                let (avail_l, _) = floats.available_span(cursor_y, content_rect);
-                inline_x = avail_l;
-                inline_row_h = 0.0;
-                in_inline_run = true;
-            }
-            let remaining_w = (content_rect.right() - inline_x).max(0.0);
-            let avail = Rect::new(inline_x, cursor_y, remaining_w, content_rect.height);
-            layout_box(tree, child_id, avail, positioned_cb, shaper);
-            let bw = tree.get(child_id).border_box.width + child_style.margin.horizontal();
-            if inline_x > content_rect.x && inline_x + bw > content_rect.right() {
-                cursor_y += inline_row_h;
-                inline_x = content_rect.x;
-                inline_row_h = 0.0;
-                let wrapped_avail =
-                    Rect::new(inline_x, cursor_y, content_rect.width, content_rect.height);
-                layout_box(tree, child_id, wrapped_avail, positioned_cb, shaper);
-            }
-            let final_bw = tree.get(child_id).border_box.width + child_style.margin.horizontal();
-            let final_bh = tree.get(child_id).border_box.height + child_style.margin.vertical();
-            inline_x += final_bw;
-            inline_row_h = inline_row_h.max(final_bh);
+            run.push(child_id);
             continue;
         }
 
         // Flush any open inline run before a block box
-        if in_inline_run {
-            cursor_y += inline_row_h;
-            inline_x = content_rect.x;
-            inline_row_h = 0.0;
-            in_inline_run = false;
-        }
+        flush_run!();
 
         // Apply `clear: left | right | both`
-        cursor_y = floats.clear_y(child_style.clear, cursor_y);
+        cursor_y = tree.floats.clear_y(child_style.clear, cursor_y);
 
         // Vertical margin collapsing between adjacent in-flow block siblings
         let top_m = child_style.margin.top;
@@ -370,30 +511,42 @@ fn layout_block_children(
         };
         cursor_y += collapsed_offset;
 
-        let child_cb = Rect::new(
-            content_rect.x,
-            cursor_y,
-            content_rect.width,
-            content_rect.height,
-        );
-        layout_box(tree, child_id, child_cb, positioned_cb, shaper);
+        // Boxes with their own formatting context sit beside floats instead of under them.
+        let (left, width) = if contains_floats(tree, child_id) {
+            tree.floats.available_span(cursor_y, content_rect)
+        } else {
+            (content_rect.x, content_rect.width)
+        };
+        let child_cb = Rect::new(left, cursor_y, width, content_rect.height);
+        if child_style.display == DisplayMode::Table && child_style.width.is_none() {
+            let fit = fit_content_width(tree, child_id, child_cb, positioned_cb, shaper);
+            layout_with_width(tree, child_id, fit, child_cb, positioned_cb, shaper);
+        } else {
+            layout_box(tree, child_id, child_cb, positioned_cb, shaper);
+        }
+        let free = width - tree.get(child_id).border_box.width - child_style.margin.horizontal();
+        if free > 0.0 {
+            let dx = match child_style.margin_auto {
+                (true, true) => free * 0.5,
+                (true, false) => free,
+                _ => 0.0,
+            };
+            shift_subtree(tree, child_id, dx, 0.0);
+        }
         let child_border = tree.get(child_id).border_box;
         cursor_y = child_border.bottom();
         prev_bottom_margin = Some(child_style.margin.bottom);
     }
 
-    if in_inline_run {
-        cursor_y += inline_row_h;
-    } else if let Some(pm) = prev_bottom_margin {
+    flush_run!();
+    if let Some(pm) = prev_bottom_margin {
         cursor_y += pm;
     }
 
-    // Expand container height to contain floats when it establishes a BFC (`overflow != visible` or root)
-    let parent_style = &tree.get(parent_id).style;
-    let encloses_floats =
-        tree.get(parent_id).parent.is_none() || parent_style.overflow != OverflowMode::Visible;
-    if encloses_floats {
-        cursor_y = cursor_y.max(floats.max_bottom());
+    // A formatting context grows to contain its own floats.
+    if let Some(outer) = outer_floats {
+        cursor_y = cursor_y.max(tree.floats.max_bottom());
+        tree.floats = outer;
     }
 
     (cursor_y - content_rect.y).max(0.0)
@@ -448,6 +601,9 @@ fn layout_flex_children(
 
     // Measure hypothetical main sizes
     let mut base_main: Vec<f32> = Vec::with_capacity(items.len());
+    // Automatic minimum height: an item in a column never gets shorter than its content,
+    // so `flex: 1` (a basis of zero) cannot collapse it. Scrolling items may shrink.
+    let mut min_main: Vec<f32> = Vec::with_capacity(items.len());
     for &cid in &items {
         let st = tree.get(cid).style.clone();
         let pad_b_main = if is_row {
@@ -461,11 +617,21 @@ fn layout_flex_children(
                 BoxSizing::ContentBox => b + pad_b_main,
                 BoxSizing::BorderBox => b,
             }
+        } else if is_row {
+            fit_content_width(tree, cid, content_rect, positioned_cb, shaper)
         } else {
             layout_box(tree, cid, content_rect, positioned_cb, shaper);
-            let bb = tree.get(cid).border_box;
-            if is_row { bb.width } else { bb.height }
+            tree.get(cid).border_box.height
         };
+        let keeps_content = !is_row && st.height.is_none() && st.overflow == OverflowMode::Visible;
+        min_main.push(if !keeps_content {
+            0.0
+        } else if explicit.is_none() {
+            hyp
+        } else {
+            layout_box(tree, cid, content_rect, positioned_cb, shaper);
+            tree.get(cid).border_box.height
+        });
         base_main.push(hyp.max(0.0));
     }
 
@@ -525,32 +691,55 @@ fn layout_flex_children(
             })
             .sum();
 
-        let free = if container_main > 0.0 {
-            container_main - sum_outer - gaps_total
+        // A column with an automatic height still hands out the space `min-height` leaves.
+        let container_main = if !is_row && container_main <= 0.0 {
+            pstyle
+                .min_height
+                .filter(|&min| min > sum_outer + gaps_total)
+                .unwrap_or(0.0)
         } else {
-            0.0
+            container_main
         };
 
-        let total_grow: f32 = line
-            .iter()
-            .map(|&i| tree.get(items[i]).style.flex_grow)
-            .sum();
-        let total_shrink_scaled: f32 = line
-            .iter()
-            .map(|&i| tree.get(items[i]).style.flex_shrink * base_main[i].max(1.0))
-            .sum();
-
-        let mut resolved_main: Vec<f32> = Vec::with_capacity(n);
-        for &i in line {
-            let st = &tree.get(items[i]).style;
-            let mut sz = base_main[i];
-            if free > 0.0 && total_grow > 0.0 {
-                sz += free * (st.flex_grow / total_grow);
-            } else if free < 0.0 && total_shrink_scaled > 0.0 {
-                let weight = st.flex_shrink * base_main[i].max(1.0);
-                sz = (sz + free * (weight / total_shrink_scaled)).max(0.0);
+        // Items that would end up below their minimum are fixed there, and the others
+        // share what is left. Every round fixes at least one item, so this ends.
+        let mut resolved_main: Vec<f32> = line.iter().map(|&i| base_main[i]).collect();
+        let mut fixed = vec![false; n];
+        loop {
+            let taken: f32 = (0..n)
+                .filter(|&k| fixed[k])
+                .map(|k| resolved_main[k] - base_main[line[k]])
+                .sum();
+            let free = if container_main > 0.0 {
+                container_main - sum_outer - gaps_total - taken
+            } else {
+                0.0
+            };
+            let open = || (0..n).filter(|&k| !fixed[k]);
+            let style = |k: usize| &tree.get(items[line[k]]).style;
+            let shrink_weight = |k: usize| style(k).flex_shrink * base_main[line[k]].max(1.0);
+            let total_grow: f32 = open().map(|k| style(k).flex_grow).sum();
+            let total_shrink: f32 = open().map(shrink_weight).sum();
+            for k in open() {
+                let base = base_main[line[k]];
+                resolved_main[k] = if free > 0.0 && total_grow > 0.0 {
+                    base + free * (style(k).flex_grow / total_grow)
+                } else if free < 0.0 && total_shrink > 0.0 {
+                    (base + free * (shrink_weight(k) / total_shrink)).max(0.0)
+                } else {
+                    base
+                };
             }
-            resolved_main.push(sz);
+            let too_small: Vec<usize> = open()
+                .filter(|&k| resolved_main[k] < min_main[line[k]])
+                .collect();
+            if too_small.is_empty() {
+                break;
+            }
+            for k in too_small {
+                resolved_main[k] = min_main[line[k]];
+                fixed[k] = true;
+            }
         }
 
         // First layout pass to know cross sizes
@@ -699,6 +888,9 @@ fn layout_flex_children(
     if is_row { cross_cursor } else { max_main_used }
 }
 
+/// Grid lines beyond this are clamped, so a stray `grid-row: 999999` stays cheap.
+const MAX_GRID_LINE: usize = 1000;
+
 fn layout_grid_children(
     tree: &mut LayoutTree,
     parent_id: BoxId,
@@ -728,26 +920,37 @@ fn layout_grid_children(
         .unwrap_or(0);
     let area_rows = pstyle.grid_template_areas.len();
 
-    let num_cols = pstyle.grid_template_columns.len().max(area_cols).max(1);
-    let col_widths = resolve_tracks(
+    // Items may name lines past the template; those become implicit columns.
+    let implicit_cols = items
+        .iter()
+        .filter_map(|&cid| {
+            let placement = &tree.get(cid).style.grid_placement;
+            Some(placement.col_start?.min(MAX_GRID_LINE) + 1)
+        })
+        .max()
+        .unwrap_or(0);
+    let columns = expand_auto_repeat(
         &pstyle.grid_template_columns,
-        num_cols,
         content_rect.width,
         pstyle.column_gap,
     );
-
+    let num_cols = columns.len().max(area_cols).max(implicit_cols).max(1);
     // Place every item onto `(row, col, row_span, col_span)`
     let mut occupied: Vec<Vec<bool>> = Vec::new();
     let mut placements: Vec<(BoxId, usize, usize, usize, usize)> = Vec::with_capacity(items.len());
 
     for &cid in &items {
-        let gp = tree.get(cid).style.grid_placement.clone();
+        let mut gp = tree.get(cid).style.grid_placement.clone();
+        gp.row_start = gp.row_start.map(|line| line.min(MAX_GRID_LINE));
+        gp.col_start = gp.col_start.map(|line| line.min(MAX_GRID_LINE));
+        gp.row_span = gp.row_span.min(MAX_GRID_LINE);
         let (r, c, rs, cs) = if let Some(ref area_name) = gp.area
             && let Some(&(r0, c0, r_span, c_span)) = area_rects.get(area_name)
         {
             (r0, c0, r_span, c_span)
         } else if let (Some(r0), Some(c0)) = (gp.row_start, gp.col_start) {
-            (r0, c0, gp.row_span.max(1), gp.col_span.max(1).min(num_cols))
+            let span = gp.col_span.max(1).min(num_cols - c0);
+            (r0, c0, gp.row_span.max(1), span)
         } else {
             let span_c = gp.col_span.max(1).min(num_cols);
             let span_r = gp.row_span.max(1);
@@ -763,6 +966,17 @@ fn layout_grid_children(
         mark_grid_occupied(&mut occupied, num_cols, r, c, rs, cs);
         placements.push((cid, r, c, rs, cs));
     }
+
+    let columns = size_content_columns(
+        tree,
+        columns,
+        num_cols,
+        &placements,
+        (content_rect, positioned_cb),
+        pstyle.column_gap,
+        shaper,
+    );
+    let col_widths = resolve_tracks(&columns, num_cols, content_rect.width, pstyle.column_gap);
 
     let num_rows = occupied
         .len()
@@ -808,8 +1022,16 @@ fn layout_grid_children(
 
     // Apply explicit `fr` row tracks if container has explicit height
     if let Some(ch) = pstyle.height {
-        let resolved_rows =
-            resolve_tracks(&pstyle.grid_template_rows, num_rows, ch, pstyle.row_gap);
+        let rows: Vec<TrackSize> = pstyle
+            .grid_template_rows
+            .iter()
+            .zip(&row_heights)
+            .map(|(track, &content)| match track {
+                TrackSize::MinContent | TrackSize::MaxContent => TrackSize::Px(content),
+                other => other.clone(),
+            })
+            .collect();
+        let resolved_rows = resolve_tracks(&rows, num_rows, ch, pstyle.row_gap);
         for (i, h) in resolved_rows.into_iter().enumerate() {
             row_heights[i] = row_heights[i].max(h);
         }
@@ -852,6 +1074,129 @@ fn layout_grid_children(
     total_h.max(0.0)
 }
 
+/// Replaces `repeat(auto-fill, ...)` with the number of copies that fit into `width`.
+fn expand_auto_repeat(tracks: &[TrackSize], width: f32, gap: f32) -> Vec<TrackSize> {
+    let floor = |track: &TrackSize| match track {
+        TrackSize::Px(px) => *px,
+        TrackSize::Percent(pct) => width * pct / 100.0,
+        TrackSize::MinMax(lo, hi) => match (lo.as_ref(), hi.as_ref()) {
+            (TrackSize::Px(px), _) | (_, TrackSize::Px(px)) => *px,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    };
+    let mut out = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        let TrackSize::AutoRepeat(pattern) = track else {
+            out.push(track.clone());
+            continue;
+        };
+        let copy: f32 = pattern.iter().map(|t| floor(t) + gap).sum();
+        let mut left = width + gap - copy;
+        out.extend(pattern.iter().cloned());
+        while copy > gap && left >= copy && out.len() < MAX_GRID_LINE {
+            out.extend(pattern.iter().cloned());
+            left -= copy;
+        }
+    }
+    out
+}
+
+/// Gives `auto`, `min-content` and `max-content` columns the width of their items. Space
+/// that is left over goes to the `auto` columns when no `fr` column takes it.
+fn size_content_columns(
+    tree: &mut LayoutTree,
+    mut columns: Vec<TrackSize>,
+    count: usize,
+    placements: &[(BoxId, usize, usize, usize, usize)],
+    (content_rect, positioned_cb): (Rect, Rect),
+    gap: f32,
+    shaper: &dyn TextShaper,
+) -> Vec<TrackSize> {
+    // A grid without a column template is one column as wide as the grid.
+    if count == 1 && matches!(columns.first(), None | Some(TrackSize::Auto)) {
+        return columns;
+    }
+    if columns.is_empty() {
+        return columns;
+    }
+    columns.resize(count, TrackSize::Auto);
+    let flexible = columns.iter().any(|track| match track {
+        TrackSize::Fr(_) => true,
+        TrackSize::MinMax(_, hi) => !matches!(hi.as_ref(), TrackSize::Px(_)),
+        _ => false,
+    });
+    let mut widths: Vec<Option<f32>> = columns
+        .iter()
+        .map(|track| {
+            matches!(
+                track,
+                TrackSize::Auto | TrackSize::MinContent | TrackSize::MaxContent
+            )
+            .then_some(0.0)
+        })
+        .collect();
+    for &(cid, _, col, _, span) in placements {
+        let Some(Some(width)) = widths.get_mut(col).filter(|_| span == 1) else {
+            continue;
+        };
+        let needed = if columns[col] == TrackSize::MinContent {
+            min_content_width(tree, cid, content_rect, positioned_cb, shaper)
+        } else {
+            fit_content_width(tree, cid, content_rect, positioned_cb, shaper)
+        };
+        *width = width.max(needed + tree.get(cid).style.margin.horizontal());
+    }
+
+    let fixed: f32 = columns
+        .iter()
+        .map(|track| match track {
+            TrackSize::Px(px) => *px,
+            TrackSize::Percent(pct) => content_rect.width * pct / 100.0,
+            _ => 0.0,
+        })
+        .sum();
+    let content: f32 = widths.iter().flatten().sum();
+    let room = (content_rect.width - gap * (count.saturating_sub(1) as f32) - fixed).max(0.0);
+    let autos = columns.iter().filter(|t| **t == TrackSize::Auto).count();
+    let extra = if flexible || autos == 0 {
+        0.0
+    } else {
+        (room - content).max(0.0) / autos as f32
+    };
+    let scale = if content > room { room / content } else { 1.0 };
+    for (track, width) in columns.iter_mut().zip(widths) {
+        if let Some(width) = width {
+            let grow = if *track == TrackSize::Auto {
+                extra
+            } else {
+                0.0
+            };
+            *track = TrackSize::Px(width * scale + grow);
+        }
+    }
+    columns
+}
+
+/// Border-box width of `id` when every line breaks as early as it can.
+fn min_content_width(
+    tree: &mut LayoutTree,
+    id: BoxId,
+    available: Rect,
+    positioned_cb: Rect,
+    shaper: &dyn TextShaper,
+) -> f32 {
+    let narrow = Rect::new(available.x, available.y, 0.0, available.height);
+    layout_box(tree, id, narrow, positioned_cb, shaper);
+    let style = &tree.get(id).style;
+    if style.width.is_some() {
+        return tree.get(id).border_box.width;
+    }
+    let edges = style.padding.horizontal() + style.border.horizontal();
+    let (min, max) = (style.min_width, style.max_width);
+    (clamp_dim(content_extent(tree, id), min, max) + edges).ceil()
+}
+
 fn resolve_tracks(tracks: &[TrackSize], count: usize, total_space: f32, gap: f32) -> Vec<f32> {
     let available = (total_space - gap * (count.saturating_sub(1) as f32)).max(0.0);
     let mut sizes = vec![0.0_f32; count];
@@ -865,7 +1210,10 @@ fn resolve_tracks(tracks: &[TrackSize], count: usize, total_space: f32, gap: f32
             TrackSize::Px(px) => sizes[i] = *px,
             TrackSize::Percent(pct) => sizes[i] = available * (*pct / 100.0),
             TrackSize::Fr(w) => fr_weights[i] = *w,
-            TrackSize::Auto => fr_weights[i] = 1.0,
+            TrackSize::Auto
+            | TrackSize::MinContent
+            | TrackSize::MaxContent
+            | TrackSize::AutoRepeat(_) => fr_weights[i] = 1.0,
             TrackSize::MinMax(lo, hi) => {
                 min_bounds[i] = match lo.as_ref() {
                     TrackSize::Px(px) => *px,
@@ -1019,6 +1367,73 @@ fn mark_grid_occupied(
     }
 }
 
+/// Distributes the table width: narrow columns keep their content width and the
+/// remaining space goes to the wide ones.
+fn table_column_widths(
+    tree: &mut LayoutTree,
+    rows: &[(Option<BoxId>, Vec<BoxId>)],
+    num_cols: usize,
+    content: Rect,
+    positioned_cb: Rect,
+    shaper: &dyn TextShaper,
+) -> Vec<f32> {
+    let mut wanted = vec![0.0_f32; num_cols];
+    for (_, cells) in rows {
+        let mut col = 0;
+        for &cell in cells {
+            let span = tree.get(cell).colspan;
+            if span == 1 {
+                let width = fit_content_width(tree, cell, content, positioned_cb, shaper);
+                wanted[col] = wanted[col].max(width);
+            }
+            col += span;
+        }
+    }
+    let total: f32 = wanted.iter().sum();
+    if total <= content.width {
+        let extra = content.width - total;
+        return wanted
+            .iter()
+            .map(|w| {
+                if total > 0.0 {
+                    w + extra * w / total
+                } else {
+                    content.width / num_cols as f32
+                }
+            })
+            .collect();
+    }
+    let mut settled = vec![false; num_cols];
+    loop {
+        let open: f32 = (0..num_cols)
+            .filter(|&i| !settled[i])
+            .map(|i| wanted[i])
+            .sum();
+        let used: f32 = (0..num_cols)
+            .filter(|&i| settled[i])
+            .map(|i| wanted[i])
+            .sum();
+        let count = settled.iter().filter(|s| !**s).count().max(1);
+        let fair = (content.width - used).max(0.0) / count as f32;
+        let mut changed = false;
+        for i in 0..num_cols {
+            if !settled[i] && wanted[i] <= fair {
+                settled[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            let scale = (content.width - used).max(0.0) / open.max(1.0);
+            for i in 0..num_cols {
+                if !settled[i] {
+                    wanted[i] *= scale;
+                }
+            }
+            return wanted;
+        }
+    }
+}
+
 fn layout_table_children(
     tree: &mut LayoutTree,
     parent_id: BoxId,
@@ -1056,18 +1471,21 @@ fn layout_table_children(
         .max()
         .unwrap_or(1)
         .max(1);
-    let col_w = content_rect.width / (num_cols as f32);
+    let col_widths =
+        table_column_widths(tree, &rows, num_cols, content_rect, positioned_cb, shaper);
 
     let mut cursor_y = content_rect.y;
     for (row_box_id, cells) in rows {
         let mut cursor_x = content_rect.x;
         let mut row_h = 0.0_f32;
+        let mut col = 0_usize;
 
         for &cell_id in &cells {
             let span = tree.get(cell_id).colspan;
-            let cell_w = col_w * (span as f32);
+            let cell_w: f32 = col_widths.iter().skip(col).take(span).sum();
+            col += span;
             let cell_cb = Rect::new(cursor_x, cursor_y, cell_w, content_rect.height);
-            layout_box(tree, cell_id, cell_cb, positioned_cb, shaper);
+            layout_with_width(tree, cell_id, cell_w, cell_cb, positioned_cb, shaper);
             let b = tree.get_mut(cell_id);
             b.border_box.width = cell_w;
             let pad_h = b.style.padding.horizontal() + b.style.border.horizontal();
@@ -1095,7 +1513,7 @@ fn layout_table_children(
     (cursor_y - content_rect.y).max(0.0)
 }
 
-fn layout_out_of_flow_children(
+pub(crate) fn layout_out_of_flow_children(
     tree: &mut LayoutTree,
     parent_id: BoxId,
     positioned_cb: Rect,
@@ -1115,7 +1533,18 @@ fn layout_out_of_flow_children(
             positioned_cb
         };
 
-        layout_box(tree, cid, cb, cb, shaper);
+        let width = match (style.width, style.inset_left, style.inset_right) {
+            (Some(_), _, _) => None,
+            (None, Some(l), Some(r)) => {
+                Some((cb.width - l - r - style.margin.horizontal()).max(0.0))
+            }
+            _ => Some(fit_content_width(tree, cid, cb, cb, shaper)),
+        };
+        if let Some(width) = width {
+            layout_with_width(tree, cid, width, cb, cb, shaper);
+        } else {
+            layout_box(tree, cid, cb, cb, shaper);
+        }
         let bb = tree.get(cid).border_box;
 
         let target_x = if let Some(l) = style.inset_left {
@@ -1138,7 +1567,7 @@ fn layout_out_of_flow_children(
     }
 }
 
-fn apply_relative_or_sticky_offset(tree: &mut LayoutTree, id: BoxId, containing: Rect) {
+pub(crate) fn apply_relative_or_sticky_offset(tree: &mut LayoutTree, id: BoxId, containing: Rect) {
     let style = tree.get(id).style.clone();
     match style.position {
         Position::Relative => {
@@ -1179,7 +1608,7 @@ fn apply_relative_or_sticky_offset(tree: &mut LayoutTree, id: BoxId, containing:
     }
 }
 
-fn shift_subtree(tree: &mut LayoutTree, id: BoxId, dx: f32, dy: f32) {
+pub(crate) fn shift_subtree(tree: &mut LayoutTree, id: BoxId, dx: f32, dy: f32) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }

@@ -7,11 +7,13 @@ use crate::theme::{
 };
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Length, Padding};
+use velo_engine::EngineBackendKind;
 use velo_win_platform::memory::MemorySnapshot;
 
 pub fn view(
     palette: GeistPalette,
     memory: MemorySnapshot,
+    engine: EngineBackendKind,
     live_webviews: usize,
     total_tabs: usize,
     blocked_count: u64,
@@ -30,7 +32,10 @@ pub fn view(
         divider(palette),
         spec_row(
             "Web Engine",
-            "Edge WebView2 · Low-RAM Pool + ICoreWebView2_19",
+            match engine {
+                EngineBackendKind::VeloNative => "velo-web · WebView2 only for DRM sites",
+                EngineBackendKind::WebView2DrmFallback => "Edge WebView2",
+            },
             palette,
         ),
         divider(palette),
@@ -57,7 +62,7 @@ pub fn view(
         ),
         divider(palette),
         spec_row(
-            "Live WebView2 Instances",
+            "Loaded Pages",
             &format!("{live_webviews} / {total_tabs} tabs"),
             palette,
         ),

@@ -24,7 +24,7 @@ fn main() {
     res.set("ProductName", "Velo")
         .set(
             "FileDescription",
-            "Velo - Windows-Native Rust + WebView2 Browser",
+            "Velo - Windows Browser with the Rust velo-web Engine",
         )
         .set("CompanyName", "HeroArtz")
         .set("LegalCopyright", "MIT License");
@@ -77,7 +77,7 @@ BEGIN
     BLOCK \"040904b0\"
     BEGIN
       VALUE \"CompanyName\", \"HeroArtz\\0\"
-      VALUE \"FileDescription\", \"Velo - Windows-Native Rust + WebView2 Browser\\0\"
+      VALUE \"FileDescription\", \"Velo - Windows Browser with the Rust velo-web Engine\\0\"
       VALUE \"FileVersion\", \"{version}\\0\"
       VALUE \"InternalName\", \"velo.exe\\0\"
       VALUE \"LegalCopyright\", \"MIT License\\0\"

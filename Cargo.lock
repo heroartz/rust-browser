@@ -4085,7 +4085,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "velo-adblock"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "adblock",
  "thiserror 2.0.24",
@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "velo-bench"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "fontdb",
  "png",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "velo-conformance"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "velo-core"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "flate2",
  "serde",
@@ -4138,14 +4138,14 @@ dependencies = [
 
 [[package]]
 name = "velo-dom"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "velo-engine"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.24",
@@ -4160,7 +4160,7 @@ dependencies = [
 
 [[package]]
 name = "velo-js"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "regex",
  "serde_json",
@@ -4174,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "velo-layout"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "velo-dom",
  "velo-style",
@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "velo-media"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "velo-net"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -4225,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "velo-paint"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "image-webp",
  "png",
@@ -4235,12 +4235,13 @@ dependencies = [
  "velo-style",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "windows-numerics",
  "zune-jpeg",
 ]
 
 [[package]]
 name = "velo-runtime"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "png",
  "serde_json",
@@ -4260,7 +4261,7 @@ dependencies = [
 
 [[package]]
 name = "velo-security"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -4274,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "velo-storage"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "rusqlite",
  "serde_json",
@@ -4286,14 +4287,14 @@ dependencies = [
 
 [[package]]
 name = "velo-style"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "velo-dom",
 ]
 
 [[package]]
 name = "velo-ui"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "iced",
  "tracing",
@@ -4313,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "velo-wasm"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "thiserror 2.0.24",
  "velo-js",
@@ -4323,7 +4324,7 @@ dependencies = [
 
 [[package]]
 name = "velo-webapi"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -4347,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "velo-win-platform"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "thiserror 2.0.24",
  "windows 0.62.2",

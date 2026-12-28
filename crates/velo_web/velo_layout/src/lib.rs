@@ -5,12 +5,14 @@
 pub mod box_tree;
 pub mod flow;
 pub mod hit_test;
+mod inline;
 pub mod text;
 
 pub use box_tree::{
     AlignItems, BoxId, BoxKind, BoxSizing, ClearSide, DisplayMode, EdgeSizes, FlexDirection,
     FlexWrap, FloatSide, GridPlacement, JustifyContent, LayoutBox, LayoutStyle, LayoutTree,
-    OverflowMode, Rect, TrackSize, build_box_tree, parse_track_list,
+    OverflowMode, PercentSizes, Rect, TextAlign, TrackSize, build_box_tree,
+    build_box_tree_with_images, parse_track_list,
 };
 pub use flow::{collapse_margins, run_layout};
 pub use hit_test::{
@@ -18,11 +20,12 @@ pub use hit_test::{
     get_bounding_client_rect, hit_test,
 };
 pub use text::{
-    DeterministicTextShaper, DirectWriteShaper, LineSegment, TextMetrics, TextOverflow, TextShaper,
-    WhiteSpace, layout_inline_text,
+    DeterministicTextShaper, DirectWriteShaper, FontFamily, FontSpec, LineSegment, TextMetrics,
+    TextOverflow, TextShaper, WhiteSpace, create_text_layout, layout_inline_text,
 };
 
-use velo_dom::Document;
+use std::collections::HashMap;
+use velo_dom::{Document, NodeId};
 use velo_style::StyleTree;
 
 /// Builds the layout box tree and runs full layout using Windows DirectWrite shaping
@@ -57,8 +60,27 @@ pub fn compute_layout_with_shaper(
     scroll_y: f32,
     shaper: &dyn TextShaper,
 ) -> LayoutTree {
-    let viewport = Rect::new(0.0, 0.0, viewport_width, viewport_height);
-    let mut tree = build_box_tree(doc, styles, viewport, scroll_x, scroll_y);
+    compute_layout_with_images(
+        doc,
+        styles,
+        Rect::new(0.0, 0.0, viewport_width, viewport_height),
+        (scroll_x, scroll_y),
+        shaper,
+        &HashMap::new(),
+    )
+}
+
+/// Runs full layout, sizing `<img>` boxes from their decoded pixel dimensions.
+#[must_use]
+pub fn compute_layout_with_images<S: std::hash::BuildHasher>(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport: Rect,
+    (scroll_x, scroll_y): (f32, f32),
+    shaper: &dyn TextShaper,
+    images: &HashMap<NodeId, (f32, f32), S>,
+) -> LayoutTree {
+    let mut tree = build_box_tree_with_images(doc, styles, viewport, scroll_x, scroll_y, images);
     run_layout(&mut tree, shaper);
     tree
 }
@@ -67,8 +89,7 @@ pub fn compute_layout_with_shaper(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use velo_dom::{NodeId, parse_html};
+    use velo_dom::parse_html;
     use velo_style::{
         MediaContext, OriginStylesheet, StyleOrigin, compute_styles, parse_stylesheet,
     };
@@ -253,6 +274,73 @@ mod tests {
         assert!(approx(w2.border_box.x, 100.0));
         assert!(approx(w3.border_box.x, 0.0));
         assert!(w3.border_box.y > w1.border_box.y);
+    }
+
+    #[test]
+    fn a_growing_column_item_keeps_its_content_height() {
+        let page = "<div id=\"page\"><div id=\"main\"><div id=\"tall\"></div></div>\
+                    <div id=\"foot\"></div></div>";
+        let css = |content: u32| {
+            format!(
+                "#page {{ display: flex; flex-direction: column; min-height: 400px; }}
+                 #main {{ flex: 1; }} #tall {{ height: {content}px; }} #foot {{ height: 50px; }}"
+            )
+        };
+        let foot_y = |content: u32| {
+            let (doc, tree) = layout_html(page, &css(content), 600.0, 400.0);
+            let main = tree.box_for_node(find_by_id(&doc, "main")).expect("main");
+            let foot = tree.box_for_node(find_by_id(&doc, "foot")).expect("foot");
+            assert!(approx(main.border_box.bottom(), foot.border_box.y));
+            foot.border_box.y
+        };
+        // Long content pushes the footer down; short content leaves it at the bottom edge.
+        assert!(approx(foot_y(900), 900.0));
+        assert!(approx(foot_y(100), 350.0));
+    }
+
+    #[test]
+    fn grid_items_may_name_columns_past_the_template() {
+        let (doc, tree) = layout_html(
+            "<div id=\"grid\"><div id=\"a\"></div><div id=\"b\"></div></div>",
+            "#grid { display: grid; width: 300px; grid-template-columns: 100px 100px; }
+             #a { grid-column: 4; grid-row: 1; height: 10px; }
+             #b { grid-column: 999999; grid-row: 999999; height: 10px; }",
+            600.0,
+            400.0,
+        );
+        let a = tree.box_for_node(find_by_id(&doc, "a")).expect("a");
+        assert!(a.border_box.x >= 200.0);
+        assert!(tree.box_for_node(find_by_id(&doc, "b")).is_some());
+    }
+
+    #[test]
+    fn grid_template_shorthand_places_areas_and_sizes_columns() {
+        let (doc, tree) = layout_html(
+            "<div id=\"grid\"><div id=\"side\"></div><div id=\"body\"><div id=\"box\"></div></div>\
+             <div id=\"foot\"></div></div>\
+             <div id=\"cards\"><div id=\"c1\"></div><div id=\"c2\"></div><div id=\"c3\"></div></div>",
+            "#grid { display: grid; width: 600px; column-gap: 20px;
+                     grid-template: min-content 1fr / 100px minmax(0, 1fr) min-content;
+                     grid-template-areas: 'side body tools' 'foot foot foot'; }
+             #side { grid-area: side; height: 10px; } #body { grid-area: body; }
+             #box { height: 300px; } #foot { grid-area: 2 / 1 / 3 / -1; height: 30px; }
+             #cards { display: grid; width: 600px;
+                      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+             #c1, #c2, #c3 { height: 10px; }",
+            600.0,
+            400.0,
+        );
+        let rect = |id: &str| {
+            tree.box_for_node(find_by_id(&doc, id))
+                .expect(id)
+                .border_box
+        };
+        assert!(approx(rect("body").x, 120.0));
+        assert!(approx(rect("body").width, 460.0));
+        assert!(approx(rect("foot").y, 300.0));
+        assert!(approx(rect("foot").width, 600.0));
+        assert!(approx(rect("c3").x, 400.0));
+        assert!(approx(rect("c3").y, rect("c1").y));
     }
 
     #[test]

@@ -15,8 +15,8 @@ pub use drm_fallback::{
 pub use pool::{TabEngineEvent, TabEventCallback, WebView2Pool};
 pub use traits::{
     BrowserShortcut, DownloadStatus, DownloadUpdate, EngineConfig, EngineError, EngineEvent,
-    EngineEventCallback, EngineInputSink, EngineResult, EngineStateSnapshot, MouseButton,
-    RenderEngine, TabRestoreSnapshot, ViewportBounds,
+    EngineEventCallback, EngineInputSink, EngineResult, EngineStateSnapshot, LoadErrorKind,
+    MouseButton, RenderEngine, TabRestoreSnapshot, ViewportBounds,
 };
 pub use webview2::{HwndWindowHandle, WebView2Engine};
 pub use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller as WebView2Controller;

@@ -379,13 +379,13 @@ impl MultiProcessOrchestrator {
             {
                 old_rt.tabs.remove(&tab_id);
             }
-            let lock = self.renderers.get_mut(&restored_rid).map_or_else(
-                || OriginLock::Opaque(0),
-                |rt| {
+            let lock = self
+                .renderers
+                .get_mut(&restored_rid)
+                .map_or(OriginLock::Opaque(0), |rt| {
                     rt.tabs.insert(tab_id);
                     rt.lock.clone()
-                },
-            );
+                });
             return Ok(Some(TabNavigationOutcome {
                 tab_id,
                 renderer_id: restored_rid,

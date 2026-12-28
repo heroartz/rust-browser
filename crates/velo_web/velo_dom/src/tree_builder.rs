@@ -71,6 +71,7 @@ struct DomBuilder {
     html_node: Option<NodeId>,
     head_node: Option<NodeId>,
     body_node: Option<NodeId>,
+    saw_doctype: bool,
     fragment_mode: bool,
     default_ns: Namespace,
 }
@@ -85,6 +86,7 @@ impl DomBuilder {
             html_node: None,
             head_node: None,
             body_node: None,
+            saw_doctype: false,
             fragment_mode,
             default_ns: Namespace::Html,
         }
@@ -173,11 +175,19 @@ impl DomBuilder {
         if let Some(id) = self.html_node {
             return id;
         }
+        self.assume_quirks_without_doctype();
         let id = self.doc.create_element("html", Namespace::Html, &[]);
         self.doc.append_child(self.doc.root, id);
         self.stack.push(id);
         self.html_node = Some(id);
         id
+    }
+
+    /// Content before any doctype puts the document in quirks mode.
+    fn assume_quirks_without_doctype(&mut self) {
+        if !self.fragment_mode && !self.saw_doctype {
+            self.doc.quirks_mode = QuirksMode::Quirks;
+        }
     }
 
     fn ensure_head(&mut self) -> NodeId {
@@ -221,6 +231,7 @@ impl DomBuilder {
         if self.fragment_mode || self.html_node.is_some() {
             return;
         }
+        self.saw_doctype = true;
         let name_str = name.unwrap_or_default();
         let pub_str = public_id.unwrap_or_default();
         let sys_str = system_id.unwrap_or_default();
@@ -301,6 +312,7 @@ impl DomBuilder {
                     if let Some(id) = self.html_node {
                         self.doc.merge_missing_attributes(id, raw_attrs);
                     } else {
+                        self.assume_quirks_without_doctype();
                         let id = self.doc.create_element("html", Namespace::Html, raw_attrs);
                         self.doc.append_child(self.doc.root, id);
                         self.stack.push(id);

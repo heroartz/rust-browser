@@ -5,10 +5,12 @@ use crate::video::VideoSurfaceHandle;
 use std::collections::HashMap;
 use velo_dom::{Document, NodeId};
 use velo_layout::{
-    BoxId, BoxKind, LayoutBox, LayoutTree, OverflowMode, Rect, establishes_stacking_context,
+    BoxId, BoxKind, FontSpec, LayoutBox, LayoutTree, OverflowMode, Rect,
+    establishes_stacking_context,
 };
 use velo_style::{
     ComputedStyle, LengthContext, Position, Rgba, StyleTree, eval_length_px, parse_color,
+    split_value_tokens,
 };
 
 /// A flat, backend-agnostic drawing command emitted in CSS painting order.
@@ -58,7 +60,7 @@ pub enum PaintCommand {
         width: f32,
         height: f32,
         text: String,
-        font_size: f32,
+        font: FontSpec,
         color: Rgba,
     },
     PushClip(Rect),
@@ -108,6 +110,76 @@ impl PaintCommand {
 pub struct DisplayList {
     pub viewport: Rect,
     pub commands: Vec<PaintCommand>,
+}
+
+impl DisplayList {
+    /// Converts CSS pixels to physical pixels. Text is re-rasterized at the scaled font
+    /// size, so it stays sharp at every DPI.
+    #[must_use]
+    pub fn scaled(mut self, scale: f32) -> Self {
+        if (scale - 1.0).abs() < f32::EPSILON {
+            return self;
+        }
+        let rect = |r: &mut Rect| {
+            *r = Rect::new(r.x * scale, r.y * scale, r.width * scale, r.height * scale);
+        };
+        rect(&mut self.viewport);
+        for command in &mut self.commands {
+            match command {
+                PaintCommand::FillRect { rect: r, .. }
+                | PaintCommand::LinearGradient { rect: r, .. }
+                | PaintCommand::DrawImage { rect: r, .. }
+                | PaintCommand::DrawVideoFrame { rect: r, .. }
+                | PaintCommand::PushClip(r) => rect(r),
+                PaintCommand::FillRoundedRect {
+                    rect: r, radius, ..
+                } => {
+                    rect(r);
+                    *radius *= scale;
+                }
+                PaintCommand::StrokeBorder {
+                    rect: r,
+                    widths,
+                    radius,
+                    ..
+                } => {
+                    rect(r);
+                    for width in widths {
+                        *width *= scale;
+                    }
+                    *radius *= scale;
+                }
+                PaintCommand::BoxShadow {
+                    rect: r,
+                    offset_x,
+                    offset_y,
+                    blur,
+                    radius,
+                    ..
+                } => {
+                    rect(r);
+                    for value in [offset_x, offset_y, blur, radius] {
+                        *value *= scale;
+                    }
+                }
+                PaintCommand::DrawText {
+                    x,
+                    y,
+                    width,
+                    height,
+                    font,
+                    ..
+                } => {
+                    for value in [x, y, width, height, &mut font.size] {
+                        *value *= scale;
+                    }
+                }
+                PaintCommand::PopClip | PaintCommand::PushOpacity(_) | PaintCommand::PopOpacity => {
+                }
+            }
+        }
+        self
+    }
 }
 
 /// Compares consecutive `DisplayList`s to report damaged screen regions needing repaint.
@@ -261,14 +333,28 @@ fn paint_box_tree<S: std::hash::BuildHasher>(
                 .and_then(|nid| styles.get(nid))
                 .map_or(Rgba::BLACK, |s| s.inherited.color);
             for seg in &b.text_lines {
-                if !seg.text.is_empty() {
+                if !seg.text.trim().is_empty() {
+                    if b.style.underline {
+                        let thickness = (b.style.font_size / 16.0).round().max(1.0);
+                        out.push(PaintCommand::FillRect {
+                            rect: Rect::new(
+                                rect.x + seg.x,
+                                rect.y
+                                    + seg.y
+                                    + f32::midpoint(seg.height, b.style.font_size * 0.95),
+                                seg.width,
+                                thickness,
+                            ),
+                            color,
+                        });
+                    }
                     out.push(PaintCommand::DrawText {
                         x: rect.x + seg.x,
                         y: rect.y + seg.y,
                         width: seg.width,
                         height: seg.height,
                         text: seg.text.clone(),
-                        font_size: b.style.font_size,
+                        font: b.style.font(),
                         color,
                     });
                 }
@@ -277,6 +363,27 @@ fn paint_box_tree<S: std::hash::BuildHasher>(
         BoxKind::Element | BoxKind::PseudoBefore | BoxKind::PseudoAfter => {
             let comp = b.node.and_then(|nid| styles.get(nid));
             emit_element_paint(doc, b, comp, rect, video_bindings, out);
+            if b.kind == BoxKind::Element
+                && let Some(marker) = b.node.and_then(|nid| list_marker(doc, styles, nid))
+            {
+                let font = b.style.font();
+                let width = font.size * 0.55 * (marker.chars().count().min(6) as f32);
+                let first_line = b.children.first().map_or(b.style.line_height, |&c| {
+                    let c = layout.get(c);
+                    c.text_lines
+                        .first()
+                        .map_or(c.style.line_height, |l| l.height)
+                });
+                out.push(PaintCommand::DrawText {
+                    x: b.content_box.x + scroll_dx - width - font.size * 0.4,
+                    y: b.content_box.y + scroll_dy,
+                    width: width + font.size * 0.4,
+                    height: first_line,
+                    text: marker,
+                    font,
+                    color: comp.map_or(Rgba::BLACK, |c| c.inherited.color),
+                });
+            }
 
             let pushed_clip = b.style.overflow != OverflowMode::Visible;
             if pushed_clip {
@@ -411,28 +518,70 @@ fn emit_element_paint<S: std::hash::BuildHasher>(
     // 5. Border stroke
     let bw = b.style.border;
     if bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0 {
-        let border_color = comp
-            .and_then(|c| {
-                c.get_property("border-color")
-                    .and_then(|v| parse_color(v, Some(c.inherited.color)))
-                    .or_else(|| {
-                        c.get_property("border").and_then(|sh| {
-                            sh.split_ascii_whitespace()
-                                .rev()
-                                .find_map(|tok| parse_color(tok, Some(c.inherited.color)))
-                        })
-                    })
-            })
-            .unwrap_or(Rgba::BLACK);
-        if border_color.a > 0 {
-            out.push(PaintCommand::StrokeBorder {
-                rect,
-                widths: [bw.top, bw.right, bw.bottom, bw.left],
-                radius,
-                color: border_color,
-            });
+        let current = comp.map_or(Rgba::BLACK, |c| c.inherited.color);
+        let side_color = |name: &str| {
+            comp.and_then(|c| c.get_property(name))
+                .and_then(|v| parse_color(v, Some(current)))
+                .unwrap_or(current)
+        };
+        let widths = [bw.top, bw.right, bw.bottom, bw.left];
+        let colors = [
+            side_color("border-top-color"),
+            side_color("border-right-color"),
+            side_color("border-bottom-color"),
+            side_color("border-left-color"),
+        ];
+        if colors.iter().all(|c| *c == colors[0]) {
+            if colors[0].a > 0 {
+                out.push(PaintCommand::StrokeBorder {
+                    rect,
+                    widths,
+                    radius,
+                    color: colors[0],
+                });
+            }
+        } else {
+            for (side, color) in colors.into_iter().enumerate() {
+                let mut only = [0.0; 4];
+                only[side] = widths[side];
+                if color.a > 0 && widths[side] > 0.0 {
+                    out.push(PaintCommand::StrokeBorder {
+                        rect,
+                        widths: only,
+                        radius,
+                        color,
+                    });
+                }
+            }
         }
     }
+}
+
+/// Marker of a list item (`None` for other elements and `list-style: none`).
+fn list_marker(doc: &Document, styles: &StyleTree, node: NodeId) -> Option<String> {
+    if doc.tag_name(node) != Some("li") {
+        return None;
+    }
+    let list = doc.node(node).parent?;
+    let kind = [node, list].iter().find_map(|&id| {
+        let style = styles.get(id)?;
+        style
+            .get_property("list-style-type")
+            .or_else(|| style.get_property("list-style"))
+    });
+    if kind.is_some_and(|k| k.contains("none")) {
+        return None;
+    }
+    if doc.tag_name(list) != Some("ol") {
+        return Some(String::from("\u{2022}"));
+    }
+    let mut index = 1;
+    let mut cur = doc.node(node).prev_sibling;
+    while let Some(id) = cur {
+        index += usize::from(doc.tag_name(id) == Some("li"));
+        cur = doc.node(id).prev_sibling;
+    }
+    Some(format!("{index}."))
 }
 
 fn parse_box_shadow(raw: &str, ctx: LengthContext, current: Rgba) -> Option<(f32, f32, f32, Rgba)> {
@@ -443,7 +592,7 @@ fn parse_box_shadow(raw: &str, ctx: LengthContext, current: Rgba) -> Option<(f32
     let mut lengths = Vec::new();
     let mut color = Rgba::new(0, 0, 0, 128);
     // Split carefully keeping `rgba(...)` intact
-    let tokens = split_css_value_tokens(trimmed);
+    let tokens = split_value_tokens(trimmed);
     for tok in tokens {
         if let Some(c) = parse_color(tok, Some(current)) {
             color = c;
@@ -515,37 +664,6 @@ fn parse_linear_gradient(raw: &str, current: Rgba) -> Option<(f32, Rgba, Rgba)> 
     let c1 = parse_color(parts[color_start_idx].trim(), Some(current))?;
     let c2 = parse_color(parts[parts.len() - 1].trim(), Some(current))?;
     Some((angle, c1, c2))
-}
-
-fn split_css_value_tokens(raw: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut paren = 0_u32;
-    for (idx, ch) in raw.char_indices() {
-        match ch {
-            '(' => {
-                if start.is_none() {
-                    start = Some(idx);
-                }
-                paren += 1;
-            }
-            ')' => paren = paren.saturating_sub(1),
-            c if c.is_ascii_whitespace() && paren == 0 => {
-                if let Some(s) = start.take() {
-                    out.push(&raw[s..idx]);
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(idx);
-                }
-            }
-        }
-    }
-    if let Some(s) = start {
-        out.push(&raw[s..]);
-    }
-    out
 }
 
 fn split_top_level_commas(raw: &str) -> Vec<&str> {

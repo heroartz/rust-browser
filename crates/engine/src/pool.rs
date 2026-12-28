@@ -394,6 +394,13 @@ impl WebView2Pool {
         Ok(ctrl)
     }
 
+    /// Shows the open Glance preview again, for example after a panel covered it.
+    pub fn show_glance(&self, bounds: ViewportBounds) {
+        if let Some(glance) = &self.glance_instance {
+            let _ = glance.show_at_bounds(bounds);
+        }
+    }
+
     /// Immediately closes and frees the pooled Glance controller so zero hidden previews linger.
     pub fn close_glance(&mut self) {
         if let Some(glance) = self.glance_instance.take() {

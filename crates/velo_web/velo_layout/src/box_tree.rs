@@ -1,7 +1,8 @@
 //! Flat arena Layout Box Tree (`LayoutTree`, `LayoutBox`, `BoxId(u32)`) generated
 //! from `velo_dom::Document` + `velo_style::StyleTree`.
 
-use crate::text::{LineSegment, TextOverflow, WhiteSpace};
+use crate::flow::FloatTracker;
+use crate::text::{FontFamily, FontSpec, LineSegment, TextOverflow, WhiteSpace};
 use std::collections::HashMap;
 use velo_dom::{Document, NodeData, NodeId};
 use velo_style::{ComputedStyle, Display, LengthContext, Position, StyleTree, eval_length_px};
@@ -175,7 +176,11 @@ pub enum TrackSize {
     Percent(f32),
     Fr(f32),
     Auto,
+    MinContent,
+    MaxContent,
     MinMax(Box<TrackSize>, Box<TrackSize>),
+    /// `repeat(auto-fill, ...)` and `repeat(auto-fit, ...)`: as many copies as fit.
+    AutoRepeat(Vec<TrackSize>),
 }
 
 /// Explicit grid placement (`grid-column` / `grid-row` or `grid-area`).
@@ -214,8 +219,16 @@ pub struct LayoutStyle {
     pub inset_right: Option<f32>,
     pub inset_bottom: Option<f32>,
     pub inset_left: Option<f32>,
+    /// `margin-left: auto` / `margin-right: auto`.
+    pub margin_auto: (bool, bool),
+    /// Percentage sizes, resolved against the parent once its content box is known.
+    pub percent: PercentSizes,
     pub font_size: f32,
     pub font_weight: u16,
+    pub font_family: FontFamily,
+    pub italic: bool,
+    pub underline: bool,
+    pub text_align: TextAlign,
     pub line_height: f32,
     pub white_space: WhiteSpace,
     pub text_overflow: TextOverflow,
@@ -234,6 +247,37 @@ pub struct LayoutStyle {
     pub grid_template_rows: Vec<TrackSize>,
     pub grid_template_areas: Vec<Vec<String>>,
     pub grid_placement: GridPlacement,
+}
+
+impl LayoutStyle {
+    /// Font selection of text inside this box.
+    #[must_use]
+    pub const fn font(&self) -> FontSpec {
+        FontSpec {
+            size: self.font_size,
+            weight: self.font_weight,
+            family: self.font_family,
+            italic: self.italic,
+        }
+    }
+}
+
+/// Fractions (`50%` is `0.5`) of the parent content box.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PercentSizes {
+    pub width: Option<f32>,
+    pub min_width: Option<f32>,
+    pub max_width: Option<f32>,
+    pub height: Option<f32>,
+}
+
+/// CSS `text-align` for left-to-right text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    #[default]
+    Start,
+    Center,
+    End,
 }
 
 impl Default for LayoutStyle {
@@ -262,8 +306,14 @@ impl Default for LayoutStyle {
             inset_right: None,
             inset_bottom: None,
             inset_left: None,
+            margin_auto: (false, false),
+            percent: PercentSizes::default(),
             font_size: 16.0,
             font_weight: 400,
+            font_family: FontFamily::SansSerif,
+            italic: false,
+            underline: false,
+            text_align: TextAlign::Start,
             line_height: 19.2,
             white_space: WhiteSpace::Normal,
             text_overflow: TextOverflow::Clip,
@@ -329,6 +379,13 @@ pub struct LayoutTree {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub node_to_box: HashMap<NodeId, BoxId>,
+    /// Decoded pixel dimensions of images, used when no CSS size is given.
+    pub natural_sizes: HashMap<NodeId, (f32, f32)>,
+    /// Shrink-to-fit widths by box and available width, so nested containers are
+    /// measured once instead of once per ancestor.
+    pub(crate) fit_widths: HashMap<(BoxId, u32), f32>,
+    /// Floats of the block formatting context being laid out.
+    pub(crate) floats: FloatTracker,
 }
 
 impl LayoutTree {
@@ -341,6 +398,9 @@ impl LayoutTree {
             scroll_x,
             scroll_y,
             node_to_box: HashMap::new(),
+            natural_sizes: HashMap::new(),
+            fit_widths: HashMap::new(),
+            floats: FloatTracker::default(),
         }
     }
 
@@ -400,7 +460,21 @@ pub fn build_box_tree(
     scroll_x: f32,
     scroll_y: f32,
 ) -> LayoutTree {
+    build_box_tree_with_images(doc, styles, viewport, scroll_x, scroll_y, &HashMap::new())
+}
+
+/// Like [`build_box_tree`], sizing `<img>` boxes from their decoded pixel dimensions.
+#[must_use]
+pub fn build_box_tree_with_images<S: std::hash::BuildHasher>(
+    doc: &Document,
+    styles: &StyleTree,
+    viewport: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    images: &HashMap<NodeId, (f32, f32), S>,
+) -> LayoutTree {
     let mut tree = LayoutTree::new(viewport, scroll_x, scroll_y);
+    tree.natural_sizes = images.iter().map(|(&id, &size)| (id, size)).collect();
     let root_dom = doc.find_first_tag(doc.root, "html").unwrap_or(doc.root);
     build_subtree(doc, styles, root_dom, None, viewport, &mut tree);
     if !tree.boxes.is_empty() {
@@ -426,10 +500,32 @@ fn build_subtree(
         NodeData::Element(_) => {
             let computed = styles.get(node);
             let tag = doc.tag_name(node);
-            let layout_style = computed.map_or_else(
+            let mut layout_style = computed.map_or_else(
                 || default_layout_style_for_tag(tag),
                 |c| extract_layout_style(c, tag, viewport),
             );
+            if let Some(p) = parent_box {
+                inherit_text_style(computed, &tree.get(p).style, &mut layout_style);
+            }
+            if tag == Some("br") && layout_style.display != DisplayMode::None {
+                // A forced break behaves like a preserved newline character.
+                let Some(p) = parent_box else {
+                    return;
+                };
+                let style = LayoutStyle {
+                    white_space: WhiteSpace::Pre,
+                    ..text_style(&tree.get(p).style)
+                };
+                let _ = tree.alloc_box(
+                    Some(node),
+                    Some(p),
+                    BoxKind::Text(String::from("\n")),
+                    style,
+                    1,
+                );
+                return;
+            }
+            apply_replaced_size(doc, node, tag, tree, &mut layout_style);
 
             match layout_style.display {
                 DisplayMode::None => {}
@@ -474,6 +570,24 @@ fn build_subtree(
                         );
                     }
 
+                    if let Some(value) = control_text(doc, node, tag) {
+                        let style = LayoutStyle {
+                            white_space: if tag == Some("textarea") {
+                                WhiteSpace::PreWrap
+                            } else {
+                                WhiteSpace::Pre
+                            },
+                            ..text_style(&tree.get(box_id).style)
+                        };
+                        let _ = tree.alloc_box(
+                            Some(node),
+                            Some(box_id),
+                            BoxKind::Text(value),
+                            style,
+                            1,
+                        );
+                        return;
+                    }
                     for child in doc.flat_tree_children(node) {
                         build_subtree(doc, styles, child, Some(box_id), viewport, tree);
                     }
@@ -508,17 +622,10 @@ fn build_subtree(
             };
             let parent_ws = tree.get(pbox).style.white_space;
             let keep = matches!(parent_ws, WhiteSpace::Pre | WhiteSpace::PreWrap)
-                || !text.trim().is_empty();
+                || !text.trim().is_empty()
+                || separates_inline_content(tree, pbox);
             if keep {
-                let inherited_style = LayoutStyle {
-                    display: DisplayMode::Inline,
-                    font_size: tree.get(pbox).style.font_size,
-                    font_weight: tree.get(pbox).style.font_weight,
-                    line_height: tree.get(pbox).style.line_height,
-                    white_space: parent_ws,
-                    text_overflow: tree.get(pbox).style.text_overflow,
-                    ..LayoutStyle::default()
-                };
+                let inherited_style = text_style(&tree.get(pbox).style);
                 let _ = tree.alloc_box(
                     Some(node),
                     Some(pbox),
@@ -530,6 +637,223 @@ fn build_subtree(
         }
         NodeData::Comment(_) | NodeData::DocumentType { .. } => {}
     }
+}
+
+/// Style of an anonymous text box inside `parent`.
+fn text_style(parent: &LayoutStyle) -> LayoutStyle {
+    LayoutStyle {
+        display: DisplayMode::Inline,
+        font_size: parent.font_size,
+        font_weight: parent.font_weight,
+        font_family: parent.font_family,
+        italic: parent.italic,
+        underline: parent.underline,
+        text_align: parent.text_align,
+        line_height: parent.line_height,
+        white_space: parent.white_space,
+        text_overflow: parent.text_overflow,
+        ..LayoutStyle::default()
+    }
+}
+
+/// Collapsible whitespace only renders between two pieces of inline content.
+fn separates_inline_content(tree: &LayoutTree, parent: BoxId) -> bool {
+    let p = tree.get(parent);
+    if matches!(
+        p.style.display,
+        DisplayMode::Flex
+            | DisplayMode::InlineFlex
+            | DisplayMode::Grid
+            | DisplayMode::InlineGrid
+            | DisplayMode::Table
+            | DisplayMode::TableRow
+    ) {
+        return false;
+    }
+    p.children
+        .last()
+        .map_or(p.style.display == DisplayMode::Inline, |&prev| {
+            let prev = tree.get(prev);
+            matches!(prev.kind, BoxKind::Text(_))
+                || matches!(
+                    prev.style.display,
+                    DisplayMode::Inline
+                        | DisplayMode::InlineBlock
+                        | DisplayMode::InlineFlex
+                        | DisplayMode::InlineGrid
+                )
+        })
+}
+
+/// Inherits the text properties the cascade does not carry in `InheritedProps`.
+fn inherit_text_style(
+    computed: Option<&ComputedStyle>,
+    parent: &LayoutStyle,
+    style: &mut LayoutStyle,
+) {
+    let declared = |name: &str| {
+        computed
+            .and_then(|c| c.get_property(name))
+            .is_some_and(|v| !matches!(v.trim(), "inherit" | "unset"))
+    };
+    if !declared("white-space") {
+        style.white_space = parent.white_space;
+    }
+    if !declared("font-family") && !declared("font") {
+        style.font_family = parent.font_family;
+    }
+    if !declared("font-style") {
+        style.italic = parent.italic;
+    }
+    if !declared("text-align") {
+        style.text_align = parent.text_align;
+    }
+    if !declared("text-decoration") && !declared("text-decoration-line") {
+        style.underline = parent.underline;
+    }
+    if computed.is_none() {
+        style.font_size = parent.font_size;
+        style.font_weight = parent.font_weight;
+        style.line_height = parent.line_height;
+    }
+}
+
+/// Gives images and form controls the size they have without author CSS.
+fn apply_replaced_size(
+    doc: &Document,
+    node: NodeId,
+    tag: Option<&str>,
+    tree: &LayoutTree,
+    style: &mut LayoutStyle,
+) {
+    let attr = |name: &str| {
+        doc.get_attribute(node, name)
+            .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+            .filter(|v| *v >= 0.0)
+    };
+    let auto_width = style.width.is_none() && style.percent.width.is_none();
+    let auto_height = style.height.is_none() && style.percent.height.is_none();
+    match tag {
+        Some("img" | "video" | "canvas" | "iframe" | "svg") => {
+            let natural = tree.natural_sizes.get(&node).copied().or(match tag {
+                Some("canvas" | "iframe" | "video") => Some((300.0, 150.0)),
+                _ => None,
+            });
+            let hint_w = attr("width").or(natural.map(|n| n.0));
+            let hint_h = attr("height").or(natural.map(|n| n.1));
+            if let (Some(w), Some(h)) = (hint_w, hint_h)
+                && w > 0.0
+                && h > 0.0
+                && style.aspect_ratio.is_none()
+            {
+                style.aspect_ratio = Some(w / h);
+            }
+            if auto_width && auto_height {
+                style.width = hint_w;
+                // With a ratio the height follows the (possibly clamped) width.
+                style.height = if style.aspect_ratio.is_some() {
+                    None
+                } else {
+                    hint_h
+                };
+            }
+            if style.display == DisplayMode::Inline {
+                style.display = DisplayMode::InlineBlock;
+            }
+        }
+        Some("input") => {
+            let kind = doc.get_attribute(node, "type").unwrap_or("text");
+            if kind.eq_ignore_ascii_case("hidden") {
+                style.display = DisplayMode::None;
+                return;
+            }
+            let tick = kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio");
+            let button = ["submit", "button", "reset"]
+                .iter()
+                .any(|k| kind.eq_ignore_ascii_case(k));
+            if auto_width && !button {
+                style.width = Some(if tick { 13.0 } else { 170.0 });
+            }
+            if auto_height {
+                style.min_height =
+                    style
+                        .min_height
+                        .or(Some(if tick { 13.0 } else { style.line_height }));
+            }
+        }
+        Some("textarea") => {
+            if auto_width {
+                style.width = Some(attr("cols").unwrap_or(20.0) * style.font_size * 0.55);
+            }
+            if auto_height {
+                style.height = Some(attr("rows").unwrap_or(2.0) * style.line_height);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Text painted inside a form control: its value, or the placeholder while empty.
+fn control_text(doc: &Document, node: NodeId, tag: Option<&str>) -> Option<String> {
+    if !matches!(tag, Some("input" | "textarea" | "select")) {
+        return None;
+    }
+    let kind = doc.get_attribute(node, "type").unwrap_or("text");
+    if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") {
+        return Some(String::new());
+    }
+    let value = if tag == Some("select") {
+        doc.find_all_tags(node, "option")
+            .get(doc.select_selected_index(node))
+            .map_or_else(String::new, |&o| doc.text_content(o).trim().to_owned())
+    } else {
+        doc.control_value(node)
+    };
+    if !value.is_empty() {
+        return Some(if kind.eq_ignore_ascii_case("password") {
+            "\u{2022}".repeat(value.chars().count())
+        } else {
+            value
+        });
+    }
+    Some(match kind.to_ascii_lowercase().as_str() {
+        "submit" => String::from("Submit"),
+        "reset" => String::from("Reset"),
+        _ => doc
+            .get_attribute(node, "placeholder")
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+fn percent(raw: Option<&str>) -> Option<f32> {
+    raw?.trim()
+        .strip_suffix('%')?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .map(|v| v / 100.0)
+}
+
+/// Which of the horizontal margins are `auto`.
+fn auto_margins(comp: &ComputedStyle) -> (bool, bool) {
+    let is_auto = |v: &str| v.trim().eq_ignore_ascii_case("auto");
+    let parts: Vec<&str> = comp
+        .get_property("margin")
+        .map(|v| v.split_ascii_whitespace().collect())
+        .unwrap_or_default();
+    let (right, left) = match parts.as_slice() {
+        [all] => (*all, *all),
+        [_, h] | [_, h, _] => (*h, *h),
+        [_, r, _, l] => (*r, *l),
+        _ => ("", ""),
+    };
+    (
+        comp.get_property("margin-left")
+            .map_or(is_auto(left), is_auto),
+        comp.get_property("margin-right")
+            .map_or(is_auto(right), is_auto),
+    )
 }
 
 fn extract_pseudo_content(style: &ComputedStyle) -> Option<String> {
@@ -655,8 +979,21 @@ fn extract_layout_style(comp: &ComputedStyle, tag: Option<&str>, viewport: Rect)
     let (row_gap, column_gap) = parse_gaps(comp, len_ctx);
     let (flex_grow, flex_shrink, flex_basis) = parse_flex_shorthand_and_longhands(comp, len_ctx);
 
+    let percent_sizes = PercentSizes {
+        width: percent(comp.get_property("width")),
+        min_width: percent(comp.get_property("min-width")),
+        max_width: percent(comp.get_property("max-width")),
+        height: percent(comp.get_property("height")),
+    };
+    let vertical_ctx = LengthContext {
+        percent_base: viewport.height,
+        ..len_ctx
+    };
+
     LayoutStyle {
         display,
+        margin_auto: auto_margins(comp),
+        percent: percent_sizes,
         position: comp.box_props.position,
         box_sizing: if comp
             .get_property("box-sizing")
@@ -701,20 +1038,28 @@ fn extract_layout_style(comp: &ComputedStyle, tag: Option<&str>, viewport: Rect)
             .is_some_and(|v| v.eq_ignore_ascii_case("none")),
         z_index: comp.box_props.z_index,
         opacity: comp.box_props.opacity,
-        width: comp.box_props.width,
-        height: comp.box_props.height,
+        width: comp
+            .box_props
+            .width
+            .filter(|_| percent_sizes.width.is_none()),
+        height: comp
+            .box_props
+            .height
+            .filter(|_| percent_sizes.height.is_none()),
         min_width: comp
             .get_property("min-width")
+            .filter(|_| percent_sizes.min_width.is_none())
             .and_then(|v| eval_length_px(v, len_ctx)),
         max_width: comp
             .get_property("max-width")
+            .filter(|_| percent_sizes.max_width.is_none())
             .and_then(|v| eval_length_px(v, len_ctx)),
         min_height: comp
             .get_property("min-height")
-            .and_then(|v| eval_length_px(v, len_ctx)),
+            .and_then(|v| eval_length_px(v, vertical_ctx)),
         max_height: comp
             .get_property("max-height")
-            .and_then(|v| eval_length_px(v, len_ctx)),
+            .and_then(|v| eval_length_px(v, vertical_ctx)),
         aspect_ratio: comp
             .get_property("aspect-ratio")
             .and_then(parse_aspect_ratio),
@@ -723,18 +1068,40 @@ fn extract_layout_style(comp: &ComputedStyle, tag: Option<&str>, viewport: Rect)
         border,
         inset_top: comp
             .get_property("top")
-            .and_then(|v| eval_length_px(v, len_ctx)),
+            .and_then(|v| eval_length_px(v, vertical_ctx)),
         inset_right: comp
             .get_property("right")
             .and_then(|v| eval_length_px(v, len_ctx)),
         inset_bottom: comp
             .get_property("bottom")
-            .and_then(|v| eval_length_px(v, len_ctx)),
+            .and_then(|v| eval_length_px(v, vertical_ctx)),
         inset_left: comp
             .get_property("left")
             .and_then(|v| eval_length_px(v, len_ctx)),
         font_size: comp.inherited.font_size,
         font_weight: comp.inherited.font_weight,
+        font_family: comp
+            .get_property("font-family")
+            .or_else(|| comp.get_property("font"))
+            .map(FontFamily::from_css)
+            .unwrap_or_default(),
+        italic: comp.get_property("font-style").is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique")
+        }),
+        underline: comp
+            .get_property("text-decoration-line")
+            .or_else(|| comp.get_property("text-decoration"))
+            .is_some_and(|v| v.to_ascii_lowercase().contains("underline")),
+        text_align: match comp
+            .get_property("text-align")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("center") => TextAlign::Center,
+            Some("right" | "end") => TextAlign::End,
+            _ => TextAlign::Start,
+        },
         line_height: comp.inherited.line_height,
         white_space: match comp
             .get_property("white-space")
@@ -1006,6 +1373,10 @@ pub fn parse_track_list(raw: &str, ctx: LengthContext) -> Vec<TrackSize> {
             .and_then(|s| s.strip_suffix(')'))
         {
             if let Some((count_str, pattern)) = inner.split_once(',') {
+                if count_str.trim().starts_with("auto-fi") {
+                    out.push(TrackSize::AutoRepeat(parse_track_list(pattern, ctx)));
+                    continue;
+                }
                 let count = count_str.trim().parse::<usize>().unwrap_or(1).min(64);
                 let sub = parse_track_list(pattern, ctx);
                 for _ in 0..count {
@@ -1021,8 +1392,11 @@ pub fn parse_track_list(raw: &str, ctx: LengthContext) -> Vec<TrackSize> {
 
 fn parse_single_track(tok: &str, ctx: LengthContext) -> Option<TrackSize> {
     let s = tok.trim();
-    if s == "auto" {
-        return Some(TrackSize::Auto);
+    match s {
+        "auto" => return Some(TrackSize::Auto),
+        "min-content" => return Some(TrackSize::MinContent),
+        "max-content" => return Some(TrackSize::MaxContent),
+        _ => {}
     }
     if let Some(inner) = s.strip_prefix("minmax(").and_then(|r| r.strip_suffix(')'))
         && let Some((a, b)) = inner.split_once(',')
@@ -1102,12 +1476,29 @@ fn parse_grid_placement(comp: &ComputedStyle) -> GridPlacement {
         .get_property("grid-area")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-    let (col_start, col_span) = comp
-        .get_property("grid-column")
-        .map_or((None, 1), parse_grid_line_spec);
-    let (row_start, row_span) = comp
-        .get_property("grid-row")
-        .map_or((None, 1), parse_grid_line_spec);
+    // `grid-area: row-start / column-start / row-end / column-end`
+    let lines: Vec<&str> = area
+        .as_deref()
+        .map_or_else(Vec::new, |a| a.split('/').collect());
+    let line_pair = |start: usize| {
+        let first = lines.get(start)?;
+        let end = lines.get(start + 2).copied().unwrap_or("auto");
+        (lines.len() > 1).then(|| parse_grid_line_spec(&format!("{first} / {end}")))
+    };
+    let (col_start, col_span) = line_pair(1).unwrap_or_else(|| {
+        comp.get_property("grid-column")
+            .map_or((None, 1), parse_grid_line_spec)
+    });
+    let (row_start, row_span) = line_pair(0).unwrap_or_else(|| {
+        comp.get_property("grid-row")
+            .map_or((None, 1), parse_grid_line_spec)
+    });
+    // Rows are created on demand, so there is no last row line to reach for.
+    let row_span = if row_span == TO_LAST_LINE {
+        1
+    } else {
+        row_span
+    };
     GridPlacement {
         area,
         col_start,
@@ -1116,6 +1507,9 @@ fn parse_grid_placement(comp: &ComputedStyle) -> GridPlacement {
         row_span,
     }
 }
+
+/// Span of `1 / -1`; the layout cuts it to the number of columns.
+const TO_LAST_LINE: usize = usize::MAX;
 
 fn parse_grid_line_spec(raw: &str) -> (Option<usize>, usize) {
     let trimmed = raw.trim();
@@ -1130,6 +1524,8 @@ fn parse_grid_line_spec(raw: &str) -> (Option<usize>, usize) {
             sp.trim().parse::<usize>().unwrap_or(1).max(1)
         } else if let (Some(st), Ok(end)) = (start, rhs_t.parse::<usize>()) {
             end.saturating_sub(st + 1).max(1)
+        } else if start.is_some() && rhs_t == "-1" {
+            TO_LAST_LINE
         } else {
             1
         };

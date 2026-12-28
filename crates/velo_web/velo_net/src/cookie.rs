@@ -253,6 +253,37 @@ impl CookieJar {
         Some(joined.join("; "))
     }
 
+    /// Deletes every cookie a request to `url` would send, from memory and disk.
+    pub fn remove_for_site(&self, url: &ParsedUrl) {
+        for cookie in self.navigation_cookies(url) {
+            if let Ok(mut guard) = self.cookies.lock() {
+                guard.retain(|c| {
+                    !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+                });
+            }
+            if let Some(db) = &self.db
+                && let Ok(conn) = db.lock()
+            {
+                let _ = conn.execute(
+                    "DELETE FROM cookies WHERE name = ?1 AND domain = ?2 AND path = ?3",
+                    params![cookie.name, cookie.domain, cookie.path],
+                );
+            }
+        }
+    }
+
+    /// Deletes all cookies from memory and disk.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.cookies.lock() {
+            guard.clear();
+        }
+        if let Some(db) = &self.db
+            && let Ok(conn) = db.lock()
+        {
+            let _ = conn.execute("DELETE FROM cookies", []);
+        }
+    }
+
     #[must_use]
     pub fn navigation_cookies(&self, url: &ParsedUrl) -> Vec<StoredCookie> {
         let now = unix_now();

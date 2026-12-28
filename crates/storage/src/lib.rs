@@ -25,6 +25,8 @@ const APP_DIR_RELEASE: &str = "Velo";
 const APP_DIR_DEBUG: &str = "Velo-Dev";
 const PORTABLE_FLAG_NAME: &str = "portable.flag";
 const PORTABLE_DATA_DIR: &str = "VeloData";
+/// Cookies of the velo-web engine, next to `velo.db` in the profile directory.
+pub const COOKIES_FILE: &str = "cookies.db";
 const KEY_APP_CONFIG: &str = "app_config_json";
 const KEY_ADBLOCK_ALLOWLIST: &str = "adblock_allowlist_json";
 const KEY_UPDATE_CACHE: &str = "update_cache_json";
@@ -196,6 +198,14 @@ impl StoragePaths {
         let _ = fs::remove_file(db_file);
         let _ = fs::remove_file(root.join("velo.db-wal"));
         let _ = fs::remove_file(root.join("velo.db-shm"));
+        for name in [
+            COOKIES_FILE,
+            "cookies.db-wal",
+            "cookies.db-shm",
+            "engine.txt",
+        ] {
+            let _ = fs::remove_file(root.join(name));
+        }
         let _ = fs::remove_file(adblock_cache);
         if webview2_dir.exists() {
             let _ = fs::remove_dir_all(webview2_dir);

@@ -4,11 +4,119 @@
 //! DirectWrite (`IDWriteFactory` / `IDWriteTextLayout`) while keeping a deterministic
 //! software metric shaper for reproducible headless geometry tests.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_TEXT_METRICS, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextLayout,
 };
-use windows_core::PCWSTR;
+use windows_core::{HSTRING, w};
+
+/// Upper bound on cached run measurements before the shaper starts over.
+const MEASURE_CACHE_ENTRIES: usize = 16_384;
+
+/// Generic CSS font family a run resolves to. Web fonts are not downloaded, so an
+/// author family maps to the installed Windows face with the same character.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    #[default]
+    SansSerif,
+    Serif,
+    Monospace,
+}
+
+impl FontFamily {
+    /// Resolves a CSS `font-family` list by its first recognisable name.
+    #[must_use]
+    pub fn from_css(list: &str) -> Self {
+        for raw in list.split(',') {
+            let name = raw
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_ascii_lowercase();
+            if name.contains("mono")
+                || name.contains("consol")
+                || name.contains("courier")
+                || name.contains("menlo")
+            {
+                return Self::Monospace;
+            }
+            if name.contains("sans") || name.contains("segoe") || name.contains("arial") {
+                return Self::SansSerif;
+            }
+            if name == "serif"
+                || name.contains("georgia")
+                || name.contains("times")
+                || name.contains("garamond")
+                || name.contains("cambria")
+            {
+                return Self::Serif;
+            }
+        }
+        Self::SansSerif
+    }
+
+    /// Installed Windows face used for this family.
+    #[must_use]
+    pub const fn face_name(self) -> &'static str {
+        match self {
+            Self::SansSerif => "Segoe UI",
+            Self::Serif => "Georgia",
+            Self::Monospace => "Consolas",
+        }
+    }
+}
+
+/// Font selection for one text run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontSpec {
+    pub size: f32,
+    pub weight: u16,
+    pub family: FontFamily,
+    pub italic: bool,
+}
+
+impl FontSpec {
+    /// Hashable identity (the size is compared bit-for-bit).
+    #[must_use]
+    pub const fn key(self) -> (u32, u16, FontFamily, bool) {
+        (self.size.to_bits(), self.weight, self.family, self.italic)
+    }
+}
+
+/// Builds the DirectWrite layout used both to measure and to rasterize a run, so the
+/// painted glyphs always occupy exactly the box that layout reserved for them.
+#[must_use]
+pub fn create_text_layout(
+    factory: &IDWriteFactory,
+    text: &str,
+    font: FontSpec,
+) -> Option<IDWriteTextLayout> {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let family = HSTRING::from(font.family.face_name());
+    // SAFETY: every string outlives the synchronous factory calls, which copy them.
+    unsafe {
+        let format = factory
+            .CreateTextFormat(
+                &family,
+                None,
+                DWRITE_FONT_WEIGHT(i32::from(font.weight.clamp(100, 950))),
+                if font.italic {
+                    DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    DWRITE_FONT_STYLE_NORMAL
+                },
+                DWRITE_FONT_STRETCH_NORMAL,
+                font.size.max(1.0),
+                w!("en-US"),
+            )
+            .ok()?;
+        factory
+            .CreateTextLayout(&utf16, &format, 100_000.0, 100_000.0)
+            .ok()
+    }
+}
 
 /// Measured bounding dimensions of a text fragment in CSS pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -49,7 +157,14 @@ pub enum TextOverflow {
 /// Abstraction over platform or deterministic text measurement.
 pub trait TextShaper {
     fn measure(&self, text: &str, font_size: f32, font_weight: u16) -> TextMetrics;
+
+    /// Measures with the full font selection. Metric-only shapers ignore the family.
+    fn measure_font(&self, text: &str, font: FontSpec) -> TextMetrics {
+        self.measure(text, font.size, font.weight)
+    }
 }
+
+type MeasureKey = (String, (u32, u16, FontFamily, bool));
 
 /// Deterministic, OS-independent text metric provider for reproducible layout tests.
 #[derive(Debug, Clone, Copy, Default)]
@@ -88,30 +203,26 @@ impl TextShaper for DeterministicTextShaper {
 /// Windows-native DirectWrite shaper (`IDWriteFactory` + `IDWriteTextLayout::GetMetrics`).
 pub struct DirectWriteShaper {
     factory: Option<IDWriteFactory>,
-    font_family_utf16: Vec<u16>,
-    locale_utf16: Vec<u16>,
+    cache: RefCell<HashMap<MeasureKey, TextMetrics>>,
 }
 
 impl Default for DirectWriteShaper {
     fn default() -> Self {
-        Self::new("Segoe UI")
+        Self::new()
     }
 }
 
 impl DirectWriteShaper {
-    /// Creates a DirectWrite text shaper targeting `font_family` (falling back safely if unavailable).
+    /// Creates a DirectWrite text shaper (falling back to fixed metrics if unavailable).
     #[must_use]
-    pub fn new(font_family: &str) -> Self {
+    pub fn new() -> Self {
         // SAFETY: `DWriteCreateFactory` is a standard thread-safe Windows COM factory call
         // returning an `IDWriteFactory` with shared process lifetime.
         let factory =
             unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.ok();
-        let font_family_utf16: Vec<u16> = font_family.encode_utf16().chain(Some(0)).collect();
-        let locale_utf16: Vec<u16> = "en-US".encode_utf16().chain(Some(0)).collect();
         Self {
             factory,
-            font_family_utf16,
-            locale_utf16,
+            cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -123,49 +234,46 @@ impl DirectWriteShaper {
 
 impl TextShaper for DirectWriteShaper {
     fn measure(&self, text: &str, font_size: f32, font_weight: u16) -> TextMetrics {
-        let Some(factory) = &self.factory else {
-            return DeterministicTextShaper.measure(text, font_size, font_weight);
-        };
-        if text.is_empty() {
-            return TextMetrics {
-                width: 0.0,
-                height: font_size * 1.2,
-            };
-        }
-        let text_utf16: Vec<u16> = text.encode_utf16().collect();
-        let weight = DWRITE_FONT_WEIGHT(i32::from(font_weight.clamp(100, 950)));
+        self.measure_font(
+            text,
+            FontSpec {
+                size: font_size,
+                weight: font_weight,
+                family: FontFamily::SansSerif,
+                italic: false,
+            },
+        )
+    }
 
-        // SAFETY: All wide-string pointers are null-terminated slices owned by `self`, and
-        // `text_utf16` remains valid for the duration of `CreateTextLayout` and `GetMetrics`.
-        let measured = unsafe {
-            let format = factory.CreateTextFormat(
-                PCWSTR(self.font_family_utf16.as_ptr()),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_size.max(1.0),
-                PCWSTR(self.locale_utf16.as_ptr()),
-            );
-            let Ok(format) = format else {
-                return DeterministicTextShaper.measure(text, font_size, font_weight);
-            };
-            let Ok(layout) = factory.CreateTextLayout(&text_utf16, &format, 100_000.0, 100_000.0)
-            else {
-                return DeterministicTextShaper.measure(text, font_size, font_weight);
-            };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&raw mut metrics).is_ok() {
+    fn measure_font(&self, text: &str, font: FontSpec) -> TextMetrics {
+        let fallback = || DeterministicTextShaper.measure(text, font.size, font.weight);
+        if text.is_empty() {
+            return fallback();
+        }
+        let Some(factory) = &self.factory else {
+            return fallback();
+        };
+        let key = (text.to_owned(), font.key());
+        if let Some(hit) = self.cache.borrow().get(&key) {
+            return *hit;
+        }
+        let measured = create_text_layout(factory, text, font)
+            .and_then(|layout| {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                // SAFETY: `metrics` is a live out-pointer for this synchronous call.
+                unsafe { layout.GetMetrics(&raw mut metrics) }.ok()?;
                 Some(TextMetrics {
                     width: metrics.widthIncludingTrailingWhitespace.max(metrics.width),
-                    height: metrics.height.max(font_size),
+                    height: metrics.height.max(font.size),
                 })
-            } else {
-                None
-            }
-        };
-
-        measured.unwrap_or_else(|| DeterministicTextShaper.measure(text, font_size, font_weight))
+            })
+            .unwrap_or_else(fallback);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= MEASURE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, measured);
+        measured
     }
 }
 

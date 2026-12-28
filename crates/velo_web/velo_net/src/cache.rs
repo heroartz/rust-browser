@@ -70,6 +70,13 @@ impl HttpCache {
         }
     }
 
+    /// Forgets every stored response.
+    pub fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            *inner = CacheInner::default();
+        }
+    }
+
     /// Looks up a GET response by URL key + optional range header.
     #[must_use]
     pub fn lookup(

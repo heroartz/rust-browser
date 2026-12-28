@@ -15,6 +15,7 @@ mod palette;
 mod sidebar;
 mod theme;
 mod topbar;
+mod web;
 
 use app::{BrowserApp, LaunchOptions, set_launch_options, set_single_instance_rx};
 use iced::futures::channel::mpsc;
@@ -22,11 +23,12 @@ use iced::{Size, window};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use velo_core::{LayoutMode, PerformanceProfile};
+use velo_engine::EngineBackendKind;
 use velo_storage::{StoragePaths, VeloDatabase};
 use velo_win_platform::single_instance::{SingleInstanceOutcome, acquire_or_forward};
 use velo_win_platform::system::{
-    SystemHardwareProfile, install_crash_log_panic_hook, is_webview2_runtime_installed,
-    show_webview2_missing_dialog,
+    SystemHardwareProfile, enable_per_monitor_dpi, install_crash_log_panic_hook,
+    is_webview2_runtime_installed, show_webview2_missing_dialog,
 };
 
 fn parse_launch_options() -> LaunchOptions {
@@ -45,6 +47,8 @@ fn parse_launch_options() -> LaunchOptions {
                     opts.user_data_dir = Some(PathBuf::from(dir));
                 }
             }
+            "--minimal-shell" => opts.minimal_shell = true,
+            "--engine" => opts.engine = args.next(),
             "--layout" => {
                 if let Some(val) = args.next() {
                     opts.layout_override = match val.to_ascii_lowercase().as_str() {
@@ -59,6 +63,8 @@ fn parse_launch_options() -> LaunchOptions {
                     if !dir.is_empty() {
                         opts.user_data_dir = Some(PathBuf::from(dir));
                     }
+                } else if let Some(engine) = other.strip_prefix("--engine=") {
+                    opts.engine = Some(engine.to_owned());
                 } else if !other.starts_with('-') {
                     opts.initial_urls.push(other.to_owned());
                 }
@@ -69,6 +75,8 @@ fn parse_launch_options() -> LaunchOptions {
 }
 
 fn main() -> iced::Result {
+    // Before any window or DPI query: bounds are physical pixels everywhere in Velo.
+    let dpi_aware = enable_per_monitor_dpi();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -76,16 +84,23 @@ fn main() -> iced::Result {
         .with_target(false)
         .init();
 
+    if !dpi_aware {
+        tracing::warn!("Per-monitor DPI awareness is unavailable; pages may look blurry");
+    }
+
     let launch_opts = parse_launch_options();
 
-    if native::selected(&launch_opts) {
+    if launch_opts.minimal_shell {
         if let Err(error) = native::run(&launch_opts) {
-            tracing::error!(%error,"native shell");
+            tracing::error!(%error, "minimal shell");
         }
         return Ok(());
     }
-    // 1. Verify Microsoft Edge WebView2 Runtime before opening a blank browser window.
-    if !is_webview2_runtime_installed() {
+
+    // 1. Only the WebView2 engine cannot start without the Edge WebView2 Runtime.
+    if web::selected_engine(&launch_opts) == EngineBackendKind::WebView2DrmFallback
+        && !is_webview2_runtime_installed()
+    {
         show_webview2_missing_dialog();
         return Ok(());
     }
@@ -122,7 +137,7 @@ fn main() -> iced::Result {
     }
 
     // 4. Single-GPU Architecture: default to software `tiny-skia` for Auto & Eco profiles so
-    // 100% of GPU/VRAM stays dedicated to WebView2 web content & video playback (0% idle CPU
+    // 100% of GPU/VRAM stays dedicated to web content & video playback (0% idle CPU
     // via zero idle redraws + 100% static SVG caching). Users selecting `Standard` (or
     // `ICED_BACKEND=wgpu`) get hardware DX12 Mailbox rendering.
     let hw = SystemHardwareProfile::detect();

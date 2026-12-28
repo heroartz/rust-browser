@@ -165,8 +165,21 @@ pub enum PseudoClass {
     Active,
     FirstChild,
     LastChild,
+    OnlyChild,
     Empty,
+    Root,
+    /// `:link` and `:any-link`. Visited links look the same, so history cannot leak.
+    Link,
+    Checked,
+    Disabled,
+    Enabled,
+    FocusWithin,
+    /// Valid states this engine never enters, such as `:visited`; `:not()` still works.
+    Never,
     NthChild(NthFormula),
+    NthLastChild(NthFormula),
+    NthOfType(NthFormula),
+    NthLastOfType(NthFormula),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -562,14 +575,33 @@ fn matches_pseudo<S: std::hash::BuildHasher>(
             }
             true
         }
+        PseudoClass::OnlyChild => {
+            prev_element_sibling(doc, node).is_none() && next_element_sibling(doc, node).is_none()
+        }
+        PseudoClass::Root => parent_element(doc, node).is_none(),
+        PseudoClass::Link => {
+            matches!(doc.tag_name(node), Some("a" | "area"))
+                && doc.get_attribute(node, "href").is_some()
+        }
+        PseudoClass::Checked => is_checked(doc, node),
+        PseudoClass::Disabled => is_form_control(doc, node) && is_disabled(doc, node),
+        PseudoClass::Enabled => is_form_control(doc, node) && !is_disabled(doc, node),
+        PseudoClass::FocusWithin => states.iter().any(|(&focused, state)| {
+            state.focus
+                && std::iter::successors(Some(focused), |&n| doc.node(n).parent).any(|n| n == node)
+        }),
+        PseudoClass::Never => false,
         PseudoClass::NthChild(formula) => {
-            let mut idx = 1_i32;
-            let mut cur = prev_element_sibling(doc, node);
-            while let Some(prev) = cur {
-                idx += 1;
-                cur = prev_element_sibling(doc, prev);
-            }
-            formula.matches(idx)
+            formula.matches(position(doc, node, prev_element_sibling, false))
+        }
+        PseudoClass::NthLastChild(formula) => {
+            formula.matches(position(doc, node, next_element_sibling, false))
+        }
+        PseudoClass::NthOfType(formula) => {
+            formula.matches(position(doc, node, prev_element_sibling, true))
+        }
+        PseudoClass::NthLastOfType(formula) => {
+            formula.matches(position(doc, node, next_element_sibling, true))
         }
         PseudoClass::Not(list) => !list
             .iter()
@@ -589,6 +621,52 @@ fn matches_pseudo<S: std::hash::BuildHasher>(
             }
         }
     }
+}
+
+/// One-based position among siblings, counted in the direction of `step`.
+fn position(
+    doc: &Document,
+    node: NodeId,
+    step: fn(&Document, NodeId) -> Option<NodeId>,
+    same_type: bool,
+) -> i32 {
+    let tag = doc.tag_name(node);
+    let before = std::iter::successors(step(doc, node), |&n| step(doc, n))
+        .filter(|&n| !same_type || doc.tag_name(n) == tag)
+        .count();
+    i32::try_from(before).map_or(i32::MAX, |n| n.saturating_add(1))
+}
+
+fn is_checked(doc: &Document, node: NodeId) -> bool {
+    match doc.tag_name(node) {
+        Some("input") => {
+            let toggles = doc.get_attribute(node, "type").is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
+            });
+            toggles
+                && doc
+                    .form_states
+                    .get(&node)
+                    .and_then(|state| state.checked)
+                    .unwrap_or_else(|| doc.get_attribute(node, "checked").is_some())
+        }
+        Some("option") => doc.get_attribute(node, "selected").is_some(),
+        _ => false,
+    }
+}
+
+fn is_form_control(doc: &Document, node: NodeId) -> bool {
+    matches!(
+        doc.tag_name(node),
+        Some("button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")
+    )
+}
+
+fn is_disabled(doc: &Document, node: NodeId) -> bool {
+    doc.get_attribute(node, "disabled").is_some()
+        || std::iter::successors(parent_element(doc, node), |&n| parent_element(doc, n)).any(|n| {
+            doc.tag_name(n) == Some("fieldset") && doc.get_attribute(n, "disabled").is_some()
+        })
 }
 
 fn attr_matches(actual: &str, op: AttrOp, expected: &str, ci: bool) -> bool {
@@ -804,15 +882,31 @@ fn parse_compound(
     Some(CompoundSelector { parts })
 }
 
+const FIRST: NthFormula = NthFormula { step: 0, offset: 1 };
+
 fn parse_pseudo_class(name: &str, arg: Option<&str>) -> Option<PseudoClass> {
     match name {
         "hover" => Some(PseudoClass::Hover),
-        "focus" => Some(PseudoClass::Focus),
+        "focus" | "focus-visible" => Some(PseudoClass::Focus),
+        "focus-within" => Some(PseudoClass::FocusWithin),
+        "root" => Some(PseudoClass::Root),
+        "link" | "any-link" => Some(PseudoClass::Link),
+        "checked" => Some(PseudoClass::Checked),
+        "disabled" => Some(PseudoClass::Disabled),
+        "enabled" => Some(PseudoClass::Enabled),
+        "visited" | "target" | "indeterminate" | "fullscreen" | "modal" | "popover-open"
+        | "autofill" => Some(PseudoClass::Never),
         "active" => Some(PseudoClass::Active),
         "first-child" => Some(PseudoClass::FirstChild),
         "last-child" => Some(PseudoClass::LastChild),
+        "only-child" => Some(PseudoClass::OnlyChild),
+        "first-of-type" => Some(PseudoClass::NthOfType(FIRST)),
+        "last-of-type" => Some(PseudoClass::NthLastOfType(FIRST)),
         "empty" => Some(PseudoClass::Empty),
         "nth-child" => Some(PseudoClass::NthChild(parse_nth(arg?)?)),
+        "nth-last-child" => Some(PseudoClass::NthLastChild(parse_nth(arg?)?)),
+        "nth-of-type" => Some(PseudoClass::NthOfType(parse_nth(arg?)?)),
+        "nth-last-of-type" => Some(PseudoClass::NthLastOfType(parse_nth(arg?)?)),
         "not" => {
             let list = parse_selector_list(arg?);
             (!list.is_empty()).then_some(PseudoClass::Not(list))

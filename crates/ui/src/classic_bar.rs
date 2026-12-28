@@ -7,6 +7,7 @@
 use crate::anim::{UiAnimations, lerp, lerp_color, with_alpha};
 use crate::app::Message;
 use crate::icons::{self, Icon};
+use crate::overlays;
 use crate::theme::{
     FONT_MONO, FONT_SANS, GeistPalette, box_style, icon_button_style, input_style,
     tab_close_button_style, window_control_style,
@@ -115,6 +116,8 @@ pub struct ClassicBarProps<'a> {
     pub adblock_active_here: bool,
     pub blocked_count: u64,
     pub zoom_percent: u16,
+    /// The site runs in WebView2 because it needs DRM.
+    pub drm_active: bool,
     pub active_downloads: usize,
     pub menu_open: bool,
     pub in_private: bool,
@@ -407,6 +410,7 @@ pub fn view<'a>(props: &ClassicBarProps<'a>) -> Element<'a, Message> {
         props.adblock_active_here,
         props.blocked_count,
         props.zoom_percent,
+        props.drm_active,
         props.in_private,
     );
 
@@ -790,6 +794,7 @@ fn classic_pill_omnibox<'a>(
     adblock_active_here: bool,
     blocked_count: u64,
     zoom_percent: u16,
+    drm_active: bool,
     in_private: bool,
 ) -> Element<'a, Message> {
     let border_col = if focused {
@@ -982,6 +987,9 @@ fn classic_pill_omnibox<'a>(
         );
     }
 
+    if drm_active {
+        bar_items = bar_items.push(overlays::drm_badge(palette));
+    }
     bar_items = bar_items.push(shield_badge).push(star_btn);
 
     container(bar_items)

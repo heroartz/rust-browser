@@ -160,7 +160,12 @@ impl ParsedUrl {
         if r.is_empty() {
             return Ok(self.clone());
         }
-        if r.contains("://") {
+        // Only a leading `scheme:` makes the reference absolute. `/login?next=https://…`
+        // is relative, and `mailto:` or `javascript:` must not turn into a path.
+        if let Some(end) = r.find([':', '/', '?', '#'])
+            && r[end..].starts_with(':')
+            && r.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
             return Self::parse(r);
         }
         if let Some(scheme_rel) = r.strip_prefix("//") {

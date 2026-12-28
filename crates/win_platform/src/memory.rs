@@ -10,7 +10,7 @@
 use crate::{PlatformError, PlatformResult};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -20,8 +20,8 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_VM_READ,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_VM_READ,
 };
 
 /// System-wide RAM pressure level derived from Windows `GlobalMemoryStatusEx`.
@@ -136,6 +136,9 @@ pub fn current_process_working_set_bytes() -> PlatformResult<u64> {
 }
 
 /// Queries private memory in bytes of an arbitrary process by PID.
+///
+/// An exited process uses none. Windows keeps its record, with a few leftover kilobytes,
+/// for as long as any program still holds a handle to it.
 pub fn process_working_set_bytes(pid: u32) -> PlatformResult<u64> {
     // SAFETY: Opening a process handle with read-only query flags and closing it before returning.
     unsafe {
@@ -150,7 +153,14 @@ pub fn process_working_set_bytes(pid: u32) -> PlatformResult<u64> {
             source,
         })?;
 
-        let result = private_memory_for_handle(handle);
+        let mut exit_code = 0;
+        let exited = GetExitCodeProcess(handle, &raw mut exit_code).is_ok()
+            && exit_code != STILL_ACTIVE.0.cast_unsigned();
+        let result = if exited {
+            Ok(0)
+        } else {
+            private_memory_for_handle(handle)
+        };
         let _ = CloseHandle(handle);
         result
     }
@@ -171,7 +181,9 @@ pub fn measure_browser_memory_tree(webview2_browser_pid: Option<u32>) -> MemoryS
     let mut count = 0_usize;
 
     for pid in child_pids {
-        if let Ok(bytes) = process_working_set_bytes(pid) {
+        if let Ok(bytes) = process_working_set_bytes(pid)
+            && bytes > 0
+        {
             engine_bytes = engine_bytes.saturating_add(bytes);
             count += 1;
         }
@@ -370,6 +382,35 @@ mod tests {
         assert!(snap.browser_working_set_bytes > 0);
         assert_eq!(snap.engine_working_set_bytes, 0);
         assert_eq!(snap.engine_process_count, 0);
+
+        // A child counts while it runs. After it exits it no longer does, even though
+        // `child` still holds its handle and Windows keeps a few kilobytes of records.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("ping starts");
+        let pid = child.id();
+        assert!(measure_browser_memory_tree(Some(pid)).engine_process_count >= 1);
+        child.kill().expect("ping stops");
+        child.wait().expect("ping exits");
+        assert!(private_memory_of_exited(pid) > 0);
+        assert_eq!(process_working_set_bytes(pid).expect("record is kept"), 0);
+        let snap = measure_browser_memory_tree(Some(pid));
+        assert_eq!(snap.engine_working_set_bytes, 0);
+        assert_eq!(snap.engine_process_count, 0);
+    }
+
+    /// What Windows itself reports for the process, exited or not.
+    fn private_memory_of_exited(pid: u32) -> u64 {
+        // SAFETY: opens a read-only query handle and closes it before returning.
+        unsafe {
+            let handle =
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).expect("record is kept");
+            let bytes = private_memory_for_handle(handle).expect("record is readable");
+            let _ = CloseHandle(handle);
+            bytes
+        }
     }
 
     #[test]

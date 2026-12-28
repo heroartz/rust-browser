@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-28
+
+Velo opens its full desktop UI again, and **velo-web** now draws the pages inside it. No WebView2 process starts with the browser.
+
+### Changed
+
+- velo-web is the default engine of the regular UI: Zen Sidebar and Classic Top, command palette, Adblock Shield, workspaces, split view, private windows, DRM badge and settings. Each tab has its own engine thread and a Direct2D surface that covers exactly the content area.
+- The plain Win32 window of v2.5.0 opens only with **--minimal-shell**. The benchmark tool uses it.
+- WebView2 starts only for a tab that asks for Widevine or PlayReady, for local files, or after you choose it in **Settings > General > Web Engine** or with **--engine=webview2**.
+- With velo-web, searches for Google and DuckDuckGo open DuckDuckGo's HTML results page, because velo-web cannot draw their regular pages yet. With WebView2 your chosen search engine is used unchanged.
+- The installer no longer says that Velo requires WebView2 Runtime.
+
+### Fixed
+
+- **velo://** and **about:** addresses open the built-in pages and never reach DNS or HTTP. Previously the new tab page failed with os error 11001.
+- An unreachable site shows a readable error page with a **Yeniden Dene** button instead of a grey window and a raw error in the title.
+- The page fills the whole content area after resizing, maximizing, restoring and full screen. Velo sets Per-Monitor DPI awareness (V2) before it creates a window.
+- velo-web draws real text and lays out inline content, floats, tables, column flexboxes and grid templates. It also supports more CSS selectors.
+- Closing a tab no longer risks ending the browser while text resources are released. A crash while drawing a page stays inside its tab.
+- One press of Escape closes the command palette.
+- The memory badge no longer counts WebView2 processes that have already exited.
+- Clippy on Rust 1.101 passes, which had stopped the v2.5.0 release build.
+
+### Known limits of velo-web
+
+velo-web is experimental and does not support every site. Pages that build their content with scripts can be blank or misplaced, including Google results, GitHub and MDN. Developer tools (**F12** opens the page source instead), extensions, page context menus, text selection and copying, tab muting and IME input are available only with the WebView2 engine. Commercial DRM playback remains unverified.
+
+### Verify the download
+
+Download **SHA256SUMS.txt** alongside your ZIP or installer. Run **Get-FileHash -Algorithm SHA256 .\Velo-2.5.1-windows-x64-portable.zip** in PowerShell and compare the entire hash with the matching filename in SHA256SUMS.txt. For the installer, use **Velo-2.5.1-Setup.exe** instead. Extract the complete portable ZIP before starting velo.exe.
+
 ## [2.5.0] - 2026-12-27
 
 ### Windows x64

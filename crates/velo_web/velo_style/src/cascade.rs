@@ -11,7 +11,9 @@ use crate::selector::{
 use crate::syntax::{
     Declaration, FontFaceRule, Rule, Stylesheet, parse_declaration_list, parse_stylesheet,
 };
-use crate::values::{LengthContext, Rgba, eval_length_px, parse_color, resolve_var_expression};
+use crate::values::{
+    LengthContext, Rgba, eval_length_px, parse_color, resolve_var_expression, split_value_tokens,
+};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -81,6 +83,8 @@ pub struct InheritedProps {
     pub font_size: f32,
     pub font_weight: u16,
     pub line_height: f32,
+    /// `normal` and unitless values scale with each descendant's own font size.
+    pub line_height_scales: bool,
 }
 
 impl Default for InheritedProps {
@@ -90,6 +94,7 @@ impl Default for InheritedProps {
             font_size: 16.0,
             font_weight: 400,
             line_height: 19.2,
+            line_height_scales: true,
         }
     }
 }
@@ -129,7 +134,9 @@ impl Default for BoxProps {
 pub struct ComputedStyle {
     pub inherited: Arc<InheritedProps>,
     pub box_props: Arc<BoxProps>,
-    pub custom_properties: HashMap<String, String>,
+    /// Shared with the parent until an element declares its own `--*` properties; design
+    /// systems define thousands of them on `:root`.
+    pub custom_properties: Arc<HashMap<String, String>>,
     pub properties: HashMap<String, String>,
     pub before: Option<Box<ComputedStyle>>,
     pub after: Option<Box<ComputedStyle>>,
@@ -140,7 +147,7 @@ impl Default for ComputedStyle {
         Self {
             inherited: Arc::new(InheritedProps::default()),
             box_props: Arc::new(BoxProps::default()),
-            custom_properties: HashMap::new(),
+            custom_properties: Arc::default(),
             properties: HashMap::new(),
             before: None,
             after: None,
@@ -665,7 +672,7 @@ impl StyleResolver {
                     specificity: rule.selector.specificity,
                     source_order: rule.source_order,
                 };
-                insert_if_wins(target_map, &decl.name, key, &decl.value);
+                insert_declaration(target_map, &decl.name, key, &decl.value);
             }
         }
 
@@ -705,7 +712,7 @@ impl StyleResolver {
                             rule.source_order
                         },
                     };
-                    insert_if_wins(target_map, &decl.name, key, &decl.value);
+                    insert_declaration(target_map, &decl.name, key, &decl.value);
                 }
             }
         }
@@ -725,7 +732,22 @@ impl StyleResolver {
                 specificity: Specificity(0, 0, 0),
                 source_order: u32::MAX - 10_000 + idx as u32,
             };
+            for (longhand, value) in expand_box_shorthand(&decl.name, &decl.value) {
+                inline_winners.push((longhand.to_owned(), key, value.to_owned()));
+            }
             inline_winners.push((decl.name, key, decl.value));
+        }
+
+        for (name, value) in presentational_hints(doc, node) {
+            let key = CascadeKey {
+                important: false,
+                origin: StyleOrigin::Author,
+                layer_rank: None,
+                inline_style: false,
+                specificity: Specificity(0, 0, 0),
+                source_order: 0,
+            };
+            inline_winners.push((name.to_owned(), key, value));
         }
 
         let mut merged: HashMap<String, (CascadeKey, String)> = normal_winners
@@ -779,6 +801,162 @@ impl StyleResolver {
     }
 }
 
+/// Old HTML attributes that act like author CSS of the lowest specificity.
+fn presentational_hints(doc: &Document, node: NodeId) -> Vec<(&'static str, String)> {
+    let mut hints = Vec::new();
+    let Some(tag) = doc.tag_name(node) else {
+        return hints;
+    };
+    let attribute = |name| doc.get_attribute(node, name).map(str::trim);
+    let table_part = matches!(
+        tag,
+        "table" | "tr" | "td" | "th" | "tbody" | "thead" | "tfoot"
+    );
+    // Without a doctype, tables do not inherit the alignment around them.
+    if tag == "table" && doc.quirks_mode == velo_dom::QuirksMode::Quirks {
+        hints.push(("text-align", String::from("left")));
+    }
+    if (table_part || tag == "body")
+        && let Some(color) = attribute("bgcolor")
+    {
+        hints.push(("background-color", color.to_owned()));
+    }
+    if tag == "font"
+        && let Some(color) = attribute("color")
+    {
+        hints.push(("color", color.to_owned()));
+    }
+    if tag != "table"
+        && (table_part || matches!(tag, "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+        && let Some(align) = attribute("align")
+    {
+        hints.push(("text-align", align.to_ascii_lowercase()));
+    }
+    if matches!(tag, "table" | "td" | "th")
+        && let Some(width) = attribute("width")
+    {
+        let number = width.trim_end_matches('%');
+        if number.parse::<f32>().is_ok() {
+            let unit = if number.len() == width.len() {
+                "px"
+            } else {
+                "%"
+            };
+            hints.push(("width", format!("{number}{unit}")));
+        }
+    }
+    hints
+}
+
+fn insert_declaration<'a>(
+    map: &mut HashMap<&'a str, (CascadeKey, &'a str)>,
+    name: &'a str,
+    key: CascadeKey,
+    val: &'a str,
+) {
+    // Shorthands reset their longhands, so `* { margin: 0 }` beats an earlier `margin-top`.
+    for (longhand, value) in expand_box_shorthand(name, val) {
+        insert_if_wins(map, longhand, key, value);
+    }
+    insert_if_wins(map, name, key, val);
+}
+
+const MARGIN: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const PADDING: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+const BORDER_WIDTH: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+const BORDER_COLOR: [&str; 4] = [
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+];
+
+/// Longhands set by a margin, padding, border or grid-template shorthand (empty for other
+/// properties).
+fn expand_box_shorthand<'a>(name: &str, val: &'a str) -> Vec<(&'static str, &'a str)> {
+    let sides = match name {
+        "margin" => MARGIN,
+        "padding" => PADDING,
+        "border-width" => BORDER_WIDTH,
+        "border-color" => BORDER_COLOR,
+        "border-style" if matches!(val.trim(), "none" | "hidden") => {
+            return BORDER_WIDTH.iter().map(|&side| (side, "0")).collect();
+        }
+        "border" => return (0..4).flat_map(|side| border_side(side, val)).collect(),
+        "border-top" => return border_side(0, val).to_vec(),
+        "border-right" => return border_side(1, val).to_vec(),
+        "border-bottom" => return border_side(2, val).to_vec(),
+        "border-left" => return border_side(3, val).to_vec(),
+        "grid-template" => {
+            let (rows, columns) = val.split_once('/').unwrap_or((val, "none"));
+            // Rows are either track sizes or quoted area names.
+            let (areas, rows) = if rows.contains(['"', '\'']) {
+                (rows, "none")
+            } else {
+                ("none", rows)
+            };
+            return vec![
+                ("grid-template-rows", rows),
+                ("grid-template-columns", columns),
+                ("grid-template-areas", areas),
+            ];
+        }
+        _ => return Vec::new(),
+    };
+    let tokens = split_value_tokens(val);
+    let values = match tokens.as_slice() {
+        [all] => [*all; 4],
+        [v, h] => [*v, *h, *v, *h],
+        [t, h, b] => [*t, *h, *b, *h],
+        [t, r, b, l] => [*t, *r, *b, *l],
+        _ => return Vec::new(),
+    };
+    sides.into_iter().zip(values).collect()
+}
+
+fn border_side(side: usize, val: &str) -> [(&'static str, &str); 2] {
+    let mut width = None;
+    let mut color = "currentcolor";
+    let mut styled = false;
+    for token in split_value_tokens(val) {
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "none" | "hidden" => width = Some("0"),
+            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+                styled = true;
+            }
+            "thin" => width = width.or(Some("1px")),
+            "medium" => width = width.or(Some("3px")),
+            "thick" => width = width.or(Some("5px")),
+            _ if width.is_none()
+                && (lower.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                    || lower.starts_with("calc(")
+                    || (lower.starts_with("var(") && !styled)) =>
+            {
+                width = Some(token);
+            }
+            _ => color = token,
+        }
+    }
+    [
+        (
+            BORDER_WIDTH[side],
+            width.unwrap_or(if styled { "3px" } else { "0" }),
+        ),
+        (BORDER_COLOR[side], color),
+    ]
+}
+
 fn insert_if_wins<'a>(
     map: &mut HashMap<&'a str, (CascadeKey, &'a str)>,
     name: &'a str,
@@ -799,14 +977,14 @@ fn finalize_style(
     media: MediaContext,
 ) -> ComputedStyle {
     // Phase 1: Custom properties inherit from parent and override locally
-    let mut custom_properties = parent.custom_properties.clone();
+    let mut custom_properties = Arc::clone(&parent.custom_properties);
     for (name, (_, val)) in winners {
         if name.starts_with("--") {
             let trimmed = val.trim();
             if trimmed.eq_ignore_ascii_case("initial") {
-                custom_properties.remove(name);
+                Arc::make_mut(&mut custom_properties).remove(name);
             } else if !trimmed.eq_ignore_ascii_case("inherit") {
-                custom_properties.insert(name.clone(), trimmed.to_owned());
+                Arc::make_mut(&mut custom_properties).insert(name.clone(), trimmed.to_owned());
             }
         }
     }
@@ -828,7 +1006,20 @@ fn finalize_style(
         percent_base: parent.inherited.font_size,
     };
 
-    if let Some((_, raw_fs)) = winners.get("font-size")
+    let shorthand_font = winners.get("font").and_then(|(key, raw)| {
+        let expanded = resolve_var_expression(raw, &custom_properties).ok()?;
+        Some((key, parse_font_shorthand(&expanded)?))
+    });
+    if let Some((key, font)) = &shorthand_font
+        && winners.get("font-size").is_none_or(|(k, _)| k < key)
+        && let Some(px) = eval_length_px(&font.size, parent_ctx)
+    {
+        let inherited = Arc::make_mut(&mut inherited_arc);
+        inherited.font_size = px.max(0.0);
+        inherited.font_weight = font.weight;
+        inherited.line_height = px * 1.2;
+        inherited.line_height_scales = true;
+    } else if let Some((_, raw_fs)) = winners.get("font-size")
         && let Ok(expanded) = resolve_var_expression(raw_fs, &custom_properties)
     {
         let kw = expanded.trim().to_ascii_lowercase();
@@ -841,6 +1032,22 @@ fn finalize_style(
             Arc::make_mut(&mut inherited_arc).font_size = px.max(0.0);
             resolved_props.insert(String::from("font-size"), expanded);
         }
+    }
+
+    let parent_size = parent.inherited.font_size;
+    if inherited_arc.line_height_scales
+        && parent_size > 0.0
+        && (inherited_arc.font_size - parent_size).abs() > f32::EPSILON
+    {
+        let ratio = parent.inherited.line_height / parent_size;
+        let inherited = Arc::make_mut(&mut inherited_arc);
+        inherited.line_height = inherited.font_size * ratio;
+    }
+    if let Some((key, font)) = &shorthand_font
+        && let Some(raw) = &font.line_height
+        && winners.get("line-height").is_none_or(|(k, _)| k < key)
+    {
+        apply_line_height(raw, parent_ctx, &mut inherited_arc);
     }
 
     let len_ctx = LengthContext {
@@ -871,6 +1078,24 @@ fn finalize_style(
     // Apply all remaining standard declarations
     for (name, (_, raw_val)) in winners {
         if name.starts_with("--") || name == "font-size" || name == "color" {
+            continue;
+        }
+        // The later of `background` and `background-color` decides the colour.
+        if name == "background"
+            && let Some((longhand, _)) = winners.get("background-color")
+            && winners.get("background").is_some_and(|(k, _)| k < longhand)
+        {
+            if let Ok(expanded) = resolve_var_expression(raw_val, &custom_properties) {
+                resolved_props.insert(name.clone(), expanded);
+            }
+            continue;
+        }
+        if name == "background-color"
+            && let Some((shorthand, _)) = winners.get("background")
+            && winners
+                .get("background-color")
+                .is_some_and(|(k, _)| k < shorthand)
+        {
             continue;
         }
         let Ok(expanded) = resolve_var_expression(raw_val, &custom_properties) else {
@@ -932,7 +1157,7 @@ fn apply_typed_property(
         "display" => {
             box_props.display = match lower.as_str() {
                 "none" => Display::None,
-                "block" => Display::Block,
+                "block" | "list-item" | "flow-root" => Display::Block,
                 "inline" => Display::Inline,
                 "inline-block" => Display::InlineBlock,
                 "flex" => Display::Flex,
@@ -955,6 +1180,10 @@ fn apply_typed_property(
             if let Some(c) = parse_color(val, Some(current_color)) {
                 box_props.background_color = c;
             }
+        }
+        "background" => {
+            box_props.background_color =
+                background_color(val, current_color).unwrap_or(Rgba::TRANSPARENT);
         }
         "width" => {
             box_props.width = eval_length_px(val, len_ctx);
@@ -987,26 +1216,105 @@ fn apply_typed_property(
         "font-weight" => {
             let weight = match lower.as_str() {
                 "normal" => Some(400),
-                "bold" => Some(700),
+                "bold" | "bolder" => Some(700),
+                "lighter" => Some(300),
                 other => other.parse::<u16>().ok(),
             };
             if let Some(w) = weight {
                 Arc::make_mut(inherited).font_weight = w;
             }
         }
-        "line-height" => {
-            if let Some(px) = eval_length_px(val, len_ctx) {
-                Arc::make_mut(inherited).line_height = px;
-            }
-        }
+        "line-height" => apply_line_height(val, len_ctx, inherited),
         _ => {}
     }
+}
+
+fn apply_line_height(raw: &str, ctx: LengthContext, inherited: &mut Arc<InheritedProps>) {
+    let raw = raw.trim();
+    let font_size = inherited.font_size;
+    let (height, scales) = if raw.eq_ignore_ascii_case("normal") {
+        (font_size * 1.2, true)
+    } else if let Ok(factor) = raw.parse::<f32>() {
+        (font_size * factor, true)
+    } else {
+        let ctx = LengthContext {
+            font_size_px: font_size,
+            percent_base: font_size,
+            ..ctx
+        };
+        let Some(px) = eval_length_px(raw, ctx) else {
+            return;
+        };
+        (px, false)
+    };
+    let inherited = Arc::make_mut(inherited);
+    inherited.line_height = height;
+    inherited.line_height_scales = scales;
+}
+
+/// Colour component of a `background` shorthand (its images are handled by the painter).
+fn background_color(val: &str, current_color: Rgba) -> Option<Rgba> {
+    if let Some(color) = parse_color(val, Some(current_color)) {
+        return Some(color);
+    }
+    let mut depth = 0_i32;
+    let mut start = 0;
+    let mut found = None;
+    for (index, c) in val.char_indices().chain([(val.len(), ' ')]) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && (c.is_whitespace() || c == ',') {
+            let token = &val[start..index];
+            if !token.is_empty() {
+                found = parse_color(token, Some(current_color)).or(found);
+            }
+            start = index + c.len_utf8().min(val.len() - index);
+        }
+    }
+    found
+}
+
+struct FontShorthand {
+    size: String,
+    line_height: Option<String>,
+    weight: u16,
+}
+
+/// Splits `font: [style] [weight] size[/line-height] family` into its metric parts.
+fn parse_font_shorthand(val: &str) -> Option<FontShorthand> {
+    let mut weight = 400;
+    for token in val.split_ascii_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower == "bold" || lower == "bolder" {
+            weight = 700;
+        } else if let Ok(w) = lower.parse::<u16>() {
+            weight = w;
+        } else if lower.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+            let (size, line_height) = lower
+                .split_once('/')
+                .map_or((lower.as_str(), None), |(s, l)| (s, Some(l.to_owned())));
+            return Some(FontShorthand {
+                size: size.to_owned(),
+                line_height,
+                weight,
+            });
+        }
+    }
+    None
 }
 
 fn parse_four_edges(val: &str, ctx: LengthContext) -> Option<[f32; 4]> {
     let mut vals = Vec::new();
     for part in val.split_ascii_whitespace() {
-        vals.push(eval_length_px(part, ctx)?);
+        // Layout centres the box separately; the used margin starts at zero.
+        vals.push(if part.eq_ignore_ascii_case("auto") {
+            0.0
+        } else {
+            eval_length_px(part, ctx)?
+        });
     }
     match vals.as_slice() {
         [a] => Some([*a, *a, *a, *a]),
@@ -1033,7 +1341,11 @@ fn apply_keyword_initial(
         "color" => Arc::make_mut(inherited).color = def_inh.color,
         "font-size" => Arc::make_mut(inherited).font_size = def_inh.font_size,
         "font-weight" => Arc::make_mut(inherited).font_weight = def_inh.font_weight,
-        "line-height" => Arc::make_mut(inherited).line_height = def_inh.line_height,
+        "line-height" => {
+            let inherited = Arc::make_mut(inherited);
+            inherited.line_height = inherited.font_size * 1.2;
+            inherited.line_height_scales = true;
+        }
         "display" => box_props.display = default_display_for_tag(tag),
         "position" => box_props.position = def_box.position,
         "background-color" => box_props.background_color = def_box.background_color,
@@ -1089,10 +1401,15 @@ fn default_display_for_tag(tag: Option<&str>) -> Display {
         Some(
             "html" | "body" | "div" | "p" | "section" | "article" | "main" | "header" | "footer"
             | "nav" | "aside" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li"
-            | "form" | "pre" | "blockquote" | "table",
+            | "form" | "pre" | "blockquote" | "table" | "dl" | "dt" | "dd" | "figure"
+            | "figcaption" | "hr" | "fieldset" | "legend" | "address" | "center" | "details"
+            | "summary" | "hgroup" | "search",
         ) => Display::Block,
         Some("slot") => Display::Contents,
-        Some("head" | "title" | "meta" | "link" | "style" | "script" | "template") => Display::None,
+        Some(
+            "head" | "title" | "meta" | "link" | "style" | "script" | "template" | "noscript"
+            | "datalist" | "dialog" | "base" | "param" | "source" | "track",
+        ) => Display::None,
         _ => Display::Inline,
     }
 }
